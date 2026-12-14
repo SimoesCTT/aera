@@ -1,0 +1,91 @@
+![AERA OS](assets/banner.svg)
+
+# AERA OS
+
+**A bare-metal x86-64 operating system written in Rust (`no_std`).**
+
+AERA is building toward debranded Fedora userspace running directly on the
+AERA kernel instead of Linux, while preserving AERA's native capability-based
+ABI as a distinct personality.
+
+## What is here
+
+- **AERA kernel** — process/address-space isolation, scheduling, IPC,
+  capabilities, storage, graphics, input, SMP work, and incremental Linux
+  x86-64 ABI compatibility.
+- **FerriFirm** — experimental Rust firmware with SEC/PEI/DXE phases, E820/HOB
+  handoff data, a DXE page allocator, ROM generation, and QEMU verification.
+- **Galvin (`.gvn`)** — deterministic signed package format, packager, and
+  capability-aware installer/kernel-loader foundation.
+- **QRE** — bounded, allocation-free quantum/retrocausal-engine research core.
+- **Evidence** — milestone records and QEMU/host verification artifacts kept
+  with the source so claims can be checked against their recorded scope.
+
+> **Honest current state (D56, 2026-11-29):** this is a source consolidation
+> milestone, not a completed desktop OS and not physical-PC certified.
+> The kernel currently boots via **Limine** (UEFI). **FerriFirm**, the companion
+> Rust firmware, does not yet hand off to the kernel. See
+> `kernel/doc/PROJECT-STATUS-AND-INTEGRATION.md` for the verified state and
+> known omissions.
+
+## Layout
+
+| Directory | What it is |
+|---|---|
+| `kernel/` | The authoritative D56 unified tree: one Cargo workspace (`kernel`, `abi`, `quantum`, `linux-abi`), D53–D55 acceptance runners, docs, evidence, and the R7 Limine boot-media seed the D55 runner uses. Start with `kernel/README.md`. |
+| `firmware/ferrifirm/` | FerriFirm: experimental bare-metal x86-64 firmware in Rust (SEC/PEI/DXE phases, E820/HOB handoff data, DXE page allocator, ROM generation, QEMU verification). Also published separately as `SimoesCTT/ferrifirm`. |
+| `galvin/` | Galvin (`.gvn`): package manager / kernel-loader foundation (`galvin-format`, `galvin-packager`, `galvin-installer`). |
+| `assets/` | Logos, splash and architecture artwork. |
+| `docs/` | Project history, QRE documentation, papers, and project documentation. |
+
+The quantum/retrocausal engine (QRE) lives inside the kernel workspace at
+`kernel/quantum/` — that is the newest copy.
+
+## Build & verify
+
+Kernel (canonical path, from `kernel/`):
+
+```bash
+bash scripts/verify-d56-consolidation.sh
+bash build-linux-l3-d55.sh   # formatting, workspace tests, bare-metal build, ISO, QEMU regressions
+```
+
+Host-side checks with a normal stable Rust toolchain:
+
+```bash
+cargo test --manifest-path kernel/Cargo.toml --workspace --locked
+cargo test --manifest-path galvin/Cargo.toml --locked
+RUSTUP_TOOLCHAIN=stable cargo test \
+  --manifest-path firmware/ferrifirm/Cargo.toml \
+  --workspace --exclude ferrifirm --locked
+```
+
+FerriFirm pins a nightly toolchain and the `x86_64-unknown-none` target
+(`firmware/ferrifirm/rust-toolchain.toml`); see its README and `build_rom.sh`.
+
+## Licence
+
+AERA OS is **source-available, not open source**, under the
+[AERA OS Source-Available Licence 1.0](LICENSE). Individuals may use, modify,
+and redistribute it, including building and using it on Linux for their own
+purposes. Linux distributions—including Fedora and Copr—may not package or
+redistribute AERA OS or derivatives without Americo Simoes's prior written
+permission. See [LICENSING.md](LICENSING.md) for the plain-language summary.
+
+## Project status
+
+The D56 tree is the first consolidated public source release. It is bootable
+research software with substantial kernel services and recorded QEMU
+milestones, not a finished Fedora replacement. The next implementation focus
+is persistent VFS service completion and process-owned file handles, followed
+by terminal/shell/userspace work. See
+[`kernel/doc/CONSOLIDATED-ROADMAP.md`](kernel/doc/CONSOLIDATED-ROADMAP.md).
+
+## More from SimoesCTT
+
+- [UniC](https://github.com/SimoesCTT/UniC) — pure-Rust, std-only compiler
+  with VM, C, JavaScript, Python, Rust, WebAssembly, and x86-64 back ends.
+- [ferrilint](https://github.com/SimoesCTT/ferrilint) — pure-Rust RPM spec,
+  CPIO, and ELF security auditor.
+- [ferrifirm](https://github.com/SimoesCTT/ferrifirm) — standalone FerriFirm
+  firmware repository.

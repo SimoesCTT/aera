@@ -1,0 +1,138 @@
+# AERA D56 — unified project and integration status
+
+**Snapshot date:** 2026-11-29 (UTC)  
+**Canonical source root:** this `AERA/` directory.  
+**Project boundary:** AERA only; FerriFirm remains separate.
+
+## D56 outcome
+
+AERA now has one authoritative source tree and one Cargo workspace. The
+workspace contains four crates: `kernel`, `abi`, `quantum`, and `linux-abi`.
+The active D53, D54 and D55 runners, shared ELF/FAT32 fixtures, architecture
+documentation, milestone history, source-lineage patches, recovered runtime
+evidence and the boot-media seed used by the D55 runner are kept under this
+root. There is no nested project checkout or competing kernel source root.
+
+D56 reconciles and packages the cumulative project; it does not claim to have
+completed the OS, implemented absent userspace services, or changed the kernel
+implementation. No Rust kernel source was rewritten during consolidation.
+
+## Source reconciliation
+
+Inputs compared:
+
+- `AERA-COMPREHENSIVE-UNIFIED-2026-11-29.zip` — SHA-256
+  `d85fa15e17be23ee`…`6e70fd08` (4,176,340 bytes).
+- `AERA-D55-RING3-FINALIZER-FAULT-CONTAINMENT-SOURCE-CANDIDATE.zip` — SHA-256
+  `fdad8cefb472454df71757d1e218631961e3a8021944c884cf54d97951f0573f`
+  (1,758,458 bytes).
+
+The D55 candidate contained 282 files. All 282 relative paths were present in
+the cumulative archive; 280 matched byte-for-byte. The only differing common
+files were the top-level `README.md` and `AERA-README.md`, which were reconciled
+with the D55 versions and updated to record the supplied D55 run. The cumulative
+archive contained 37 additional files: source inventories/checksums, the
+integration report, D52-R7→D55 source diffs and binary manifests, source-lineage
+notes, D37/D53/D54/package-validation evidence, historical NMI artifacts, and
+the R7 ISO boot tree. These were retained rather than discarded.
+
+The source-lineage patches and binary manifests remain under
+`doc/history/source-diffs/`. The D55 package's original notes remain as a
+historical description of the source candidate at packaging time; the later
+Fedora runtime result is recorded separately in `evidence/D55/` and the D55
+technical note.
+
+## Canonical layout
+
+- `kernel/` — the one AERA kernel source tree
+- `abi/` — shared native ABI crate
+- `linux-abi/` — Linux x86-64 ABI definitions
+- `quantum/` — QRE crate
+- `doc/` — architecture, Linux ABI design, roadmap, milestone history and
+  source-lineage diffs
+- `evidence/` — original D37, D53, D54 and D55 run evidence plus package checks
+- `history/` — historical artifacts retained for provenance
+- `iso_root-r7/`, `aera-nmi-r7.iso`, `OVMF_VARS_R7.fd` — boot-media seed and
+  variable template required by the D55 runner
+- `build-linux-l3-d53.sh`, `build-linux-l3-d54.sh`,
+  `build-linux-l3-d55.sh` — retained milestone runners; D55 is the current
+  comprehensive acceptance runner
+- `scripts/verify-d56-consolidation.sh` — static project-integrity check
+
+There is one root `[workspace]` declaration and four member crate manifests.
+No `target/`, nested `.git`, or generated Python cache files are part of D56.
+The R7 ISO is intentionally retained because the D55 runner consumes it as
+its base ISO; it is not represented as a newly built D55 ISO.
+
+## Verification ledger
+
+| Scope | Supplied evidence | D56 status |
+|---|---|---|
+| D37-C-R7 NMI/IST2 | Historical R7 evidence and acceptance records | Accepted for recorded four-vCPU QEMU scope |
+| D43–D50 Linux ABI | Cumulative milestone records and inherited D55 guest regressions | Previously accepted at their recorded scopes |
+| D51 service drain/idle | D55 serial log: broker and clients reaped, process table empty, BSP idle and hardware IRQ wakeup | Runtime PASS |
+| D52 symbol versions | D55 serial log retains exact-version resolution and missing-version rejection | Runtime regression PASS |
+| D53 lifecycle | D55 serial log: manifest handoff, finalizer order and Ring-3 dispatch | Runtime regression PASS |
+| D54 mapping hardening | D55 serial log: all five mapping-change attempts rejected and immutable marker emitted | Guest/runtime PASS; post-QEMU disk transcript not supplied |
+| D55 fault containment | 98 workspace tests; deliberate CPL3 `ud2`; vector-6 containment; PID 13 reaped; inherited service drain/idle/IRQ gates | Workspace and guest-runtime PASS; post-QEMU disk transcript not supplied |
+| D56 consolidation | Source-path/hash comparison, one-workspace inspection, static verifier and archive checks | Source consolidation complete; Fedora rebuild still required |
+
+### D55 test and guest details
+
+The supplied workspace test log reports ABI 6, kernel 53, Linux ABI 6 and QRE
+33: **98 passed, 0 failed**. The serial log contains exactly once each:
+
+- `AERA D54 finalizer mappings immutable PASS`
+- `AERA D53 finalizer order main->dependency PASS`
+- `AERA D53 Ring-3 finalizer dispatch PASS`
+- `AERA D55 deliberate finalizer fault injected`
+- `[LINUX-ABI] D54 finalizer fault contained: PID 13 vector=6 RIP=0x400014e3 error=0x0`
+- `[PROCESS] PID 13 exited and was reaped; scheduling next runnable context.`
+
+The run also confirms three APs completed the D25 SMP workload with the
+scheduler remaining BSP-only, PS/2 IRQ1 make/break events, D51 input-service
+shutdown, zero remaining processes, permanent BSP idle and successful hardware
+IRQ wakeup. The compiler emitted 37 non-fatal warnings.
+
+The user supplied serial, debugcon and workspace-test logs; no separate
+post-QEMU host disk-verifier transcript was included. Do not mark that
+postflight disk gate passed without its output.
+
+## Canonical Fedora 45 validation
+
+From this project root, run:
+
+```bash
+bash scripts/verify-d56-consolidation.sh
+bash build-linux-l3-d55.sh
+```
+
+The D55 runner performs formatting, workspace tests, the bare-metal release
+build, fresh UEFI ISO creation, four-vCPU QEMU acceptance and post-QEMU disk
+verification. It writes runtime evidence under `linux-l3-d-d55-logs/`. The
+D56 static verifier does not substitute for any Rust or QEMU test.
+
+The consolidation environment has no Cargo, rustc, rustfmt or QEMU; therefore
+no D56-local Rust test, release build, fresh ISO or QEMU result is claimed.
+The supplied Fedora D55 tests/runtime are preserved as evidence, not silently
+re-run or re-labelled as a D56 build.
+
+## Storage boundary
+
+The recovered archives did not contain the user's older persistent
+`aera-data.img` / `aera-disk.img`. No user-data disk has been fabricated,
+replaced or included. The deterministic 512-MiB GPT/FAT32 D55 test disk can be
+regenerated from the checked-in fixtures by the D55 runner. Keep the test disk
+separate from any personal persistent disk.
+
+## Product boundary and next work
+
+AERA is a bootable bare-metal Rust kernel with substantial native services and
+incremental Linux x86-64 ABI compatibility. It is not yet a completed Fedora
+replacement or a finished desktop OS. Real `ld-linux`/glibc, broader Linux
+threading/runtime semantics, Fedora userspace, complete persistent VFS service
+semantics, terminal/shell, desktop, device breadth and physical-PC compatibility
+remain future work. QEMU acceptance is not physical hardware certification.
+
+After D56, the next implementation focus is persistent VFS service completion
+and process-owned file handles, followed by userspace terminal/shell work.

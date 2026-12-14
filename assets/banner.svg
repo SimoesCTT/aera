@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="640" viewBox="0 0 1280 640" role="img" aria-labelledby="title desc">
+  <title id="title">AERA OS</title>
+  <desc id="desc">A bare-metal x86-64 operating system written in Rust</desc>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#07111f"/>
+      <stop offset="0.55" stop-color="#0b2440"/>
+      <stop offset="1" stop-color="#123f5d"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#37d5ff"/>
+      <stop offset="1" stop-color="#8b7cff"/>
+    </linearGradient>
+  </defs>
+  <rect width="1280" height="640" fill="url(#bg)"/>
+  <circle cx="1040" cy="120" r="260" fill="none" stroke="#37d5ff" stroke-opacity="0.16" stroke-width="2"/>
+  <circle cx="1040" cy="120" r="180" fill="none" stroke="#8b7cff" stroke-opacity="0.22" stroke-width="2"/>
+  <circle cx="1040" cy="120" r="96" fill="none" stroke="#ffffff" stroke-opacity="0.18" stroke-width="2"/>
+  <text x="84" y="190" font-family="Inter, Arial, sans-serif" font-size="112" font-weight="800" letter-spacing="8" fill="#ffffff">AERA OS</text>
+  <rect x="88" y="228" width="420" height="8" rx="4" fill="url(#accent)"/>
+  <text x="88" y="316" font-family="Inter, Arial, sans-serif" font-size="42" font-weight="650" fill="#dff6ff">A bare-metal x86-64 OS in Rust</text>
+  <text x="88" y="386" font-family="Inter, Arial, sans-serif" font-size="29" fill="#a9c6d8">Kernel · capabilities · Linux ABI · FerriFirm · Galvin · QRE</text>
+  <text x="88" y="520" font-family="Inter, Arial, sans-serif" font-size="25" fill="#7fa6bd">Source-available · QEMU-verified milestones · physical-PC work in progress</text>
+</svg>

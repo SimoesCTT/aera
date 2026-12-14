@@ -1,0 +1,10 @@
+[package]
+name = "galvin-packager"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license-file.workspace = true
+description = "Pure-Rust CLI packager and Ed25519 signer for AERA .gvn packages"
+
+[dependencies]
+galvin-format = { path = "../galvin-format" }

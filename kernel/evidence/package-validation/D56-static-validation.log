@@ -1,0 +1,8 @@
+D56 final static validation (2026-11-29)
+PASS bash -n: build-linux-l3-d53.sh
+PASS bash -n: build-linux-l3-d54.sh
+PASS bash -n: build-linux-l3-d55.sh
+PASS bash -n: scripts/verify-d56-consolidation.sh
+PASS py_compile: 20 Python files
+[D56] PASS: one AERA root, one Cargo workspace, four workspace crates, required evidence, executable runners, no nested checkout or generated caches.
+[D56] PASS: all project checksums verified.

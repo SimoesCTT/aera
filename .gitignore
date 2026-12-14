@@ -1,0 +1,25 @@
+# Rust build output
+target/
+**/target/
+
+# Generated disks / firmware vars / ISOs produced by build runners
+*.img
+OVMF_VARS_LINUX_L3_*.fd
+
+# Python caches
+__pycache__/
+*.pyc
+
+# Editor / OS junk
+.DS_Store
+Thumbs.db
+*.swp
+*~
+.idea/
+.vscode/
+
+# Secrets — never commit
+.env
+.env.*
+*.pem
+*.key

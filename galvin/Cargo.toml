@@ -1,0 +1,20 @@
+[workspace]
+resolver = "2"
+members = [
+    "galvin-format",
+    "galvin-packager",
+    "galvin-installer",
+]
+
+[workspace.package]
+version = "0.3.0"
+edition = "2021"
+authors = ["Americo Simoes <SimoesCTT>"]
+license-file = "LICENSE"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

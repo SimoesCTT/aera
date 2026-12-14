@@ -1,0 +1,25 @@
+[package]
+name = "ferrifirm"
+version = "0.1.0"
+edition = "2021"
+license-file = "LICENSE"
+repository = "https://github.com/SimoesCTT/ferrifirm"
+
+[dependencies]
+ferrifirm-allocator = { path = "allocator" }
+ferrifirm-memory-map = { path = "memory-map" }
+ferrifirm-platform-discovery = { path = "platform-discovery" }
+ferrifirm-platform-scan = { path = "platform-scan" }
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+lto = false
+codegen-units = 1
+
+[workspace]
+members = ["allocator", "memory-map", "platform-tables", "platform-discovery", "platform-scan"]
+resolver = "2"

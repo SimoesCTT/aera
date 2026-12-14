@@ -1,0 +1,217 @@
+#!/usr/bin/env python3
+"""Create the deterministic sparse GPT/FAT32 disk used by the L3-A QEMU gate.
+
+This is host-side test-fixture tooling. It does not modify the source tree's
+boot ISO or any user-provided disk image.
+"""
+from __future__ import annotations
+
+import argparse
+import os
+import struct
+import uuid
+import zlib
+from pathlib import Path
+
+SECTOR = 512
+DISK_SECTORS = 1_048_576  # 512 MiB
+PARTITION_FIRST = 2_048
+PARTITION_SECTORS = 1_044_480
+PARTITION_LAST = PARTITION_FIRST + PARTITION_SECTORS - 1
+ENTRY_COUNT = 128
+ENTRY_SIZE = 128
+ENTRY_SECTORS = ENTRY_COUNT * ENTRY_SIZE // SECTOR
+RESERVED = 32
+FAT_COUNT = 2
+SECTORS_PER_FAT = 1_018
+SECTORS_PER_CLUSTER = 8
+FIRST_DATA = RESERVED + FAT_COUNT * SECTORS_PER_FAT
+CLUSTER_COUNT = (PARTITION_SECTORS - FIRST_DATA) // SECTORS_PER_CLUSTER
+
+ESP_GUID_ON_DISK = bytes.fromhex("28732ac11ff8d211ba4b00a0c93ec93b")
+
+
+def put_at(fp, offset: int, data: bytes) -> None:
+    fp.seek(offset)
+    fp.write(data)
+
+
+def gpt_header(current: int, backup: int, entries_lba: int, entries_crc: int,
+               disk_guid: bytes, first_usable: int, last_usable: int) -> bytes:
+    h = bytearray(SECTOR)
+    h[0:8] = b"EFI PART"
+    struct.pack_into("<IIII", h, 8, 0x00010000, 92, 0, 0)
+    struct.pack_into("<QQQQ", h, 24, current, backup, first_usable, last_usable)
+    h[56:72] = disk_guid
+    struct.pack_into("<QIII", h, 72, entries_lba, ENTRY_COUNT, ENTRY_SIZE, entries_crc)
+    struct.pack_into("<I", h, 16, zlib.crc32(h[:92]) & 0xFFFFFFFF)
+    return bytes(h)
+
+
+def short_checksum(name: bytes) -> int:
+    value = 0
+    for byte in name:
+        value = (((value & 1) << 7) | (value >> 1))
+        value = (value + byte) & 0xFF
+    return value
+
+
+def short_entry(name: bytes, cluster: int, size: int) -> bytes:
+    e = bytearray(32)
+    e[0:11] = name
+    e[11] = 0x20
+    struct.pack_into("<H", e, 20, (cluster >> 16) & 0xFFFF)
+    struct.pack_into("<H", e, 26, cluster & 0xFFFF)
+    struct.pack_into("<I", e, 28, size)
+    return bytes(e)
+
+
+def lfn_entries(name: str, alias: bytes) -> list[bytes]:
+    units = list(name.encode("utf-16le"))
+    words = list(struct.unpack("<" + "H" * (len(units) // 2), bytes(units)))
+    words.append(0)
+    total = (len(words) + 12) // 13
+    words.extend([0xFFFF] * (total * 13 - len(words)))
+    positions = (1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30)
+    result = []
+    checksum = short_checksum(alias)
+    for sequence in range(total, 0, -1):
+        entry = bytearray(32)
+        entry[0] = sequence | (0x40 if sequence == total else 0)
+        entry[11] = 0x0F
+        entry[12] = 0
+        entry[13] = checksum
+        entry[26:28] = b"\0\0"
+        chunk = words[(sequence - 1) * 13:sequence * 13]
+        for pos, word in zip(positions, chunk):
+            struct.pack_into("<H", entry, pos, word)
+        result.append(bytes(entry))
+    return result
+
+
+def make_image(path: Path) -> None:
+    if path.exists():
+        raise SystemExit(f"Refusing to overwrite existing disk image: {path}")
+    if CLUSTER_COUNT <= 65_525:
+        raise SystemExit("Internal fixture geometry does not meet FAT32 cluster threshold")
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    flags = os.O_CREAT | os.O_EXCL | os.O_RDWR
+    fd = os.open(path, flags, 0o644)
+    try:
+        with os.fdopen(fd, "w+b", buffering=0) as fp:
+            fp.truncate(DISK_SECTORS * SECTOR)
+
+            # Protective MBR.
+            mbr = bytearray(SECTOR)
+            mbr[446 + 4] = 0xEE
+            struct.pack_into("<II", mbr, 446 + 8, 1, DISK_SECTORS - 1)
+            mbr[510:512] = b"\x55\xaa"
+            put_at(fp, 0, mbr)
+
+            # Primary and backup GPT partition-entry arrays.
+            entries = bytearray(ENTRY_COUNT * ENTRY_SIZE)
+            e = memoryview(entries)[:ENTRY_SIZE]
+            e[0:16] = ESP_GUID_ON_DISK
+            e[16:32] = uuid.UUID("0aea0001-0000-4000-8000-000000000001").bytes_le
+            struct.pack_into("<QQQ", e, 32, PARTITION_FIRST, PARTITION_LAST, 0)
+            name = "AERA L3-A TEST".encode("utf-16le")
+            e[56:56 + len(name)] = name
+            entries_crc = zlib.crc32(entries) & 0xFFFFFFFF
+            backup_entries_lba = DISK_SECTORS - 1 - ENTRY_SECTORS
+            put_at(fp, 2 * SECTOR, entries)
+            put_at(fp, backup_entries_lba * SECTOR, entries)
+            disk_guid = uuid.UUID("0aea0002-0000-4000-8000-000000000002").bytes_le
+            put_at(fp, SECTOR, gpt_header(1, DISK_SECTORS - 1, 2, entries_crc,
+                                         disk_guid, 34, DISK_SECTORS - 34))
+            put_at(fp, (DISK_SECTORS - 1) * SECTOR,
+                   gpt_header(DISK_SECTORS - 1, 1, backup_entries_lba,
+                              entries_crc, disk_guid, 34, DISK_SECTORS - 34))
+
+            part_offset = PARTITION_FIRST * SECTOR
+
+            # FAT32 BPB / boot sector.
+            boot = bytearray(SECTOR)
+            boot[0:3] = b"\xeb\x58\x90"
+            boot[3:11] = b"AERAOS  "
+            struct.pack_into("<HBHBHHBHHHII", boot, 11,
+                             SECTOR, SECTORS_PER_CLUSTER, RESERVED, FAT_COUNT,
+                             0, 0, 0xF8, 0, 63, 255, PARTITION_FIRST,
+                             PARTITION_SECTORS)
+            struct.pack_into("<IHHIHH", boot, 36, SECTORS_PER_FAT, 0, 0,
+                             2, 1, 6)
+            boot[64] = 0x80
+            boot[66] = 0x29
+            struct.pack_into("<I", boot, 67, 0xA3EA2026)
+            boot[71:82] = b"AERA L3A   "
+            boot[82:90] = b"FAT32   "
+            boot[510:512] = b"\x55\xaa"
+            put_at(fp, part_offset, boot)
+            put_at(fp, part_offset + 6 * SECTOR, boot)
+
+            # FAT32 FSInfo (primary and backup).
+            fsinfo = bytearray(SECTOR)
+            struct.pack_into("<I", fsinfo, 0, 0x41615252)
+            struct.pack_into("<I", fsinfo, 484, 0x61417272)
+            struct.pack_into("<I", fsinfo, 488, CLUSTER_COUNT - 3)
+            struct.pack_into("<I", fsinfo, 492, 5)
+            struct.pack_into("<I", fsinfo, 508, 0xAA550000)
+            put_at(fp, part_offset + SECTOR, fsinfo)
+            put_at(fp, part_offset + 7 * SECTOR, fsinfo)
+
+            # Both FAT copies: root cluster 2 and one data cluster each for
+            # AERA.TXT, the LFN fixture and the fixed-size writable L3-B file.
+            fat = bytearray(SECTORS_PER_FAT * SECTOR)
+            struct.pack_into("<IIIIII", fat, 0,
+                             0x0FFFFFF8, 0x0FFFFFFF, 0x0FFFFFFF,
+                             0x0FFFFFFF, 0x0FFFFFFF, 0x0FFFFFFF)
+            fat_start = part_offset + RESERVED * SECTOR
+            for copy in range(FAT_COUNT):
+                put_at(fp, fat_start + copy * SECTORS_PER_FAT * SECTOR, fat)
+
+            # Root directory: short-name file, then LFN + short alias.
+            alias = b"AERAL~1 TXT"
+            directory = bytearray(SECTORS_PER_CLUSTER * SECTOR)
+            cursor = 0
+            first_name = b"AERA    TXT"
+            directory[cursor:cursor + 32] = short_entry(
+                first_name, 3, len(b"AERA FAT32 READ TEST OK\n"))
+            cursor += 32
+            for entry in lfn_entries("Aera Long Filename Read Test.txt", alias):
+                directory[cursor:cursor + 32] = entry
+                cursor += 32
+            directory[cursor:cursor + 32] = short_entry(
+                alias, 4, len(b"AERA LONG FILENAME TEST OK\n"))
+            cursor += 32
+            directory[cursor:cursor + 32] = short_entry(
+                b"WRITE   TXT", 5, len(b"AERA FAT32 INIT FILE OK\n"))
+            data_start = part_offset + FIRST_DATA * SECTOR
+            put_at(fp, data_start, directory)  # cluster 2: root directory
+            put_at(fp, data_start + SECTORS_PER_CLUSTER * SECTOR,
+                   b"AERA FAT32 READ TEST OK\n")  # cluster 3
+            put_at(fp, data_start + 2 * SECTORS_PER_CLUSTER * SECTOR,
+                   b"AERA LONG FILENAME TEST OK\n")  # cluster 4
+            put_at(fp, data_start + 3 * SECTORS_PER_CLUSTER * SECTOR,
+                   b"AERA FAT32 INIT FILE OK\n")  # cluster 5, fixed-size write target
+            fp.flush()
+            os.fsync(fp.fileno())
+    except Exception:
+        try:
+            path.unlink()
+        except OSError:
+            pass
+        raise
+
+    print(f"Created {path} ({DISK_SECTORS * SECTOR // (1024 * 1024)} MiB sparse GPT/FAT32 test disk).")
+    print(f"FAT32 geometry: {CLUSTER_COUNT} clusters, {SECTORS_PER_CLUSTER * SECTOR}-byte clusters.")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("output", type=Path)
+    args = parser.parse_args()
+    make_image(args.output)
+
+
+if __name__ == "__main__":
+    main()

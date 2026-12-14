@@ -1,0 +1,515 @@
+   Compiling proc-macro2 v1.0.107
+   Compiling unicode-ident v1.0.27
+   Compiling quote v1.0.47
+   Compiling embedded-io v0.7.1
+   Compiling zerocopy v0.8.64
+   Compiling byteorder v1.5.0
+   Compiling heapless v0.9.4
+   Compiling hash32 v0.3.1
+   Compiling scopeguard v1.2.0
+   Compiling stable_deref_trait v1.2.1
+   Compiling hadris-path v2.5.0
+   Compiling lock_api v0.4.14
+   Compiling aera-kernel v0.1.0 (/home/americosimoes/Desktop/AERA-D53-ELF-LIFECYCLE-METADATA-SOURCE/AERA-D53-ELF-LIFECYCLE-METADATA/kernel)
+   Compiling aera-linux-abi v0.1.0 (/home/americosimoes/Desktop/AERA-D53-ELF-LIFECYCLE-METADATA-SOURCE/AERA-D53-ELF-LIFECYCLE-METADATA/linux-abi)
+   Compiling aera-qre v0.1.0 (/home/americosimoes/Desktop/AERA-D53-ELF-LIFECYCLE-METADATA-SOURCE/AERA-D53-ELF-LIFECYCLE-METADATA/quantum)
+   Compiling spin v0.12.3
+   Compiling hadris-macros v2.5.0
+   Compiling syn v3.0.10
+   Compiling syn v2.0.119
+   Compiling bytemuck_derive v1.12.1
+   Compiling zerocopy-derive v0.8.64
+   Compiling bytemuck v1.25.2
+   Compiling bitflags v2.13.2
+   Compiling hadris-io v2.5.0
+   Compiling endian-num v0.2.0
+   Compiling hadris-fixed v2.5.0
+   Compiling abi v0.1.0 (/home/americosimoes/Desktop/AERA-D53-ELF-LIFECYCLE-METADATA-SOURCE/AERA-D53-ELF-LIFECYCLE-METADATA/abi)
+   Compiling hadris-part v2.5.0
+   Compiling hadris-common v2.5.0
+   Compiling hadris-iso v2.5.0
+warning: unnecessary parentheses around function argument
+   --> kernel/src/usermode.rs:870:40
+    |
+870 | ...   core::ptr::write_unaligned((data_alias as *mut u64), read_handle);
+    |                                  ^                      ^
+    |
+    = note: `#[warn(unused_parens)]` (part of `#[warn(unused)]`) on by default
+help: remove these parentheses
+    |
+870 -             core::ptr::write_unaligned((data_alias as *mut u64), read_handle);
+870 +             core::ptr::write_unaligned(data_alias as *mut u64, read_handle);
+    |
+
+warning: unnecessary parentheses around function argument
+    --> kernel/src/usermode.rs:1022:36
+     |
+1022 | ...   core::ptr::write_unaligned((client_data_alias as *mut u64), clie...
+     |                                  ^                             ^
+     |
+help: remove these parentheses
+     |
+1022 -         core::ptr::write_unaligned((client_data_alias as *mut u64), client_read_cap);
+1022 +         core::ptr::write_unaligned(client_data_alias as *mut u64, client_read_cap);
+     |
+
+warning: unnecessary parentheses around function argument
+    --> kernel/src/usermode.rs:1023:36
+     |
+1023 | ...   core::ptr::write_unaligned((client2_data_alias as *mut u64), cli...
+     |                                  ^                              ^
+     |
+help: remove these parentheses
+     |
+1023 -         core::ptr::write_unaligned((client2_data_alias as *mut u64), client2_read_cap);
+1023 +         core::ptr::write_unaligned(client2_data_alias as *mut u64, client2_read_cap);
+     |
+
+warning: use of deprecated method `std::sync::atomic::Atomic::<u64>::fetch_update`: renamed to `try_update` for consistency
+   --> kernel/src/process.rs:591:14
+    |
+591 | ...   .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| v.checked_...
+    |        ^^^^^^^^^^^^
+    |
+    = note: `#[warn(deprecated)]` on by default
+help: replace the use of the deprecated method
+    |
+591 -             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| v.checked_add(1))
+591 +             .try_update(Ordering::AcqRel, Ordering::Acquire, |v| v.checked_add(1))
+    |
+
+warning: function `scheduler_time_accounting` is never used
+   --> kernel/src/cpu.rs:834:8
+    |
+834 | pub fn scheduler_time_accounting() -> (u64, u64, u64) {
+    |        ^^^^^^^^^^^^^^^^^^^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: function `load_early_pre_gdt` is never used
+   --> kernel/src/idt.rs:420:15
+    |
+420 | pub unsafe fn load_early_pre_gdt() {
+    |               ^^^^^^^^^^^^^^^^^^
+
+warning: struct `InputDiagnostics` is never constructed
+   --> kernel/src/keyboard.rs:335:12
+    |
+335 | pub struct InputDiagnostics {
+    |            ^^^^^^^^^^^^^^^^
+
+warning: function `hardware_ready` is never used
+   --> kernel/src/keyboard.rs:557:8
+    |
+557 | pub fn hardware_ready() -> bool {
+    |        ^^^^^^^^^^^^^^
+
+warning: function `irq_count` is never used
+   --> kernel/src/keyboard.rs:561:8
+    |
+561 | pub fn irq_count() -> u64 {
+    |        ^^^^^^^^^
+
+warning: function `diagnostics` is never used
+   --> kernel/src/keyboard.rs:565:8
+    |
+565 | pub fn diagnostics() -> InputDiagnostics {
+    |        ^^^^^^^^^^^
+
+warning: function `decode_scancode` is never used
+   --> kernel/src/keyboard.rs:580:15
+    |
+580 | pub unsafe fn decode_scancode(byte: u8) -> bool {
+    |               ^^^^^^^^^^^^^^^
+
+warning: function `dropped_events` is never used
+   --> kernel/src/keyboard.rs:598:8
+    |
+598 | pub fn dropped_events() -> u64 {
+    |        ^^^^^^^^^^^^^^
+
+warning: methods `len` and `dropped` are never used
+   --> kernel/src/mouse.rs:106:12
+    |
+ 74 | impl EventQueue {
+    | --------------- methods in this implementation
+...
+106 |     pub fn len(&self) -> usize {
+    |            ^^^
+...
+111 |     pub fn dropped(&self) -> u64 {
+    |            ^^^^^^^
+
+warning: function `hardware_ready` is never used
+   --> kernel/src/mouse.rs:311:8
+    |
+311 | pub fn hardware_ready() -> bool {
+    |        ^^^^^^^^^^^^^^
+
+warning: function `diagnostics` is never used
+   --> kernel/src/mouse.rs:319:8
+    |
+319 | pub fn diagnostics() -> (u64, u64, u64, u64, u64, u64, u64, usize) {
+    |        ^^^^^^^^^^^
+
+warning: function `dispatch_error_code` is never used
+   --> kernel/src/percpu_scheduler.rs:484:8
+    |
+484 | pub fn dispatch_error_code(index: usize) -> u64 {
+    |        ^^^^^^^^^^^^^^^^^^^
+
+warning: static `INPUT_IPC_DROP_REPORTED` is never used
+   --> kernel/src/syscall.rs:705:8
+    |
+705 | static INPUT_IPC_DROP_REPORTED: AtomicU64 = AtomicU64::new(0);
+    |        ^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: direct cast of function item into an integer
+   --> kernel/src/idt.rs:390:39
+    |
+390 |     let handler = aera_ap_early_fatal as usize as u64;
+    |                                       ^^^^^^^^
+    |
+    = note: `#[warn(function_casts_as_integer)]` on by default
+help: first cast to a pointer `as *const ()`
+    |
+390 |     let handler = aera_ap_early_fatal as *const () as usize as u64;
+    |                                       ++++++++++++
+
+warning: direct cast of function item into an integer
+   --> kernel/src/idt.rs:404:47
+    |
+404 |         let early_nmi_handler = isr_nmi_early as usize as u64;
+    |                                               ^^^^^^^^
+    |
+help: first cast to a pointer `as *const ()`
+    |
+404 |         let early_nmi_handler = isr_nmi_early as *const () as usize as u64;
+    |                                               ++++++++++++
+
+warning: direct cast of function item into an integer
+   --> kernel/src/idt.rs:448:43
+    |
+448 |     (*idt).entries[2].set_handler(isr_nmi as usize as u64, 2, 0);
+    |                                           ^^^^^^^^
+    |
+help: first cast to a pointer `as *const ()`
+    |
+448 |     (*idt).entries[2].set_handler(isr_nmi as *const () as usize as u64, 2, 0);
+    |                                           ++++++++++++
+
+warning: direct cast of function item into an integer
+   --> kernel/src/idt.rs:451:31
+    |
+451 |     let timer_handler = isr32 as usize as u64;
+    |                               ^^^^^^^^
+    |
+help: first cast to a pointer `as *const ()`
+    |
+451 |     let timer_handler = isr32 as *const () as usize as u64;
+    |                               ++++++++++++
+
+warning: direct cast of function item into an integer
+   --> kernel/src/idt.rs:453:34
+    |
+453 |     let keyboard_handler = isr33 as usize as u64;
+    |                                  ^^^^^^^^
+    |
+help: first cast to a pointer `as *const ()`
+    |
+453 |     let keyboard_handler = isr33 as *const () as usize as u64;
+    |                                  ++++++++++++
+
+warning: direct cast of function item into an integer
+   --> kernel/src/idt.rs:455:31
+    |
+455 |     let mouse_handler = isr44 as usize as u64;
+    |                               ^^^^^^^^
+    |
+help: first cast to a pointer `as *const ()`
+    |
+455 |     let mouse_handler = isr44 as *const () as usize as u64;
+    |                               ++++++++++++
+
+warning: direct cast of function item into an integer
+   --> kernel/src/idt.rs:458:30
+    |
+458 |     let ipi_handler = isr241 as usize as u64;
+    |                              ^^^^^^^^
+    |
+help: first cast to a pointer `as *const ()`
+    |
+458 |     let ipi_handler = isr241 as *const () as usize as u64;
+    |                              ++++++++++++
+
+warning: direct cast of function item into an integer
+   --> kernel/src/idt.rs:461:34
+    |
+461 |     let tlb_ipi_handler = isr242 as usize as u64;
+    |                                  ^^^^^^^^
+    |
+help: first cast to a pointer `as *const ()`
+    |
+461 |     let tlb_ipi_handler = isr242 as *const () as usize as u64;
+    |                                  ++++++++++++
+
+warning: direct cast of function item into an integer
+   --> kernel/src/idt.rs:464:35
+    |
+464 |     let lock_ipi_handler = isr243 as usize as u64;
+    |                                   ^^^^^^^^
+    |
+help: first cast to a pointer `as *const ()`
+    |
+464 |     let lock_ipi_handler = isr243 as *const () as usize as u64;
+    |                                   ++++++++++++
+
+warning: direct cast of function item into an integer
+   --> kernel/src/idt.rs:467:40
+    |
+467 |     let ownership_ipi_handler = isr244 as usize as u64;
+    |                                        ^^^^^^^^
+    |
+help: first cast to a pointer `as *const ()`
+    |
+467 |     let ownership_ipi_handler = isr244 as *const () as usize as u64;
+    |                                        ++++++++++++
+
+warning: direct cast of function item into an integer
+   --> kernel/src/idt.rs:474:34
+    |
+474 |     let pmm_ipi_handler = isr245 as usize as u64;
+    |                                  ^^^^^^^^
+    |
+help: first cast to a pointer `as *const ()`
+    |
+474 |     let pmm_ipi_handler = isr245 as *const () as usize as u64;
+    |                                  ++++++++++++
+
+warning: direct cast of function item into an integer
+   --> kernel/src/idt.rs:477:44
+    |
+477 |     let address_space_ipi_handler = isr246 as usize as u64;
+    |                                            ^^^^^^^^
+    |
+help: first cast to a pointer `as *const ()`
+    |
+477 |     let address_space_ipi_handler = isr246 as *const () as usize as u64;
+    |                                            ++++++++++++
+
+warning: direct cast of function item into an integer
+   --> kernel/src/idt.rs:484:44
+    |
+484 |     let address_space_tlb_handler = isr247 as usize as u64;
+    |                                            ^^^^^^^^
+    |
+help: first cast to a pointer `as *const ()`
+    |
+484 |     let address_space_tlb_handler = isr247 as *const () as usize as u64;
+    |                                            ++++++++++++
+
+warning: direct cast of function item into an integer
+   --> kernel/src/idt.rs:491:38
+    |
+491 |     let ap_work_ipi_handler = isr248 as usize as u64;
+    |                                      ^^^^^^^^
+    |
+help: first cast to a pointer `as *const ()`
+    |
+491 |     let ap_work_ipi_handler = isr248 as *const () as usize as u64;
+    |                                      ++++++++++++
+
+warning: direct cast of function item into an integer
+   --> kernel/src/idt.rs:498:40
+    |
+498 |     let ap_xstate_ipi_handler = isr249 as usize as u64;
+    |                                        ^^^^^^^^
+    |
+help: first cast to a pointer `as *const ()`
+    |
+498 |     let ap_xstate_ipi_handler = isr249 as *const () as usize as u64;
+    |                                        ++++++++++++
+
+warning: direct cast of function item into an integer
+   --> kernel/src/idt.rs:505:35
+    |
+505 |     let d25_wake_handler = isr250 as usize as u64;
+    |                                   ^^^^^^^^
+    |
+help: first cast to a pointer `as *const ()`
+    |
+505 |     let d25_wake_handler = isr250 as *const () as usize as u64;
+    |                                   ++++++++++++
+
+warning: direct cast of function item into an integer
+   --> kernel/src/idt.rs:512:40
+    |
+512 |     let d26_scheduler_handler = isr251 as usize as u64;
+    |                                        ^^^^^^^^
+    |
+help: first cast to a pointer `as *const ()`
+    |
+512 |     let d26_scheduler_handler = isr251 as *const () as usize as u64;
+    |                                        ++++++++++++
+
+warning: direct cast of function item into an integer
+   --> kernel/src/idt.rs:519:35
+    |
+519 |     let spurious_handler = isr255 as usize as u64;
+    |                                   ^^^^^^^^
+    |
+help: first cast to a pointer `as *const ()`
+    |
+519 |     let spurious_handler = isr255 as *const () as usize as u64;
+    |                                   ++++++++++++
+
+warning: direct cast of function item into an integer
+   --> kernel/src/idt.rs:522:34
+    |
+522 |     let syscall_handler = isr128 as usize as u64;
+    |                                  ^^^^^^^^
+    |
+help: first cast to a pointer `as *const ()`
+    |
+522 |     let syscall_handler = isr128 as *const () as usize as u64;
+    |                                  ++++++++++++
+
+warning: direct cast of function item into an integer
+   --> kernel/src/idt.rs:560:31
+    |
+560 |     if nmi_handler != isr_nmi as usize as u64
+    |                               ^^^^^^^^
+    |
+help: first cast to a pointer `as *const ()`
+    |
+560 |     if nmi_handler != isr_nmi as *const () as usize as u64
+    |                               ++++++++++++
+
+warning: `aera-kernel` (bin "aera-kernel" test) generated 37 warnings (run `cargo fix --bin "aera-kernel" -p aera-kernel --tests` to apply 24 suggestions)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 28.72s
+     Running unittests src/lib.rs (target/debug/build/abi/b2a5fdf1441c04f4/out/abi-b2a5fdf1441c04f4)
+
+running 6 tests
+test syscall_contract_tests::syscall_argument_layout_is_stable ... ok
+test syscall_contract_tests::syscall_result_encoding_is_stable ... ok
+test tests::shared_structure_layout_is_stable ... ok
+test tests::syscall_numbers_are_stable ... ok
+test tests::copper_command_constructors_use_stable_opcodes_and_zero_reserved_fields ... ok
+test tests::errno_values_are_stable ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/main.rs (target/debug/build/aera-kernel/fbf24952a88358d3/out/aera_kernel-fbf24952a88358d3)
+
+running 39 tests
+test elf::d47_dependency_graph_tests::d48_signed_relocation_addends_are_checked ... ok
+test elf::d47_dependency_graph_tests::duplicate_reference_is_coalesced_when_not_active ... ok
+test elf::d47_dependency_graph_tests::unseen_dependency_is_added_once ... ok
+test elf::d47_dependency_graph_tests::active_ancestry_reference_is_rejected_as_cycle ... ok
+test elf::d50_gnu_hash_tests::derives_symbol_count_from_gnu_chain_terminator_without_sysv_hash ... ok
+test elf::d50_gnu_hash_tests::empty_gnu_buckets_preserve_unindexed_symbol_prefix ... ok
+test elf::d52_symbol_version_tests::exact_version_resolution_matches_name_and_hash_not_symbol_name_alone ... ok
+test elf::d50_gnu_hash_tests::rejects_gnu_bucket_outside_bounded_symbol_indices ... ok
+test elf::d52_symbol_version_tests::first_default_definition_in_dependency_scope_wins_interposition ... ok
+test elf::d52_symbol_version_tests::rejects_incomplete_verneed_pair ... ok
+test elf::d52_symbol_version_tests::rejects_verneed_auxiliary_offset_into_its_header ... ok
+test elf::d52_symbol_version_tests::retains_exact_verdef_index_hash_and_name_mapping ... ok
+test elf::d52_symbol_version_tests::unversioned_definition_remains_eligible_for_unversioned_import ... ok
+test elf::d52_symbol_version_tests::retains_exact_verneed_index_hash_and_name_mapping ... ok
+test elf::d52_symbol_version_tests::unversioned_import_uses_default_but_not_hidden_nondefault_definition ... ok
+test elf::d52_symbol_version_tests::version_names_are_bounded_nul_terminated_utf8_strings ... ok
+test elf::d52_symbol_version_tests::versym_index_is_bounded_and_hidden_bit_is_ignored_for_index ... ok
+test elf::d52_symbol_version_tests::version_records_have_a_fixed_upper_bound ... ok
+test elf::d53_elf_lifecycle_tests::rejects_array_function_outside_executable_segment ... ok
+test elf::d53_elf_lifecycle_tests::rejects_duplicate_lifecycle_tags_and_unterminated_table ... ok
+test elf::d53_elf_lifecycle_tests::rejects_lifecycle_function_outside_executable_segment ... ok
+test elf::d53_elf_lifecycle_tests::validates_init_fini_and_both_arrays ... ok
+test elf::d53_elf_lifecycle_tests::rejects_unpaired_array_tags_and_unaligned_sizes ... ok
+test fat32_lfn::tests::accepts_valid_long_filename ... ok
+test fat32_lfn::tests::accepts_maximum_255_utf16_unit_name ... ok
+test fat32_lfn::tests::rejects_invalid_entry_attributes ... ok
+test fat32_lfn::tests::rejects_out_of_order_sequence_numbers ... ok
+test fat32_lfn::tests::decodes_valid_surrogate_pair ... ok
+test fat32_lfn::tests::rejects_invalid_short_name_checksum ... ok
+test fat32_lfn::tests::rejects_reserved_sequence_flags ... ok
+test fat32_lfn::tests::rejects_unpaired_high_surrogate ... ok
+test fat32_lfn::tests::rejects_unpaired_low_surrogate ... ok
+test syscall::linux_syscall_tests::star_selectors_match_existing_gdt_user_descriptors ... ok
+test syscall::linux_syscall_tests::linux_errno_translation_uses_linux_numbers ... ok
+test usermode::d51_input_lifecycle_tests::initial_broker_exits_after_one_empty_or_successful_input_poll ... ok
+test syscall::linux_syscall_tests::linux_syscall_frame_matches_saved_register_order ... ok
+test usermode::d51_input_lifecycle_tests::input_clients_check_supervisor_shutdown_before_waiting_for_ipc ... ok
+test usermode::d51_input_lifecycle_tests::replacement_broker_checks_shutdown_before_polling_input ... ok
+test usermode::d51_input_lifecycle_tests::replacement_broker_empty_poll_backs_off_and_shutdown_reaches_exit ... ok
+
+test result: ok. 39 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running unittests src/lib.rs (target/debug/build/aera-linux-abi/d033a03e4e91a51f/out/aera_linux_abi-d033a03e4e91a51f)
+
+running 6 tests
+test tests::linux_error_range_is_exact ... ok
+test tests::linux_stat_layout_matches_x86_64_newfstatat_abi ... ok
+test tests::linux_l3_open_mode_contract_matches_x86_64 ... ok
+test tests::syscall_argument_layout_is_seven_words ... ok
+test tests::linux_l2_memory_and_tls_constants_match_x86_64_abi ... ok
+test tests::syscall_numbers_match_linux_x86_64_contract ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/lib.rs (target/debug/build/aera-qre/adb061c9158d1401/out/aera_qre-adb061c9158d1401)
+
+running 33 tests
+test tests::basis_projection_renormalizes ... ok
+test tests::bell_state_is_normalized_and_correlated ... ok
+test tests::born_probabilities_are_normalized_for_scaled_states ... ok
+test tests::bell_partial_trace_produces_maximally_mixed_reduced_state ... ok
+test tests::circuit_executor_matches_manual_gate_sequence ... ok
+test tests::circuit_rejects_capacity_and_dimension_mismatch ... ok
+test tests::circuit_rejects_invalid_target_before_execution ... ok
+test tests::bounded_shot_histogram_counts_all_samples ... ok
+test tests::density_matrix_from_pure_state_has_unit_purity_and_fidelity ... ok
+test tests::general_pauli_observables_match_bell_state_correlations ... ok
+test tests::deterministic_sampling_repeats_for_same_seed ... ok
+test tests::density_matrix_partial_trace_validates_masks_and_capacity ... ok
+test tests::hadamard_overflow_is_rejected_without_partial_mutation ... ok
+test tests::general_pauli_observables_match_single_qubit_eigenstates ... ok
+test tests::general_pauli_observables_reject_invalid_masks_and_zero_norm ... ok
+test tests::invalid_shot_budget_does_not_advance_rng ... ok
+test tests::measurement_collapses_to_sampled_basis_state ... ok
+test tests::no_std_square_root_handles_normalization_range ... ok
+test tests::pauli_z_expectations_match_bell_correlations ... ok
+test tests::pauli_z_rejects_out_of_range_observable_bits ... ok
+test tests::phase_unitary_preserves_norm_for_complex_superposition ... ok
+test tests::pauli_z_known_basis_signs_and_identity_are_exact ... ok
+test tests::postselection_zero_probability_is_rejected ... ok
+test tests::shot_budget_is_enforced ... ok
+test tests::size_and_index_limits_are_enforced ... ok
+test tests::state_fidelity_is_phase_and_scale_invariant ... ok
+test tests::two_boundary_conditional_probability_is_scale_invariant ... ok
+test tests::unitary_constructor_rejects_non_finite_matrix_entries ... ok
+test tests::two_boundary_conditioning_is_normalized ... ok
+test tests::zero_norm_shot_run_is_rejected_without_consuming_rng ... ok
+test tests::validated_phase_unitary_preserves_norm_and_changes_phase ... ok
+test tests::maximum_shot_budget_on_ten_qubit_state_conserves_all_counts ... ok
+test tests::maximum_qubit_and_shot_budget_conserve_histogram ... ok
+
+test result: ok. 33 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.23s
+
+   Doc-tests abi
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests aera_linux_abi
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests aera_qre
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

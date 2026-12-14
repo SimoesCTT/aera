@@ -1,0 +1,13 @@
+Created /mnt/data/aera-d55-host-fixture-check.img (512 MiB sparse GPT/FAT32 test disk).
+FAT32 geometry: 130301 clusters, 4096-byte clusters.
+VFS executable fixtures: inherited L2/L3/D45-D52 set plus /D53FINI.ELF (Ring-3 reverse-order finalizer fixture) and /AERAVERS.SO (D53 DT_INIT/DT_FINI plus init/fini arrays).
+[HOST-DISK] PASS: initial WRITE.TXT fixture is intact (post-QEMU run must verify the persisted payload).
+[HOST-DISK] PASS: VFS-backed L2-B ELF bytes and FAT32 cluster chain match the source fixture.
+[HOST-DISK] PASS: D45 PT_DYNAMIC main/interpreter and D50 main/dependency ELF bytes and FAT32 chains match source fixtures.
+[HOST-DISK] PASS: D53 interpreter-owned finalizer stack is covered by a separate RW PT_LOAD; interpreter W^X preserved.
+[HOST-DISK] PASS: D50 second dependency RELATIVE/GLOB_DAT/JUMP_SLOT records and writable target segment verified.
+[HOST-DISK] PASS: D50 GNU-hash-only AERASEC.SO and D49 dual-hash regression metadata verified.
+[HOST-DISK] PASS: D52 main/bad-main VERNEED records, exact version hashes, dependency VERDEF records, hidden/default VERSYM flags and FAT32 chains verified.
+[HOST-DISK] PASS: /AERAVERS.SO root-directory 8.3 alias resolves to the exact VFS pathname.
+[HOST-DISK] PASS: D53 dependency direct/array init and fini tags, both RELATIVE array relocations, main init/fini arrays, reverse-order fixture pointers and W^X PT_LOAD metadata verified.
+[HOST-DISK] PASS: D54 protected-mapping probes are present in D53FINI.ELF; D55 finalizer-fault injection is present in AERALD.SO.

@@ -1,0 +1,2155 @@
+--- D54/AERA-README.md
++++ D55/AERA-README.md
+@@ -540,8 +540,9 @@
+ supplied 2026-11-29 Fedora 45 run:
+ 95/95 workspace tests passed, the guest verified main-before-dependency
+ finalizer order, Ring-3 interpreter dispatch completed, and the L2-B process
+-was reaped with inherited D45-D52 and D51 regressions intact. D54 is the
+-current source candidate; see `doc/LINUX-L3-D54-LIFECYCLE-HARDENING.md`.
++was reaped with inherited D45-D52 and D51 regressions intact. D54 mapping-protection guest checks passed in the supplied serial log; the
++post-QEMU disk verifier was not included in that evidence. D55 is the current
++source candidate; see `doc/LINUX-L3-D55-FINALIZER-FAULT-CONTAINMENT.md`.
+ 
+ 
+ ### D53-R2-R1 — dependency lifecycle order groundwork (source candidate)
+@@ -668,3 +669,25 @@
+ disk verification. A deliberate guest callback-fault injection fixture is
+ still outstanding, so fault-containment runtime behavior is not yet verified.
+ 
++
++
++### D55 — Ring-3 finalizer fault-containment verification (source candidate)
++
++D55 adds a deterministic guest fault after the full D53 reverse-order
++finalizer sequence has returned. The dependency direct `DT_FINI` callback
++leaves the shared fixture marker at `0x66`; only that exact state triggers a
++Ring-3 `ud2` in the interpreter after it has emitted the D53 dispatch-complete
++marker. The D54 IDT exception path must identify the active one-shot lifecycle
++claim, log vector 6, switch to the independent process-exit trampoline and
++reap the process.
++
++The runner requires exactly one deliberate-fault marker, exactly one D54
++containment marker, exactly one main-before-dependency finalizer-order marker,
++exactly one interpreter dispatch-completion marker and the process-reaped
++marker. This ensures the test exercises the fault path without replacing the
++D53 callback-order proof, and detects callback replay. The host disk verifier
++checks that the fault injection bytes are present in the interpreter fixture.
++
++D55 expects the same 98 workspace tests as D54. The Fedora 45 Rust build,
++QEMU guest-fault acceptance and post-run disk verification remain pending;
++this package is a source candidate, not runtime-verified.
+--- D54/D55-PACKAGE-NOTES.md
++++ D55/D55-PACKAGE-NOTES.md
+@@ -0,0 +1,19 @@
++# AERA D55 source-candidate package notes
++
++D55 adds a deliberate CPL3 invalid-opcode exception after the complete D53
++Ring-3 finalizer callback sequence. It validates the D54 exception path using
++the one-shot finalizer claim and independent process-exit trampoline. The
++fixture's unique shared-state marker (`0x66`) prevents unrelated interpreter
++uses from triggering the deliberate fault.
++
++The runner is `build-linux-l3-d55.sh` (mode 0755). It expects 98 workspace
++tests and retains D45-D54 regressions, D51 service drain/idle/IRQ checks,
++four-vCPU QEMU and post-QEMU disk verification. The disk verifier checks the
++D55 injection bytes are present in the interpreter image.
++
++This is a source candidate. No Rust test, bare-metal build, ISO or QEMU result
++is claimed from the packaging environment because Cargo, rustc, rustfmt and
++QEMU are unavailable. Run `bash build-linux-l3-d55.sh` on Fedora 45.
++
++The prior D54 runner and source changes are retained. Preserve executable mode
++for both `build-linux-l3-d54.sh` and `build-linux-l3-d55.sh`.
+--- D54/README.md
++++ D55/README.md
+@@ -9,11 +9,12 @@
+ [doc/CONSOLIDATED-ROADMAP.md](doc/CONSOLIDATED-ROADMAP.md) for the roadmap.
+ See [D52 exact-version resolver notes](doc/LINUX-L3-D52-EXACT-VERSION-RESOLVER.md),
+ [D53 ELF lifecycle metadata notes](doc/LINUX-L3-D53-ELF-LIFECYCLE-METADATA.md),
+-and [D54 lifecycle hardening notes](doc/LINUX-L3-D54-LIFECYCLE-HARDENING.md).
+-See [D54 package notes](D54-PACKAGE-NOTES.md) for the source-candidate scope
++[D54 lifecycle hardening notes](doc/LINUX-L3-D54-LIFECYCLE-HARDENING.md),
++and [D55 finalizer fault-containment notes](doc/LINUX-L3-D55-FINALIZER-FAULT-CONTAINMENT.md).
++See [D55 package notes](D55-PACKAGE-NOTES.md) for the source-candidate scope
+ and Fedora 45 acceptance gates.
+ 
+-## Current milestone: D54 Ring-3 lifecycle finalizer hardening (source candidate)
++## Current milestone: D55 Ring-3 finalizer fault containment (source candidate)
+ 
+ D53-R2-R2-R4 is accepted from the supplied 2026-11-29 Fedora 45 run:
+ 95/95 workspace tests passed, the guest proved dependency-before-main
+@@ -22,41 +23,45 @@
+ The inherited D45-D52 regressions, D51 process drain, four-CPU scheduler/SMP
+ workload, graphics, input and BSP idle IRQ gates shown in the logs also passed.
+ 
+-D54 hardens the accepted D53 lifecycle path. It records protected page ranges
+-for the read-only lifecycle manifest, finalizer code page and dedicated
+-finalizer stack; Linux `munmap` and `mprotect` reject overlapping requests.
+-Synchronous user exceptions while the finalizer claim is active are redirected
+-to the existing process-exit cleanup trampoline, while double fault, NMI and
+-machine check remain fatal. The D54 guest fixture exercises mapping-change
+-rejection and preserves the existing reverse-order finalizer regression.
++D54's guest mapping-protection checks have now passed in the supplied serial
++run: all five `munmap`/`mprotect` attempts were rejected, and the D53
++main-before-dependency finalizer sequence and Ring-3 dispatch markers remained
++intact. The supplied serial evidence did not include the post-QEMU disk
++verifier output, so disk persistence acceptance remains separate.
+ 
+-D54 remains a source candidate. Host assembly fixture comparisons, Python
+-syntax, shell syntax and fresh GPT/FAT32 disk verification have passed here.
+-The Rust toolchain and QEMU are not installed in this packaging environment,
+-so Fedora 45 formatting, workspace tests (expected 98), release build, fresh
+-ISO, four-vCPU QEMU and post-run disk verification remain required.
+-A separate deliberate finalizer-callback fault-injection guest fixture is
+-still outstanding, so the new fault-containment branch is not yet runtime
+-verified.
++D55 adds a deterministic `ud2` fault after the D53 finalizer callbacks have
++all returned and the interpreter has emitted its completion marker. The
++injection is gated by the unique finalizer shared-state value `0x66`, reached
++only after the dependency's finalizer completes. The runner requires one
++injection marker, one kernel containment marker (vector 6), one finalizer-order
++marker, one dispatch-completion marker, and successful process reaping. This
++checks the existing D54 exception path while preserving the callback-order
++proof and ensures callbacks are not replayed after the fault.
++
++D55 remains a source candidate. Shell/Python checks, fixture assembly
++comparisons and fresh GPT/FAT32 disk verification are performed here. The Rust
++toolchain and QEMU are not installed in this packaging environment, so Fedora
++45 formatting, workspace tests (expected 98), release build, fresh ISO,
++four-vCPU QEMU and post-run disk verification remain required.
+ 
+ Run on Fedora 45:
+ 
+ ```bash
+-bash build-linux-l3-d54.sh
++bash build-linux-l3-d55.sh
+ ```
+ 
+ The runner writes workspace, serial and debugcon evidence to
+-`linux-l3-d-d54-logs/`. A passing run verifies protected lifecycle mappings,
+-normal finalizer dispatch and inherited regressions; it does not establish
++`linux-l3-d-d55-logs/`. A passing run verifies protected lifecycle mappings,
++normal callback order, deliberate fault containment and inherited regressions; it does not establish
+ physical-PC compatibility.
+ 
+ ## Lean source package
+ 
+-`build-linux-l3-d54.sh` is the active Linux ABI milestone runner. It rebuilds
++`build-linux-l3-d55.sh` is the active Linux ABI milestone runner. It rebuilds
+ the inherited D53 GPT/FAT32 test disk by default, checks the inherited
+ D45-D53 assembly fixtures, runs the full workspace suite, builds the bare-metal kernel, rebuilds
+-a fresh D54 UEFI ISO, and runs four-vCPU QEMU with the inherited runtime gates.
++a fresh D55 UEFI ISO, and runs four-vCPU QEMU with the inherited runtime gates.
+ The D52 R7 boot-media seed and OVMF variable template are retained.
+ 
+-Build integrity: `build-linux-l3-d54.sh` runs `cargo test --workspace` with `pipefail`; any test execution failure stops the build. QEMU acceptance injects a deterministic key-A event and verifies the decoded IRQ1 make/break records in `debugcon.log`.
++Build integrity: `build-linux-l3-d55.sh` runs `cargo test --workspace` with `pipefail`; any test execution failure stops the build. QEMU acceptance injects a deterministic key-A event and verifies the decoded IRQ1 make/break records in `debugcon.log`.
+ 
+--- D54/build-linux-l3-d55.sh
++++ D55/build-linux-l3-d55.sh
+@@ -0,0 +1,488 @@
++#!/usr/bin/env bash
++set -Eeuo pipefail
++
++ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
++cd "$ROOT"
++
++if [[ -n "${AERA_D55_BASE_ISO:-}" ]]; then
++  BASE_ISO="$AERA_D55_BASE_ISO"
++elif [[ -s "$ROOT/aera-linux-l3-d-d46.iso" ]]; then
++  # Prefer the immediately preceding accepted milestone ISO when it is present.
++  BASE_ISO="$ROOT/aera-linux-l3-d-d46.iso"
++else
++  # The source archive does not bundle a D46 output ISO; use the known-good
++  # Limine/UEFI boot-media seed and replace its kernel with this fresh build.
++  BASE_ISO="$ROOT/aera-nmi-r7.iso"
++fi
++OUTPUT_ISO="$ROOT/aera-linux-l3-d-d55.iso"
++KERNEL="$ROOT/target/x86_64-unknown-none/release/aera-kernel"
++LOG_DIR="$ROOT/linux-l3-d-d55-logs"
++DATA_DISK_WAS_EXPLICIT="${AERA_D55_DATA_DISK+x}"
++AERA_D55_DATA_DISK="${AERA_D55_DATA_DISK:-$ROOT/aera-linux-l3-d-d55-data.img}"
++
++for tool in cargo rustup xorriso qemu-system-x86_64 as ld objcopy cmp python3; do
++  command -v "$tool" >/dev/null 2>&1 || {
++    echo "ERROR: required tool '$tool' is missing." >&2
++    exit 2
++  }
++done
++
++[[ -f "$BASE_ISO" ]] || { echo "ERROR: baseline ISO missing: $BASE_ISO" >&2; exit 2; }
++if [[ "$DATA_DISK_WAS_EXPLICIT" == "x" ]]; then
++  [[ -s "$AERA_D55_DATA_DISK" ]] || {
++    echo "ERROR: explicitly selected AERA_D55_DATA_DISK does not exist or is empty: $AERA_D55_DATA_DISK" >&2
++    exit 2
++  }
++  echo '[0/5] Validating the explicitly selected D55 persistent disk and inherited executable fixtures'
++  python3 "$ROOT/doc/verify-linux-l3-d55-disk.py" "$AERA_D55_DATA_DISK"
++else
++  # The source package may contain a disk from an earlier FIX revision. Always
++  # regenerate the default milestone disk so the L2-B child bytes on disk match
++  # the checked-in fixture. Generate beside the destination, verify it, then
++  # atomically replace the stale image. Never overwrite an explicitly supplied
++  # user disk.
++  echo '[0/5] Rebuilding the D55 GPT/FAT32 disk with inherited D52 versioned ELF fixtures'
++  DISK_PARENT="$(dirname -- "$AERA_D55_DATA_DISK")"
++  mkdir -p "$DISK_PARENT"
++  DISK_STAGE="$(mktemp -d "$DISK_PARENT/.d51-disk.XXXXXX")"
++  trap 'rm -rf "$DISK_STAGE"' EXIT
++  python3 "$ROOT/doc/mk-linux-l3-d55-disk.py" "$DISK_STAGE/aera-d53-data.img"
++  python3 "$ROOT/doc/verify-linux-l3-d55-disk.py" "$DISK_STAGE/aera-d53-data.img"
++  mv -f "$DISK_STAGE/aera-d53-data.img" "$AERA_D55_DATA_DISK"
++  rmdir "$DISK_STAGE"
++  trap - EXIT
++fi
++
++if ! rustup target list --installed | grep -qx 'x86_64-unknown-none'; then
++  rustup target add x86_64-unknown-none
++fi
++if ! rustup component list --installed | grep -q '^rustfmt-'; then
++  rustup component add rustfmt
++fi
++
++echo '[1/5] Verifying inherited D45-D52 ELF fixtures and D55 Ring-3 finalizer fault containment'
++FIXTURE_TMP="$(mktemp -d)"
++trap 'rm -rf "$FIXTURE_TMP"' EXIT
++as --64 -o "$FIXTURE_TMP/linux-l3-c-smoke.o" "$ROOT/doc/linux-l3-c-smoke.S"
++ld -nostdlib -Ttext=0x1000 -e _start -o "$FIXTURE_TMP/linux-l3-c-smoke.elf" "$FIXTURE_TMP/linux-l3-c-smoke.o"
++objcopy -O binary -j .text "$FIXTURE_TMP/linux-l3-c-smoke.elf" "$FIXTURE_TMP/linux-l3-c-smoke.bin"
++cmp "$FIXTURE_TMP/linux-l3-c-smoke.bin" "$ROOT/doc/linux-l3-c-smoke.bin"
++as --64 -o "$FIXTURE_TMP/linux-l2-b-child.o" "$ROOT/doc/linux-l2-b-child.S"
++ld -nostdlib -Ttext=0x1000 -e _start -o "$FIXTURE_TMP/linux-l2-b-child.elf" "$FIXTURE_TMP/linux-l2-b-child.o"
++objcopy -O binary -j .text "$FIXTURE_TMP/linux-l2-b-child.elf" "$FIXTURE_TMP/linux-l2-b-child.bin"
++cmp "$FIXTURE_TMP/linux-l2-b-child.bin" "$ROOT/doc/linux-l2-b-child.bin"
++as --64 -o "$FIXTURE_TMP/linux-l3-d45-main.o" "$ROOT/doc/linux-l3-d45-main.S"
++ld -nostdlib -Ttext=0x1000 -e _start -o "$FIXTURE_TMP/linux-l3-d45-main.elf" "$FIXTURE_TMP/linux-l3-d45-main.o"
++objcopy -O binary -j .text "$FIXTURE_TMP/linux-l3-d45-main.elf" "$FIXTURE_TMP/linux-l3-d45-main.bin"
++cmp "$FIXTURE_TMP/linux-l3-d45-main.bin" "$ROOT/doc/linux-l3-d45-main.bin"
++as --64 -o "$FIXTURE_TMP/linux-l3-d45-interpreter.o" "$ROOT/doc/linux-l3-d45-interpreter.S"
++ld -nostdlib -Ttext=0x1000 -e _start -o "$FIXTURE_TMP/linux-l3-d45-interpreter.elf" "$FIXTURE_TMP/linux-l3-d45-interpreter.o"
++objcopy -O binary -j .text "$FIXTURE_TMP/linux-l3-d45-interpreter.elf" "$FIXTURE_TMP/linux-l3-d45-interpreter.bin"
++cmp "$FIXTURE_TMP/linux-l3-d45-interpreter.bin" "$ROOT/doc/linux-l3-d45-interpreter.bin"
++as --64 -o "$FIXTURE_TMP/linux-l3-d55-interpreter.o" "$ROOT/doc/linux-l3-d55-interpreter.S"
++ld -nostdlib -Ttext=0x1000 -e _start -o "$FIXTURE_TMP/linux-l3-d55-interpreter.elf" "$FIXTURE_TMP/linux-l3-d55-interpreter.o"
++objcopy -O binary -j .text "$FIXTURE_TMP/linux-l3-d55-interpreter.elf" "$FIXTURE_TMP/linux-l3-d55-interpreter.bin"
++cmp "$FIXTURE_TMP/linux-l3-d55-interpreter.bin" "$ROOT/doc/linux-l3-d55-interpreter.bin"
++as --64 -o "$FIXTURE_TMP/linux-l3-d53-fini-main.o" "$ROOT/doc/linux-l3-d53-fini-main.S"
++ld -nostdlib -Ttext=0x401000 -e _start -o "$FIXTURE_TMP/linux-l3-d53-fini-main.elf" "$FIXTURE_TMP/linux-l3-d53-fini-main.o"
++objcopy -O binary -j .text "$FIXTURE_TMP/linux-l3-d53-fini-main.elf" "$FIXTURE_TMP/linux-l3-d53-fini-main.bin"
++cmp "$FIXTURE_TMP/linux-l3-d53-fini-main.bin" "$ROOT/doc/linux-l3-d53-fini-main.bin"
++as --64 -o "$FIXTURE_TMP/linux-l3-d50-main.o" "$ROOT/doc/linux-l3-d50-main.S"
++ld -nostdlib -Ttext=0x401000 -e _start -o "$FIXTURE_TMP/linux-l3-d50-main.elf" "$FIXTURE_TMP/linux-l3-d50-main.o"
++objcopy -O binary -j .text "$FIXTURE_TMP/linux-l3-d50-main.elf" "$FIXTURE_TMP/linux-l3-d50-main.bin"
++cmp "$FIXTURE_TMP/linux-l3-d50-main.bin" "$ROOT/doc/linux-l3-d50-main.bin"
++as --64 -o "$FIXTURE_TMP/linux-l3-d47-dependency1.o" "$ROOT/doc/linux-l3-d47-dependency1.S"
++ld -nostdlib -Ttext=0x1000 -e aera_dep_probe -o "$FIXTURE_TMP/linux-l3-d47-dependency1.elf" "$FIXTURE_TMP/linux-l3-d47-dependency1.o"
++objcopy -O binary -j .text "$FIXTURE_TMP/linux-l3-d47-dependency1.elf" "$FIXTURE_TMP/linux-l3-d47-dependency1.bin"
++cmp "$FIXTURE_TMP/linux-l3-d47-dependency1.bin" "$ROOT/doc/linux-l3-d47-dependency1.bin"
++as --64 -o "$FIXTURE_TMP/linux-l3-d50-dependency2.o" "$ROOT/doc/linux-l3-d50-dependency2.S"
++ld -nostdlib -Ttext=0x1000 -e aera_dep_probe2 -o "$FIXTURE_TMP/linux-l3-d50-dependency2.elf" "$FIXTURE_TMP/linux-l3-d50-dependency2.o"
++objcopy -O binary -j .text "$FIXTURE_TMP/linux-l3-d50-dependency2.elf" "$FIXTURE_TMP/linux-l3-d50-dependency2.bin"
++cmp "$FIXTURE_TMP/linux-l3-d50-dependency2.bin" "$ROOT/doc/linux-l3-d50-dependency2.bin"
++
++# D52 versioned ELF fixtures carry dependency direct-init/init-array and
++# direct-fini/fini-array callbacks. D53FINI is execve'd by the existing L2-B
++# process so the Ring-3 interpreter proves both constructor and finalizer order
++# without increasing the eight-PCB workload.
++as --64 -o "$FIXTURE_TMP/linux-l3-d52-main.o" "$ROOT/doc/linux-l3-d52-main.S"
++ld -nostdlib -Ttext=0x401000 -e _start -o "$FIXTURE_TMP/linux-l3-d52-main.elf" "$FIXTURE_TMP/linux-l3-d52-main.o"
++objcopy -O binary -j .text "$FIXTURE_TMP/linux-l3-d52-main.elf" "$FIXTURE_TMP/linux-l3-d52-main.bin"
++cmp "$FIXTURE_TMP/linux-l3-d52-main.bin" "$ROOT/doc/linux-l3-d52-main.bin"
++as --64 -o "$FIXTURE_TMP/linux-l3-d52-bad-main.o" "$ROOT/doc/linux-l3-d52-bad-main.S"
++ld -nostdlib -Ttext=0x401000 -e _start -o "$FIXTURE_TMP/linux-l3-d52-bad-main.elf" "$FIXTURE_TMP/linux-l3-d52-bad-main.o"
++objcopy -O binary -j .text "$FIXTURE_TMP/linux-l3-d52-bad-main.elf" "$FIXTURE_TMP/linux-l3-d52-bad-main.bin"
++cmp "$FIXTURE_TMP/linux-l3-d52-bad-main.bin" "$ROOT/doc/linux-l3-d52-bad-main.bin"
++as --64 -o "$FIXTURE_TMP/linux-l3-d52-dependency.o" "$ROOT/doc/linux-l3-d52-dependency.S"
++ld -nostdlib -Ttext=0x1000 -e aera_version_probe_ver1 -o "$FIXTURE_TMP/linux-l3-d52-dependency.elf" "$FIXTURE_TMP/linux-l3-d52-dependency.o"
++objcopy -O binary -j .text "$FIXTURE_TMP/linux-l3-d52-dependency.elf" "$FIXTURE_TMP/linux-l3-d52-dependency.bin"
++cmp "$FIXTURE_TMP/linux-l3-d52-dependency.bin" "$ROOT/doc/linux-l3-d52-dependency.bin"
++as --64 -o "$FIXTURE_TMP/linux-l2-b-child.o" "$ROOT/doc/linux-l2-b-child.S"
++ld -nostdlib -Ttext=0x1000 -e _start -o "$FIXTURE_TMP/linux-l2-b-child.elf" "$FIXTURE_TMP/linux-l2-b-child.o"
++objcopy -O binary -j .text "$FIXTURE_TMP/linux-l2-b-child.elf" "$FIXTURE_TMP/linux-l2-b-child.bin"
++cmp "$FIXTURE_TMP/linux-l2-b-child.bin" "$ROOT/doc/linux-l2-b-child.bin"
++
++echo '[2/5] Formatting and workspace tests'
++cargo fmt --all
++cargo fmt --all -- --check
++TEST_LOG="$LOG_DIR/workspace-tests.log"
++mkdir -p "$LOG_DIR"
++cargo test --workspace 2>&1 | tee "$TEST_LOG"
++TEST_COUNT="$(awk '/^test result: ok\./ { total += $4 } END { print total + 0 }' "$TEST_LOG")"
++[[ "$TEST_COUNT" -eq 98 ]] || {
++  echo "ERROR: expected 98 workspace tests, observed $TEST_COUNT" >&2
++  exit 4
++}
++for test_name in \
++  'elf::d52_symbol_version_tests::versym_index_is_bounded_and_hidden_bit_is_ignored_for_index' \
++  'elf::d52_symbol_version_tests::version_names_are_bounded_nul_terminated_utf8_strings' \
++  'elf::d52_symbol_version_tests::retains_exact_verneed_index_hash_and_name_mapping' \
++  'elf::d52_symbol_version_tests::retains_exact_verdef_index_hash_and_name_mapping' \
++  'elf::d52_symbol_version_tests::rejects_verneed_auxiliary_offset_into_its_header' \
++  'elf::d52_symbol_version_tests::version_records_have_a_fixed_upper_bound' \
++  'elf::d52_symbol_version_tests::rejects_incomplete_verneed_pair' \
++  'elf::d52_symbol_version_tests::exact_version_resolution_matches_name_and_hash_not_symbol_name_alone' \
++  'elf::d52_symbol_version_tests::unversioned_import_uses_default_but_not_hidden_nondefault_definition' \
++  'elf::d52_symbol_version_tests::first_default_definition_in_dependency_scope_wins_interposition' \
++  'elf::d52_symbol_version_tests::unversioned_definition_remains_eligible_for_unversioned_import' \
++  'elf::d53_elf_lifecycle_tests::runtime_lifecycle_record_applies_load_bias_to_every_address' \
++  'elf::d53_elf_lifecycle_tests::runtime_lifecycle_manifest_is_bounded_and_rejects_duplicate_bias' \
++  'elf::d53_elf_lifecycle_tests::runtime_lifecycle_record_rejects_load_bias_overflow' \
++  'elf::d53_elf_lifecycle_tests::runtime_manifest_preserves_dependency_postorder_and_main_last' \
++  'elf::d53_elf_lifecycle_tests::runtime_lifecycle_target_must_remain_inside_biased_executable_segment' \
++  'elf::d53_elf_lifecycle_tests::validates_init_fini_and_both_arrays' \
++  'elf::d53_elf_lifecycle_tests::rejects_lifecycle_function_outside_executable_segment' \
++  'elf::d53_elf_lifecycle_tests::rejects_array_function_outside_executable_segment' \
++  'elf::d53_elf_lifecycle_tests::rejects_unpaired_array_tags_and_unaligned_sizes' \
++  'elf::d53_elf_lifecycle_tests::rejects_unaligned_lifecycle_array_address' \
++  'elf::d53_elf_lifecycle_tests::rejects_duplicate_lifecycle_tags_and_unterminated_table' \
++  'process::d53_lifecycle_exit_tests::lifecycle_exit_claim_is_exactly_once' \
++  'process::d53_lifecycle_exit_tests::lifecycle_exit_guard_resets_for_replaced_image' \
++  'process::d53_lifecycle_exit_tests::lifecycle_exit_rejects_incomplete_handoff_pair' \
++  'process::d53_lifecycle_exit_tests::finalizer_code_and_stack_are_protected_from_mapping_changes' \
++  'process::d53_lifecycle_exit_tests::finalizer_protection_rejects_unknown_interpreter_layout' \
++  'process::d53_lifecycle_exit_tests::finalizer_fault_containment_is_armed_only_after_exit_claim' \
++  'usermode::d51_input_lifecycle_tests::initial_broker_exits_after_one_empty_or_successful_input_poll' \
++  'usermode::d51_input_lifecycle_tests::replacement_broker_checks_shutdown_before_polling_input' \
++  'usermode::d51_input_lifecycle_tests::replacement_broker_empty_poll_backs_off_and_shutdown_reaches_exit' \
++  'usermode::d51_input_lifecycle_tests::input_clients_check_supervisor_shutdown_before_waiting_for_ipc'; do
++  grep -Fq "test $test_name ... ok" "$TEST_LOG" || {
++    echo "ERROR: required regression test did not pass: $test_name" >&2
++    exit 4
++  }
++done
++
++echo '[3/5] Building AERA kernel for bare-metal x86_64'
++cargo build --release -p aera-kernel --target x86_64-unknown-none
++[[ -s "$KERNEL" ]] || { echo "ERROR: kernel artifact missing: $KERNEL" >&2; exit 3; }
++
++echo '[4/5] Rebuilding a fresh D55 UEFI ISO with the newly compiled kernel'
++rm -f "$OUTPUT_ISO"
++xorriso -indev "$BASE_ISO" -outdev "$OUTPUT_ISO" \
++  -map "$KERNEL" /boot/aera-kernel \
++  -boot_image any replay -commit -end
++[[ -s "$OUTPUT_ISO" ]] || { echo 'ERROR: xorriso did not create the output ISO' >&2; exit 4; }
++
++OVMF_CODE=""
++for candidate in \
++  /usr/share/edk2/ovmf/OVMF_CODE.fd \
++  /usr/share/edk2/ovmf/OVMF_CODE.secboot.fd \
++  /usr/share/OVMF/OVMF_CODE.fd; do
++  if [[ -f "$candidate" ]]; then OVMF_CODE="$candidate"; break; fi
++done
++[[ -n "$OVMF_CODE" ]] || { echo 'ERROR: OVMF_CODE.fd not found; install edk2-ovmf.' >&2; exit 2; }
++
++mkdir -p "$LOG_DIR"
++VARS="$ROOT/OVMF_VARS_LINUX_L3_D_D55.fd"
++cp "$ROOT/OVMF_VARS_R7.fd" "$VARS"
++SERIAL="$LOG_DIR/serial.log"
++DEBUG="$LOG_DIR/debugcon.log"
++rm -f "$SERIAL" "$DEBUG"
++
++echo '[5/5] Booting D53 in four-vCPU QEMU; checking Ring-3 constructor/finalizer dispatch and inherited runtime regressions'
++MONITOR_SOCKET="/tmp/aera-d53-monitor-$$.sock"
++rm -f "$MONITOR_SOCKET"
++qemu-system-x86_64 \
++  -machine q35 -cpu max -smp 4 -m 4G \
++  -device virtio-gpu-pci \
++  -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" \
++  -drive "if=pflash,format=raw,file=$VARS" \
++  -drive "if=ide,format=raw,file=$AERA_D55_DATA_DISK" \
++  -cdrom "$OUTPUT_ISO" -boot d \
++  -serial "file:$SERIAL" \
++  -debugcon "file:$DEBUG" \
++  -monitor "unix:$MONITOR_SOCKET,server=on,wait=off" \
++  -global isa-debugcon.iobase=0xe9 -no-reboot &
++QEMU_PID=$!
++cleanup_qemu() {
++  if [[ -n "${QEMU_PID:-}" ]] && kill -0 "$QEMU_PID" 2>/dev/null; then
++    kill -INT "$QEMU_PID" 2>/dev/null || true
++    wait "$QEMU_PID" 2>/dev/null || true
++  fi
++  rm -f "${MONITOR_SOCKET:-}"
++}
++trap cleanup_qemu EXIT
++
++IDLE_DEADLINE=$((SECONDS + 120))
++QEMU_STOPPED=0
++while (( SECONDS < IDLE_DEADLINE )); do
++  if ! kill -0 "$QEMU_PID" 2>/dev/null; then
++    set +e
++    wait "$QEMU_PID"
++    QEMU_STATUS=$?
++    set -e
++    QEMU_PID=""
++    echo "ERROR: QEMU exited before D53 inherited idle acceptance (status $QEMU_STATUS)." >&2
++    tail -80 "$SERIAL" >&2 || true
++    exit 5
++  fi
++  if [[ "${KEY_INJECTED:-0}" -eq 0 ]] && grep -Fq '[PS2-KBD] PASS: 8042 configured' "$SERIAL"; then
++    echo '[QEMU] Injecting a deterministic PS/2 keyboard make/break event (key A).'
++    python3 - "$MONITOR_SOCKET" <<'PYMON'
++import socket, sys, time
++path = sys.argv[1]
++last = None
++for _ in range(50):
++    client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
++    client.settimeout(1.0)
++    try:
++        client.connect(path)
++        client.recv(4096)
++        client.sendall(b"sendkey a\n")
++        time.sleep(0.35)
++        client.close()
++        last = None
++        break
++    except OSError as exc:
++        last = exc
++        client.close()
++        time.sleep(0.1)
++if last is not None:
++    raise SystemExit(f"could not inject PS/2 keyboard event: {last}")
++PYMON
++    KEY_INJECTED=1
++  fi
++  if grep -Fq '[SCHED-D51] PASS: process table empty, no current or Ready process, input services drained; BSP may enter permanent idle.' "$SERIAL" \
++    && grep -Fq '[SCHED-D51] PASS: final BSP idle context received a hardware IRQ and resumed safely.' "$SERIAL"; then
++    echo '[QEMU] D51 workload drained and BSP completed an idle IRQ wakeup; requesting clean monitor shutdown.'
++    python3 - "$MONITOR_SOCKET" <<'PYMON'
++import socket, sys, time
++path = sys.argv[1]
++last = None
++for _ in range(50):
++    client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
++    client.settimeout(1.0)
++    try:
++        client.connect(path)
++        client.sendall(b"quit\n")
++        client.close()
++        last = None
++        break
++    except OSError as exc:
++        last = exc
++        client.close()
++        time.sleep(0.1)
++if last is not None:
++    raise SystemExit(f"could not request QEMU monitor shutdown: {last}")
++PYMON
++    for _ in {1..10}; do
++      if ! kill -0 "$QEMU_PID" 2>/dev/null; then break; fi
++      sleep 1
++    done
++    if kill -0 "$QEMU_PID" 2>/dev/null; then
++      echo 'ERROR: QEMU did not stop after the monitor quit command.' >&2
++      kill -TERM "$QEMU_PID" 2>/dev/null || true
++    fi
++    set +e
++    wait "$QEMU_PID"
++    QEMU_STATUS=$?
++    set -e
++    QEMU_PID=""
++    QEMU_STOPPED=1
++    break
++  fi
++  sleep 1
++done
++if [[ "$QEMU_STOPPED" -ne 1 ]]; then
++  echo 'ERROR: D53 did not reach inherited workload drain + permanent-idle IRQ acceptance within 120 seconds.' >&2
++  kill -INT "$QEMU_PID" 2>/dev/null || true
++  set +e
++  wait "$QEMU_PID"
++  set -e
++  QEMU_PID=""
++  tail -100 "$SERIAL" >&2 || true
++  exit 5
++fi
++if [[ "$QEMU_STATUS" -ne 0 ]]; then
++  echo "ERROR: QEMU monitor shutdown returned status $QEMU_STATUS." >&2
++  exit "$QEMU_STATUS"
++fi
++
++fail_on_marker() {
++  local marker="$1"
++  local description="$2"
++  if grep -Fq "$marker" "$SERIAL"; then
++    echo "FAIL: $description" >&2
++    grep -F "$marker" "$SERIAL" >&2
++    exit 6
++  fi
++}
++
++# Report the earliest kernel invariant failure before checking disk contents.
++# An unchanged disk after an early guest abort is a consequence, not a storage
++# regression diagnosis.
++fail_on_marker '[PCB-TRACE] CORRUPT' 'Process-table integrity audit failed.'
++fail_on_marker '[PCB-TRACE] STACK-OVERLAP' 'A process stack overlaps its PCB storage.'
++fail_on_marker '[PCB-TRACE] STACK-ALIAS' 'Two live processes share kernel-stack storage.'
++fail_on_marker '[SYSCALL-STACK] FATAL' 'Linux syscall entered on a foreign kernel stack.'
++fail_on_marker '[SYSCALL] FAIL:' 'Aggregate syscall regression counters did not satisfy the acceptance contract.'
++fail_on_marker '[LINUX-ABI] FAIL: execve could not load /D52MAIN.ELF:' 'D52 main image was rejected by the loader; exact reason is printed in serial output.'
++fail_on_marker '[PROCESS] FATAL:' 'Process lifecycle failed.'
++fail_on_marker '[SCHED] FATAL:' 'Scheduler reported a fatal invariant failure.'
++fail_on_marker '[SCHED-D51] FAIL:' 'D51 workload drain or process-table quiescence failed.'
++fail_on_marker '[INPUT-LIFECYCLE] D51 FAIL:' 'D51 input broker exited before all clients retired.'
++fail_on_marker '[INPUT-LIFECYCLE] FATAL:' 'Input service lifecycle encountered a fatal teardown invariant.'
++fail_on_marker 'AERA Linux ABI D52 FAIL:' 'D52 exact-version guest binding, mismatch rejection or image rollback failed.'
++
++require_marker() {
++  local marker="$1"
++  local description="$2"
++  if ! grep -Fq "$marker" "$SERIAL"; then
++    echo "FAIL: $description" >&2
++    echo "Inspect: $SERIAL and $DEBUG" >&2
++    exit 5
++  fi
++}
++
++require_debug_marker() {
++  local marker="$1"
++  local description="$2"
++  if ! grep -Fq "$marker" "$DEBUG"; then
++    echo "FAIL: $description" >&2
++    echo "Inspect: $DEBUG" >&2
++    exit 5
++  fi
++}
++
++require_debug_regex() {
++  local pattern="$1"
++  local description="$2"
++  if ! grep -Eq "$pattern" "$DEBUG"; then
++    echo "FAIL: $description" >&2
++    echo "Inspect: $DEBUG" >&2
++    exit 5
++  fi
++}
++
++require_marker '[GDT] descriptor and selector validation PASS' 'GDT validation failed.'
++require_debug_marker 'SC:1E' 'QEMU did not deliver the injected PS/2 key-A scan code through IRQ1.'
++require_debug_regex 'EV:01E\+[0-9A-F]{2}Q' 'PS/2 key-A make event was not decoded and queued.'
++require_debug_regex 'EV:01E-[0-9A-F]{2}Q' 'PS/2 key-A break event was not decoded and queued.'
++require_marker 'AERA Linux ABI L2-A: mmap/munmap/mprotect/brk/TLS PASS' 'L2-A regression failed.'
++require_marker 'AERA Linux ABI L2-B: failed-execve-preserved + image-replacement PASS' 'L2-B failed-execve preservation or interpreter-to-main transfer failed.'
++require_marker 'AERA Linux ABI L3-D: PT_DYNAMIC + RELATIVE relocation + PT_INTERP PASS' 'D45 interpreter did not verify the applied relocation and transfer control to the main executable.'
++require_marker '[LINUX-ABI] PASS: D48 dependency graph resolved 2 unique object(s), 2 exported function(s); duplicate references coalesced and cycles rejected.' 'D48 dependency graph was not traversed/deduplicated.'
++require_marker '[LINUX-ABI] PASS: D48 resolved 3 main-image symbol relocation(s) (GLOB_DAT/JUMP_SLOT) across the dependency graph.' 'D48 main-image symbol relocations did not resolve.'
++require_marker '[LINUX-ABI] PASS: D48 applied 1 R_X86_64_RELATIVE and 2 GLOB_DAT/JUMP_SLOT relocation(s) inside dependency objects.' 'D48 dependency-side relocations did not all apply.'
++require_marker '[LINUX-ABI] PASS: D49 validated bounded DT_GNU_HASH bloom, bucket and chain metadata against DT_HASH symbols.' 'D49 dual-hash regression did not run.'
++require_marker '[LINUX-ABI] PASS: D50 derived and validated bounded GNU-hash-only dynamic symbol count, bloom, buckets and chains.' 'D50 GNU-hash-only symbol-count derivation did not run.'
++require_marker '[D47] dependency function executed' 'D50 shared-object function was not executed.'
++require_marker 'targeted input-client shutdown wakeups' 'The IPC endpoint self-test did not verify the D51 blocked-client wakeup path.'
++require_marker '[INPUT-LIFECYCLE] D51 initial broker PID' 'D51 initial broker did not retire after its bounded first poll; replacement would depend on physical keyboard input.'
++require_marker '[INPUT-LIFECYCLE] D51 rechecking shutdown gate after replacement broker publication.' 'D51 did not re-evaluate workload drain after publishing the replacement broker.'
++# The supplied run includes real IRQ1 input, so clients can retire after
++# consuming queued events rather than requiring a synthetic shutdown wake.
++# Require the durable lifecycle outcome, not an optional wake-path diagnostic.
++require_marker '[INPUT-LIFECYCLE] D51 clients retired: both Ring-3 input client processes have been reaped.' 'D51 did not retire both input clients.'
++require_marker '[INPUT-LIFECYCLE-TRACE] D51 shutdown gate:' 'D51 supervisor did not emit the process-table drain-gate snapshot.'
++require_marker '[SCHED-D51-TRACE] process exit handoff:' 'D51 scheduler did not emit the selected-process RIP/RSP handoff trace.'
++require_marker '[INPUT-LIFECYCLE] D51 clients retired: both Ring-3 input client processes have been reaped.' 'D51 did not reap both Ring-3 input clients.'
++require_marker '[INPUT-LIFECYCLE] D51 requested replacement-broker shutdown after the final client was reaped.' 'D51 did not request broker shutdown after the final client retired.'
++require_marker '[INPUT-LIFECYCLE] D51 PASS: replacement broker' 'D51 replacement broker did not acknowledge shutdown.'
++require_marker '[INPUT-LIFECYCLE] D51 PASS: broker and both clients exited and were reaped; all input subscriptions and broker generations are retired.' 'D51 final input-service lifecycle summary did not pass.'
++require_marker '[SCHED-D51] PASS: process table empty, no current or Ready process, input services drained; BSP may enter permanent idle.' 'D51 did not prove a fully drained process table and input service lifecycle.'
++require_marker '[SCHED] PASS: Permanent no-runnable-process idle context and IRQ wakeup verified.' 'The existing permanent-idle IRQ regression did not pass.'
++require_marker '[SCHED-D51] PASS: final BSP idle context received a hardware IRQ and resumed safely.' 'The final post-drain BSP idle context did not receive and resume from a hardware IRQ.'
++require_marker 'AERA Linux ABI L3-D50: GNU-hash-only dependency + D49 dual-hash regression + RELA PASS' 'D50 main image did not complete its dynamic-linking checks.'
++require_marker 'AERA Linux ABI D52: exact VER_1 + default VER_2 guest relocations PASS' 'D52 guest did not execute both the exact non-default VER_1 and unversioned default VER_2 bindings.'
++require_marker 'AERA Linux ABI D52: VER_MISSING rejected; original Ring-3 image preserved PASS' 'D52 mismatched version did not fail transactionally while preserving the running process image.'
++require_marker '[LINUX-ABI] PASS: D52 VER_MISSING exact-version relocation rejected; in-progress address space destroyed before execve returned.' 'D52 negative fixture did not reach exact-version resolution and complete address-space rollback.'
++# D52 has Ring-3 guest fixtures for exact non-default VER_1 selection,
++# unversioned default VER_2 selection, and a VER_MISSING relocation failure
++# whose execve return path proves the original image remains runnable.
++require_marker '[LINUX-ABI] PASS: D53 main-object lifecycle metadata validated (init=false, init_array=0, fini=false, fini_array=0); Ring-3 interpreter owns execution.' 'D53 main-object lifecycle metadata parser did not run.'
++require_marker '[LINUX-ABI] PASS: D53 main-object lifecycle metadata validated (init=false, init_array=1, fini=false, fini_array=0); Ring-3 interpreter owns execution.' 'D53 main-object init-array fixture was not parsed.'
++require_marker '[LINUX-ABI] PASS: D53 dependency lifecycle metadata validated at 0x50000000 (init=true, init_array=1, fini=true, fini_array=1); execution remains in Ring-3 interpreter.' 'D53 dependency direct-init/init-array and direct-fini/fini-array metadata was not parsed.'
++require_marker '[LINUX-ABI] PASS: D53 runtime manifest published read-only at' 'D53 bounded lifecycle manifest was not mapped read-only and published through auxv.'
++require_marker 'AERA D53 lifecycle manifest handoff PASS' 'Ring-3 interpreter did not validate the manifest header, bounds and main-last record.'
++require_marker 'AERA D53 Ring-3 constructor dispatch PASS' 'Ring-3 interpreter did not dispatch the manifest constructors.'
++require_marker 'AERA D53 constructor order dependency->main PASS' 'D53 dependency constructor did not run before the main-object constructor.'
++require_marker '[LINUX-ABI] PASS: D53 main-object lifecycle metadata validated (init=false, init_array=1, fini=true, fini_array=1); Ring-3 interpreter owns execution.' 'D53 finalizer fixture main-object lifecycle metadata was not parsed.'
++require_marker 'AERA D53 finalizer fixture main entry PASS' 'D53 finalizer fixture main executable did not observe completed constructors.'
++require_marker 'AERA D54 finalizer mappings immutable PASS' 'D54 did not reject munmap/mprotect attempts against the manifest, interpreter finalizer text and dedicated stack.'
++[[ "$(grep -Fc 'AERA D54 finalizer mappings immutable PASS' "$SERIAL")" -eq 1 ]] || {
++  echo 'FAIL: D54 finalizer mapping-protection fixture did not complete exactly once.' >&2
++  exit 5
++}
++require_marker '[LINUX-ABI] D53 PID ' 'D53 Linux SYS_EXIT was not redirected to the Ring-3 finalizer trampoline.'
++require_marker 'AERA D53 finalizer order main->dependency PASS' 'D53 main/dependency finalizers did not run in reverse dependency order.'
++require_marker 'AERA D53 Ring-3 finalizer dispatch PASS' 'D53 interpreter did not complete Ring-3 finalizer dispatch.'
++require_marker 'AERA D55 deliberate finalizer fault injected' 'D55 did not execute the deliberate Ring-3 finalizer fault injection.'
++require_marker '[LINUX-ABI] D54 finalizer fault contained:' 'The kernel did not contain the deliberate CPL3 finalizer fault.'
++[[ "$(grep -Fc 'AERA D55 deliberate finalizer fault injected' "$SERIAL")" -eq 1 ]] || { echo 'FAIL: D55 fault injection did not occur exactly once.' >&2; exit 5; }
++[[ "$(grep -Fc '[LINUX-ABI] D54 finalizer fault contained:' "$SERIAL")" -eq 1 ]] || { echo 'FAIL: D55 finalizer fault was not contained exactly once.' >&2; exit 5; }
++[[ "$(grep -Fc 'AERA D53 finalizer order main->dependency PASS' "$SERIAL")" -eq 1 ]] || {
++  echo 'FAIL: D53 dependency finalizer order callback did not execute exactly once.' >&2
++  exit 5
++}
++[[ "$(grep -Fc 'AERA D53 Ring-3 finalizer dispatch PASS' "$SERIAL")" -eq 1 ]] || {
++  echo 'FAIL: D53 interpreter finalizer dispatch did not complete exactly once.' >&2
++  exit 5
++}
++if grep -Fq 'AERA D53 FAIL:' "$SERIAL"; then
++  echo 'FAIL: D53 Ring-3 lifecycle fixture reported a callback/dispatch failure.' >&2
++  exit 5
++fi
++require_marker '[LINUX-ABI] PASS: PT_DYNAMIC parsed; 1 R_X86_64_RELATIVE relocation(s) applied at bias 0x40000000.' 'D45 interpreter path did not parse PT_DYNAMIC and apply its RELATIVE relocation.'
++require_marker '[LINUX-ABI] PASS: execve loaded 6144 bytes from persistent VFS path /L2BCHLD.ELF.' 'D43 static VFS-backed child executable did not load.'
++require_marker '[LINUX-ABI] PASS: PT_INTERP /AERALD.SO loaded at 0x40000000; AT_ENTRY=0x401000 placed on initial stack.' 'D45 interpreter was not loaded or AT_ENTRY was not installed.'
++require_marker 'AERA D53 finalizer fixture PT_DYNAMIC + PT_INTERP handoff PASS' 'D53 finalizer fixture did not reach its Ring-3 main entry after interpreter handoff.'
++L2B_PID="$(tr -d '\r' < "$SERIAL" | sed -n 's/.*L2-B execve test process PID \([0-9][0-9]*\) scheduled\./\1/p' | tail -n 1)"
++[[ -n "$L2B_PID" ]] || { echo 'FAIL: L2-B/D50 execve process PID was not reported.' >&2; exit 5; }
++require_marker "[LINUX-ABI] D53 PID $L2B_PID exit redirected to Ring-3 finalizers" 'The D53 finalizer fixture did not execute in the existing L2-B execve process.'
++
++require_marker "[PROCESS] PID $L2B_PID exited and was reaped; scheduling next runnable context." 'D55 faulted finalizer process was not reaped after containment.'
++if ! grep -Eq "\[LINUX-ABI\] D54 finalizer fault contained: PID ${L2B_PID} vector=6 RIP=0x[0-9a-f]+ error=0x[0-9a-f]+" "$SERIAL"; then
++  echo 'FAIL: D55 did not contain the expected user-mode invalid-opcode vector 6 for the L2-B process.' >&2
++  exit 5
++fi
++if grep -Fq '[LINUX-ABI] FATAL: D54 could not contain finalizer fault:' "$SERIAL"; then
++  echo 'FAIL: D55 fault containment fell through to the fatal path.' >&2
++  exit 5
++fi
++require_marker '[LINUX-VFS] PASS: Persistent FAT32 root mounted; filesystem ownership retained beyond boot probe.' 'Persistent FAT32 root was not installed.'
++require_marker 'AERA Linux ABI L3-A: openat/read/close PASS' 'L3-A read/close regression failed.'
++require_marker 'AERA Linux ABI L3-B: write/fsync/lseek/dup PASS' 'L3-B write/fsync/lseek/dup regression failed.'
++require_marker 'AERA Linux ABI L3-C: newfstatat/readlink PASS' 'L3-C metadata/readlink regression failed.'
++L3C_PID="$(tr -d '\r' < "$SERIAL" | sed -n 's/.*L3-C persistent-VFS test process PID \([0-9][0-9]*\) scheduled\./\1/p' | tail -n 1)"
++[[ -n "$L3C_PID" ]] || { echo 'FAIL: L3-C process PID was not reported.' >&2; exit 5; }
++require_marker "[LINUX-ABI] PASS: PID $L3C_PID invoked Linux exit; transferring to managed process cleanup." 'L3-C process did not invoke Linux exit.'
++require_marker "[PROCESS] PID $L3C_PID exited and was reaped; scheduling next runnable context." 'L3-C process was not reaped.'
++
++echo '[PASS] D55 inherited D51 workload drained: Ring-3 input broker and clients reaped; process table empty; BSP entered permanent idle and completed an IRQ wakeup.'
++echo '[PASS] D52 exact VER_1/default VER_2 guest relocations and VER_MISSING transactional execve rejection completed.'
++echo '[PASS] D50 GNU-hash-only + D49 dual-hash + D48 dependency RELA + D45 interpreter regressions completed.'
++
++# Verify the physical disk image only after the guest has demonstrated that
++# L3-B actually ran and L3-C completed. This remains an independent persistence
++# gate rather than a substitute for guest-side functional markers.
++python3 "$ROOT/doc/verify-linux-l3-d55-disk.py" "$AERA_D55_DATA_DISK"
++
++echo
++echo 'AERA D55 deliberate CPL3 finalizer fault containment, D54 mapping protection, D53 Ring-3 constructors/finalizers and inherited D45-D52 Ring-3/QEMU regressions passed.'
++echo "ISO:    $OUTPUT_ISO"
++echo "ISO base: $BASE_ISO"
++echo "Serial: $SERIAL"
++echo "Debug:  $DEBUG"
++echo "Disk:   $AERA_D55_DATA_DISK"
++echo 'Scope: D55 validates D54 protection and exception containment. D54 protects the lifecycle manifest page, fixed interpreter finalizer text page and dedicated 16-KiB finalizer stack from munmap/mprotect; synchronous CPL3 exceptions during active finalization are contained through the independent process-exit trampoline (NMI, double fault and machine check remain fatal). D53 parses and validates bounded DT_INIT, DT_FINI, DT_INIT_ARRAY and DT_FINI_ARRAY metadata for the main image, interpreter and dependency objects; constructs a dependency-post-order/main-last manifest; validates post-relocation lifecycle targets against executable PT_LOAD ranges; maps the manifest read-only/NX; dispatches DT_INIT then forward DT_INIT_ARRAY callbacks in Ring 3; and redirects the first Linux SYS_EXIT to a Ring-3 interpreter trampoline that dispatches reverse-manifest DT_FINI_ARRAY callbacks then DT_FINI before the second SYS_EXIT enters ordinary kernel cleanup. A process-owned guard prevents duplicate finalizer dispatch for one image and is reset on successful execve replacement. Preserves D50 GNU-hash-only + D49 dual-hash + D48 dependency RELA + D45 interpreter + L2/L3 VFS regressions; deterministically drains the replacement Ring-3 input broker after both clients are reaped; verifies zero live PCBs/current/Ready process, BSP permanent idle, timer IRQ wakeup, clean QEMU monitor shutdown and post-QEMU persistent disk integrity.'
++echo 'Limitations: D55 deliberately injects a CPL3 #UD after all D53 finalizer callbacks return; the runner requires containment and process reaping exactly once. D53 lifecycle objects are bounded to the existing five-record manifest and each array is limited to 256 file-backed entries; relocated callback values must name executable PT_LOAD addresses. The finalizer entry is the fixed D45 interpreter fixture offset, and the guard covers one exit-finalization claim per committed image; thread groups/exit_group, cancellation semantics, failed-load non-execution fixtures, future interpreter re-entry and dynamic-loading refcounts remain outside this increment. D52 remains bounded to 32 version records, 64-byte version names, 128 dynamic symbols/object and the existing four-object dependency graph. D51 verifies the bounded boot-time test workload and BSP idle path; it does not implement a general service manager, arbitrary process shutdown API, or SMP scheduler drain. D50 dynamic-linker limitations remain: at most four unique ET_DYN objects/four levels, 128 symbols/object, 32 aggregate exports, function exports, RELA RELATIVE/GLOB_DAT/JUMP_SLOT only; no weak fallback, lazy PLT, COPY/TLS, ET_DYN main, ASLR, real ld-linux or glibc. FAT32 limitations remain unchanged.'
+--- D54/doc/CONSOLIDATED-ROADMAP.md
++++ D55/doc/CONSOLIDATED-ROADMAP.md
+@@ -5,7 +5,7 @@
+ | D37 kernel | D37-C-R7 ACCEPTED: guarded per-CPU NMI IST2, GS-relative entry counters, xAPIC NMI injection, BSP/AP runtime probes, AP IRETQ return and follow-up IPI, and stack-canary verification passed in four-CPU QEMU | D37-C-R7 Fedora 45 formatting, 51 workspace tests, release build, exact-kernel ISO verification and `[SMP-NMI] PASS` QEMU runtime acceptance completed |
+ | FerriFirm | SEC/PEI/DXE source integrated under `firmware/ferrifirm`; current DXE halts | Versioned boot handoff + AERA native entry |
+ | Native boot | Limine is still the active AERA boot contract | Keep Limine path while implementing and testing FerriFirm handoff |
+-| Linux ABI | L1/L2-A/L2-B/L3-A/L3-B/L3-C and D43-D52 accepted by supplied Fedora 45 host-QEMU runs; D53-R2-R2-R4 accepted with 95 workspace tests and Ring-3 reverse-order finalization; D54 source candidate adds protected lifecycle mappings and finalizer-fault containment | Fedora 45 D54 runner (98 workspace tests), QEMU mapping-protection guest checks, post-run disk verification, then a dedicated callback-fault injection fixture |
++| Linux ABI | L1/L2-A/L2-B/L3-A/L3-B/L3-C and D43-D52 accepted by supplied Fedora 45 host-QEMU runs; D53-R2-R2-R4 accepted with 95 workspace tests and Ring-3 reverse-order finalization; D54 mapping-protection guest checks passed in supplied serial evidence (post-QEMU disk verifier not supplied); D55 source candidate adds a deliberate post-finalizer CPL3 #UD containment fixture | Fedora 45 D55 runner (98 workspace tests), QEMU fault-containment and process-reaping checks, post-run disk verification |
+ | Fedora userspace | Not yet running on AERA | Build compatibility incrementally from static ELF to glibc/Bash/coreutils, then RPM/DNF and services |
+ | Physical PC | Not established by supplied QEMU evidence | UEFI/platform discovery and staged real-hardware matrix |
+ 
+@@ -18,7 +18,7 @@
+ 5. Add a second AERA entry path that consumes the new handoff; do not remove Limine yet.
+ 6. L1 is host-QEMU accepted: static Linux ELF `write/getpid/exit`.
+ 7. L2-A anonymous private `mmap`/`munmap`, `mprotect`, `brk`, and FS-base `arch_prctl` are user-reported host-QEMU accepted.
+-8. L2-B constrained `execve` is user-reported host-QEMU accepted. D43-D50 are accepted with their respective VFS/ELF/hash/relocation regressions. D51 orderly input-service teardown and BSP permanent-idle gate are accepted by the supplied R4 Fedora 45 run. D52 is runtime-verified by the supplied 2026-11-29 Fedora 45 run: 79 workspace tests, exact/default versioned guest binding, mismatch rejection with failed-execve preservation, and inherited D45-D51 four-vCPU QEMU gates. D53-R2-R2-R2 is accepted with 92/92 workspace tests and read-only manifest publication/auxv handoff; R2-R2-R3 is accepted with 92/92 tests and dependency-before-main constructor ordering. D53-R2-R2-R4 is accepted by the supplied 2026-11-29 Fedora 45 run: 95/95 workspace tests, main-before-dependency finalizers, Ring-3 interpreter completion, process reaping and inherited D45-D52/D51 gates. D54 is the current source candidate: protected lifecycle manifest/finalizer-code/finalizer-stack mappings, synchronous CPL3 finalizer-fault containment, and guest `munmap`/`mprotect` rejection checks; Fedora 45 runtime acceptance and a deliberate fault-injection guest remain pending.
++8. L2-B constrained `execve` is user-reported host-QEMU accepted. D43-D50 are accepted with their respective VFS/ELF/hash/relocation regressions. D51 orderly input-service teardown and BSP permanent-idle gate are accepted by the supplied R4 Fedora 45 run. D52 is runtime-verified by the supplied 2026-11-29 Fedora 45 run: 79 workspace tests, exact/default versioned guest binding, mismatch rejection with failed-execve preservation, and inherited D45-D51 four-vCPU QEMU gates. D53-R2-R2-R2 is accepted with 92/92 workspace tests and read-only manifest publication/auxv handoff; R2-R2-R3 is accepted with 92/92 tests and dependency-before-main constructor ordering. D53-R2-R2-R4 is accepted by the supplied 2026-11-29 Fedora 45 run: 95/95 workspace tests, main-before-dependency finalizers, Ring-3 interpreter completion, process reaping and inherited D45-D52/D51 gates. D54 protected-mapping guest checks passed in the supplied serial log: five `munmap`/`mprotect` attempts were rejected and the D53 finalizer-order/dispatch markers passed; the post-QEMU disk verifier output was not supplied. D55 is the current source candidate: after the D53 callbacks complete, the interpreter deliberately executes `ud2` while the one-shot exit claim remains active. The D55 runner requires exactly one CPL3 vector-6 containment marker, unchanged callback-order/dispatch markers, process reaping, inherited regressions and post-QEMU disk verification.
+ 
+ 
+ ## Linux ABI implementation update — 2026-11-28
+--- D54/doc/LINUX-L3-D55-FINALIZER-FAULT-CONTAINMENT.md
++++ D55/doc/LINUX-L3-D55-FINALIZER-FAULT-CONTAINMENT.md
+@@ -0,0 +1,51 @@
++# AERA D55 — Ring-3 finalizer fault-containment verification
++
++## Baseline
++
++D55 builds on the D54 source changes and the supplied 2026-11-29 guest serial
++evidence. That run showed all five protected-mapping requests rejected and
++retained the D53 finalizer order and interpreter dispatch markers. The serial
++file did not include the host post-QEMU disk-verifier output, so this note does
++not claim that separate persistence gate passed.
++
++## Fault-injection design
++
++The D53 dependency's finalizer array callback advances the shared fixture
++marker from `0x44` to `0x55`; its direct `DT_FINI` callback requires `0x55`,
++advances it to `0x66`, and emits the existing
++`AERA D53 finalizer order main->dependency PASS` marker. After the interpreter
++has completed every callback and emitted
++`AERA D53 Ring-3 finalizer dispatch PASS`, D55 checks for the unique `0x66`
++state, emits `AERA D55 deliberate finalizer fault injected`, and executes
++`ud2` (CPL3 invalid-opcode exception, vector 6).
++
++The D54 IDT path should recognize the active per-process one-shot lifecycle
++claim, log `[LINUX-ABI] D54 finalizer fault contained`, and jump to the existing
++independent process-exit trampoline. The fault occurs after all callbacks
++return, so it tests containment without suppressing the D53 order proof.
++Exactly-once counts for the order, dispatch, injection and containment markers,
++plus the PID-reaped marker, detect accidental callback replay or a stranded
++process. NMI, double fault and machine check remain fatal.
++
++## Acceptance
++
++Run on Fedora 45:
++
++```bash
++bash build-linux-l3-d55.sh
++```
++
++The runner retains the 98-test D54 workspace gate and inherited D45-D54 guest
++checks. It additionally requires exactly one D55 deliberate-fault marker,
++exactly one vector-6 containment marker, exactly one D53 finalizer-order
++marker, exactly one D53 dispatch-completion marker and successful reaping of
++the L2-B execve process. It then performs the independent post-QEMU disk
++verification.
++
++## Current verification status
++
++Source candidate only. In this packaging environment, shell syntax, Python
++syntax, GNU assembly fixture equivalence and host disk verification can be
++checked. Cargo, rustc, rustfmt and QEMU are unavailable, so Rust formatting,
++98 workspace tests, release build, fresh ISO, guest exception containment
++and post-QEMU persistence remain to be verified on Fedora 45.
+--- D54/doc/linux-l3-d55-interpreter.S
++++ D55/doc/linux-l3-d55-interpreter.S
+@@ -0,0 +1,269 @@
++.intel_syntax noprefix
++.section .text
++.global _start
++_start:
++    # The D45 loader must apply R_X86_64_RELATIVE to 0x40003000.
++    movabs rbx, 0x40003000
++    mov rax, qword ptr [rbx]
++    movabs rcx, 0x40001234
++    cmp rax, rcx
++    jne .fail
++
++    # Validate Linux x86-64 auxiliary-vector values before AT_ENTRY transfer.
++    lea rbx, [rsp + 24]
++    xor r12, r12                # AT_ENTRY value
++    xor r13, r13                # AT_* validation bitset
++    xor r14, r14                # D53 lifecycle manifest pointer
++.scan_auxv:
++    mov rax, qword ptr [rbx]
++    test rax, rax
++    jz .finish
++    mov rdx, qword ptr [rbx + 8]
++    cmp rax, 9                  # AT_ENTRY
++    jne .check_base
++    test rdx, rdx
++    jz .fail
++    mov r12, rdx
++.check_base:
++    cmp rax, 7                  # AT_BASE
++    jne .check_phdr
++    cmp rdx, 0x40000000
++    jne .fail
++    or r13, 1
++.check_phdr:
++    cmp rax, 3                  # AT_PHDR
++    jne .check_phent
++    cmp rdx, 0x400040
++    jne .fail
++    or r13, 2
++.check_phent:
++    cmp rax, 4                  # AT_PHENT
++    jne .check_phnum
++    cmp rdx, 56
++    jne .fail
++    or r13, 4
++.check_phnum:
++    cmp rax, 5                  # AT_PHNUM (D45: 3 headers; D46 main: 4 headers)
++    jne .check_pagesz
++    cmp rdx, 3
++    je .phnum_ok
++    cmp rdx, 4
++    jne .fail
++.phnum_ok:
++    or r13, 8
++.check_pagesz:
++    cmp rax, 6                  # AT_PAGESZ
++    jne .check_lifecycle
++    cmp rdx, 4096
++    jne .fail
++    or r13, 16
++.check_lifecycle:
++    cmp rax, 0x6fff0001         # AT_AERA_LIFECYCLE (private D53 tag)
++    jne .next
++    test rdx, rdx
++    jz .fail
++    mov r14, rdx
++    or r13, 32
++.next:
++    add rbx, 16
++    jmp .scan_auxv
++.finish:
++    cmp r13, 63
++    jne .fail
++    test r12, r12
++    jz .fail
++
++    # Validate the fixed-layout, read-only D53 descriptor and ensure the
++    # main executable is the final lifecycle record (load_bias == 0).
++    movabs rcx, 0x414552414c494645
++    cmp qword ptr [r14], rcx
++    jne .fail
++    cmp qword ptr [r14 + 8], 1
++    jne .fail
++    mov r15, qword ptr [r14 + 16]
++    cmp r15, 1
++    jb .fail
++    cmp r15, 5
++    ja .fail
++    dec r15
++    imul r15, r15, 56
++    add r15, 24
++    add r15, r14
++    cmp qword ptr [r15], 0
++    jne .fail
++
++    mov eax, 1
++    mov edi, 1
++    lea rsi, [rip + .manifest_ok]
++    mov edx, .manifest_ok_end - .manifest_ok
++    syscall
++
++    # D53-R2-R2-R3: dispatch constructors in manifest order. The kernel has
++    # already checked every target against the owning object's executable
++    # PT_LOAD ranges after relocation. The manifest is read-only to Ring 3.
++    # SysV AMD64 callee-saved registers retain the iteration state across
++    # constructor calls; RSP is 16-byte aligned immediately before each call.
++    mov r13, qword ptr [r14 + 16]       # bounded object_count (1..5)
++    xor r15d, r15d                     # object index
++.object_loop:
++    cmp r15, r13
++    jae .constructors_done
++    imul rdi, r15, 56
++    lea rdi, [r14 + rdi + 24]          # current LifecycleRuntimeRecord
++    mov rax, qword ptr [rdi + 8]       # DT_INIT
++    test rax, rax
++    jz .init_array
++    call rax
++.init_array:
++    imul rdi, r15, 56
++    lea rdi, [r14 + rdi + 24]
++    mov rbx, qword ptr [rdi + 16]      # relocated DT_INIT_ARRAY
++    mov rbp, qword ptr [rdi + 24]      # bounded entry count
++    cmp rbp, 256
++    ja .fail
++    test rbp, rbp
++    jz .next_object
++    test rbx, rbx
++    jz .fail
++    xor esi, esi                      # array index
++.array_loop:
++    cmp rsi, rbp
++    jae .next_object
++    mov rax, qword ptr [rbx + rsi*8]
++    inc rsi
++    test rax, rax                     # ELF permits null slots
++    jz .array_loop
++    cmp rax, -1                       # ignore the reserved -1 sentinel
++    je .array_loop
++    push rsi
++    sub rsp, 8                        # maintain 16-byte call-site alignment
++    call rax
++    add rsp, 8
++    pop rsi
++    jmp .array_loop
++.next_object:
++    inc r15
++    jmp .object_loop
++
++.constructors_done:
++    mov eax, 1
++    mov edi, 1
++    lea rsi, [rip + .constructors_ok]
++    mov edx, .constructors_ok_end - .constructors_ok
++    syscall
++    jmp r12                           # Transfer to the main ET_EXEC entry.
++.fail:
++    mov eax, 60
++    mov edi, 127
++    syscall
++    jmp .
++
++.manifest_ok:
++    .ascii "AERA D53 lifecycle manifest handoff PASS\n"
++.manifest_ok_end:
++.constructors_ok:
++    .ascii "AERA D53 Ring-3 constructor dispatch PASS\n"
++.constructors_ok_end:
++
++# D53-R2-R2-R4: process-exit finalizers. The kernel redirects the first
++# Linux SYS_EXIT back to this Ring-3 entry with RDI=read-only manifest and
++# RSI=original exit status. Manifest records are dependency post-order with
++# main last, so teardown walks records in reverse: main, then dependencies.
++# Within each object, DT_FINI_ARRAY is reverse-iterated before DT_FINI.
++.global aera_d53_fini_entry
++.org 0x400
++aera_d53_fini_entry:
++    # Use the interpreter-owned RW PT_LOAD finalizer stack rather than
++    # trusting the exiting application's possibly unaligned/near-guard RSP.
++    mov rsp, 0x40008000
++    and rsp, -16
++    mov r13, rdi                       # manifest pointer
++    mov r12, rsi                       # preserve requested exit status
++    movabs rcx, 0x414552414c494645
++    cmp qword ptr [r13], rcx
++    jne .fini_fail
++    cmp qword ptr [r13 + 8], 1
++    jne .fini_fail
++    mov rbx, qword ptr [r13 + 16]      # object count
++    cmp rbx, 1
++    jb .fini_fail
++    cmp rbx, 5
++    ja .fini_fail
++    dec rbx                            # reverse object index
++.fini_object_loop:
++    imul rax, rbx, 56
++    lea r15, [r13 + rax + 24]         # current lifecycle record
++    mov r14, qword ptr [r15 + 40]     # DT_FINI_ARRAY (callee-saved across callbacks)
++    mov rbp, qword ptr [r15 + 48]     # bounded array count
++    cmp rbp, 256
++    ja .fini_fail
++    test rbp, rbp
++    jz .fini_direct
++    test r14, r14
++    jz .fini_fail
++.fini_array_loop:
++    test rbp, rbp
++    jz .fini_direct
++    dec rbp
++    mov rax, qword ptr [r14 + rbp*8]
++    test rax, rax                     # null entries are ignored
++    jz .fini_array_loop
++    cmp rax, -1                       # reserved sentinel is ignored
++    je .fini_array_loop
++    call rax
++    jmp .fini_array_loop
++.fini_direct:
++    mov rax, qword ptr [r15 + 32]     # DT_FINI follows DT_FINI_ARRAY
++    test rax, rax
++    jz .fini_next_object
++    call rax
++.fini_next_object:
++    test rbx, rbx
++    jz .fini_complete
++    dec rbx
++    jmp .fini_object_loop
++.fini_complete:
++    mov eax, 1
++    mov edi, 1
++    lea rsi, [rip + .finalizers_ok]
++    mov edx, .finalizers_ok_end - .finalizers_ok
++    syscall
++
++    # D55 deliberately faults only after the complete D53 callback sequence
++    # has returned. The dependency DT_FINI leaves the shared marker at 0x66;
++    # this unique fixture state arms a CPL3 #UD while the one-shot lifecycle
++    # claim is still active. The kernel must contain the fault and reap this
++    # process without re-entering any finalizer callback.
++    movabs rax, 0x402018
++    cmp qword ptr [rax], 0x66
++    jne .normal_finalizer_exit
++    mov eax, 1
++    mov edi, 1
++    lea rsi, [rip + .d55_fault_injected]
++    mov edx, .d55_fault_injected_end - .d55_fault_injected
++    syscall
++    ud2
++.normal_finalizer_exit:
++    mov eax, 60
++    mov edi, r12d
++    syscall
++    jmp .
++.fini_fail:
++    mov eax, 1
++    mov edi, 1
++    lea rsi, [rip + .finalizers_fail]
++    mov edx, .finalizers_fail_end - .finalizers_fail
++    syscall
++    mov eax, 60
++    mov edi, 127
++    syscall
++    jmp .
++.finalizers_ok:
++    .ascii "AERA D53 Ring-3 finalizer dispatch PASS\n"
++.finalizers_ok_end:
++.d55_fault_injected:
++    .ascii "AERA D55 deliberate finalizer fault injected\n"
++.d55_fault_injected_end:
++.finalizers_fail:
++    .ascii "AERA D53 FAIL: Ring-3 finalizer manifest/dispatch invalid\n"
++.finalizers_fail_end:
+--- D54/doc/mk-linux-l3-d55-disk.py
++++ D55/doc/mk-linux-l3-d55-disk.py
+@@ -0,0 +1,692 @@
++#!/usr/bin/env python3
++"""Create the deterministic GPT/FAT32 disk used by D55 and inherited D45-D54 ELF QEMU gates.
++
++This is host-side test-fixture tooling. It does not modify the source tree's
++boot ISO or any user-provided disk image.
++"""
++from __future__ import annotations
++
++import argparse
++import os
++import struct
++import uuid
++import zlib
++from pathlib import Path
++
++SECTOR = 512
++DISK_SECTORS = 1_048_576  # 512 MiB
++PARTITION_FIRST = 2_048
++PARTITION_SECTORS = 1_044_480
++PARTITION_LAST = PARTITION_FIRST + PARTITION_SECTORS - 1
++ENTRY_COUNT = 128
++ENTRY_SIZE = 128
++ENTRY_SECTORS = ENTRY_COUNT * ENTRY_SIZE // SECTOR
++RESERVED = 32
++FAT_COUNT = 2
++SECTORS_PER_FAT = 1_018
++SECTORS_PER_CLUSTER = 8
++FIRST_DATA = RESERVED + FAT_COUNT * SECTORS_PER_FAT
++CLUSTER_COUNT = (PARTITION_SECTORS - FIRST_DATA) // SECTORS_PER_CLUSTER
++
++ESP_GUID_ON_DISK = bytes.fromhex("28732ac11ff8d211ba4b00a0c93ec93b")
++
++
++def put_at(fp, offset: int, data: bytes) -> None:
++    fp.seek(offset)
++    fp.write(data)
++
++
++def gpt_header(current: int, backup: int, entries_lba: int, entries_crc: int,
++               disk_guid: bytes, first_usable: int, last_usable: int) -> bytes:
++    h = bytearray(SECTOR)
++    h[0:8] = b"EFI PART"
++    struct.pack_into("<IIII", h, 8, 0x00010000, 92, 0, 0)
++    struct.pack_into("<QQQQ", h, 24, current, backup, first_usable, last_usable)
++    h[56:72] = disk_guid
++    struct.pack_into("<QIII", h, 72, entries_lba, ENTRY_COUNT, ENTRY_SIZE, entries_crc)
++    struct.pack_into("<I", h, 16, zlib.crc32(h[:92]) & 0xFFFFFFFF)
++    return bytes(h)
++
++
++def short_checksum(name: bytes) -> int:
++    value = 0
++    for byte in name:
++        value = (((value & 1) << 7) | (value >> 1))
++        value = (value + byte) & 0xFF
++    return value
++
++
++def short_entry(name: bytes, cluster: int, size: int) -> bytes:
++    e = bytearray(32)
++    e[0:11] = name
++    e[11] = 0x20
++    struct.pack_into("<H", e, 20, (cluster >> 16) & 0xFFFF)
++    struct.pack_into("<H", e, 26, cluster & 0xFFFF)
++    struct.pack_into("<I", e, 28, size)
++    return bytes(e)
++
++
++def lfn_entries(name: str, alias: bytes) -> list[bytes]:
++    units = list(name.encode("utf-16le"))
++    words = list(struct.unpack("<" + "H" * (len(units) // 2), bytes(units)))
++    words.append(0)
++    total = (len(words) + 12) // 13
++    words.extend([0xFFFF] * (total * 13 - len(words)))
++    positions = (1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30)
++    result = []
++    checksum = short_checksum(alias)
++    for sequence in range(total, 0, -1):
++        entry = bytearray(32)
++        entry[0] = sequence | (0x40 if sequence == total else 0)
++        entry[11] = 0x0F
++        entry[12] = 0
++        entry[13] = checksum
++        entry[26:28] = b"\0\0"
++        chunk = words[(sequence - 1) * 13:sequence * 13]
++        for pos, word in zip(positions, chunk):
++            struct.pack_into("<H", entry, pos, word)
++        result.append(bytes(entry))
++    return result
++
++
++def build_l2b_child_elf() -> bytes:
++    """Wrap the checked-in L2-B child machine code as the kernel ELF loader does."""
++    code = (Path(__file__).resolve().parent / "linux-l2-b-child.bin").read_bytes()
++    if len(code) > 0x800:
++        raise SystemExit("L2-B child fixture exceeds its ELF PT_LOAD window")
++    image = bytearray(0x1800)
++    image[0:7] = b"\x7fELF\x02\x01\x01"
++    struct.pack_into("<HHIQQQIHHHHHH", image, 16,
++                     2, 62, 1, 0x00400000, 64, 0, 0,
++                     64, 56, 1, 0, 0, 0)
++    struct.pack_into("<IIQQQQQQ", image, 64,
++                     1, 5, 0x1000, 0x00400000, 0,
++                     len(code), 0x800, 0x1000)
++    image[0x1000:0x1000 + len(code)] = code
++    return bytes(image)
++
++
++
++def build_d45_main_elf() -> bytes:
++    code = (Path(__file__).resolve().parent / "linux-l3-d45-main.bin").read_bytes()
++    image = bytearray(0x2000)
++    interp = b"/AERALD.SO\0"
++    image[0:7] = b"\x7fELF\x02\x01\x01"
++    struct.pack_into("<HHIQQQIHHHHHH", image, 16, 2, 62, 1, 0x00401000,
++                     64, 0, 0, 64, 56, 3, 0, 0, 0)
++    # PT_LOAD contains the ELF/program headers, PT_INTERP and PT_DYNAMIC.
++    struct.pack_into("<IIQQQQQQ", image, 64, 1, 5, 0, 0x00400000, 0,
++                     len(image), len(image), 0x1000)
++    struct.pack_into("<IIQQQQQQ", image, 120, 3, 4, 0x200, 0, 0,
++                     len(interp), len(interp), 1)
++    struct.pack_into("<IIQQQQQQ", image, 176, 2, 4, 0x300, 0x00400300, 0,
++                     16, 16, 8)
++    image[0x200:0x200 + len(interp)] = interp
++    struct.pack_into("<QQ", image, 0x300, 0, 0)  # DT_NULL: no main-image relocations.
++    if len(code) > 0x1000:
++        raise SystemExit("D45 main fixture exceeds its executable segment")
++    image[0x1000:0x1000 + len(code)] = code
++    return bytes(image)
++
++
++def build_d45_interpreter_elf() -> bytes:
++    code = (Path(__file__).resolve().parent / "linux-l3-d55-interpreter.bin").read_bytes()
++    image = bytearray(0x4000)
++    image[0:7] = b"\x7fELF\x02\x01\x01"
++    struct.pack_into("<HHIQQQIHHHHHH", image, 16, 3, 62, 1, 0x1000,
++                     64, 0, 0, 64, 56, 4, 0, 0, 0)
++    # RX code/header segment, R dynamic metadata/RELA segment, RW relocation target.
++    struct.pack_into("<IIQQQQQQ", image, 64, 1, 5, 0, 0, 0,
++                     0x2000, 0x2000, 0x1000)
++    struct.pack_into("<IIQQQQQQ", image, 120, 1, 4, 0x2000, 0x2000, 0,
++                     0x1000, 0x1000, 0x1000)
++    struct.pack_into("<IIQQQQQQ", image, 176, 1, 6, 0x3000, 0x3000, 0,
++                     0x1000, 0x5000, 0x1000)
++    struct.pack_into("<IIQQQQQQ", image, 232, 2, 4, 0x2000, 0x2000, 0,
++                     64, 64, 8)
++    # PT_DYNAMIC: DT_RELA=0x2100, DT_RELASZ=24, DT_RELAENT=24, DT_NULL.
++    struct.pack_into("<QQQQQQQQ", image, 0x2000,
++                     7, 0x2100, 8, 24, 9, 24, 0, 0)
++    # One symbol-free R_X86_64_RELATIVE: *(base+0x3000) = base + 0x1234.
++    struct.pack_into("<QQq", image, 0x2100, 0x3000, 8, 0x1234)
++    if len(code) > 0x1000:
++        raise SystemExit("D45 interpreter fixture exceeds its executable segment")
++    image[0x1000:0x1000 + len(code)] = code
++    return bytes(image)
++
++
++def build_d53_fini_main_elf() -> bytes:
++    code = (Path(__file__).resolve().parent / "linux-l3-d53-fini-main.bin").read_bytes()
++    image = bytearray(0x3000)
++    interp = b"/AERALD.SO\0"
++    image[0:7] = b"\x7fELF\x02\x01\x01"
++    struct.pack_into("<HHIQQQIHHHHHH", image, 16, 2, 62, 1, 0x00401000,
++                     64, 0, 0, 64, 56, 4, 0, 0, 0)
++    # Separate RX code and RW dynamic/lifecycle data preserve W^X.
++    struct.pack_into("<IIQQQQQQ", image, 64, 1, 5, 0, 0x00400000, 0,
++                     0x2000, 0x2000, 0x1000)
++    struct.pack_into("<IIQQQQQQ", image, 120, 1, 6, 0x2000, 0x00402000, 0,
++                     0x1000, 0x1000, 0x1000)
++    struct.pack_into("<IIQQQQQQ", image, 176, 3, 4, 0x200, 0, 0,
++                     len(interp), len(interp), 1)
++    strings = b"\0AERAVERS.SO\0"
++    dynamic = [
++        (1, 1),                         # DT_NEEDED AERAVERS.SO
++        (4, 0x00402360),                # DT_HASH: one null symbol
++        (5, 0x00402300),                # DT_STRTAB
++        (6, 0x00402340),                # DT_SYMTAB
++        (10, len(strings)),             # DT_STRSZ
++        (11, 24),                       # DT_SYMENT
++        (13, 0x00401440),                # DT_FINI
++        (25, 0x00402020), (27, 8),      # DT_INIT_ARRAY
++        (26, 0x00402028), (28, 8),      # DT_FINI_ARRAY
++        (0, 0),
++    ]
++    struct.pack_into("<IIQQQQQQ", image, 232, 2, 6, 0x2100, 0x00402100, 0,
++                     len(dynamic) * 16, len(dynamic) * 16, 8)
++    image[0x200:0x200 + len(interp)] = interp
++    for index, pair in enumerate(dynamic):
++        struct.pack_into("<QQ", image, 0x2100 + index * 16, *pair)
++    image[0x2300:0x2300 + len(strings)] = strings
++    struct.pack_into("<IBBHQQ", image, 0x2340, 0, 0, 0, 0, 0, 0)
++    struct.pack_into("<IIII", image, 0x2360, 1, 1, 0, 0)
++    struct.pack_into("<QQ", image, 0x2020, 0x00401400, 0x00401420)
++    if len(code) > 0x1000:
++        raise SystemExit("D53 finalizer main fixture exceeds its executable segment")
++    image[0x1000:0x1000 + len(code)] = code
++    return bytes(image)
++
++
++
++def build_d46_main_elf() -> bytes:
++    code = (Path(__file__).resolve().parent / "linux-l3-d46-main.bin").read_bytes()
++    image = bytearray(0x3000)
++    interp = b"/AERALD.SO\0"
++    image[0:7] = b"\x7fELF\x02\x01\x01"
++    struct.pack_into("<HHIQQQIHHHHHH", image, 16, 2, 62, 1, 0x00401000, 64, 0, 0, 64, 56, 4, 0, 0, 0)
++    struct.pack_into("<IIQQQQQQ", image, 64, 1, 5, 0, 0x00400000, 0, 0x2000, 0x2000, 0x1000)
++    struct.pack_into("<IIQQQQQQ", image, 120, 1, 6, 0x2000, 0x00402000, 0, 0x1000, 0x1000, 0x1000)
++    struct.pack_into("<IIQQQQQQ", image, 176, 3, 4, 0x200, 0, 0, len(interp), len(interp), 1)
++    struct.pack_into("<IIQQQQQQ", image, 232, 2, 4, 0x2100, 0x00402100, 0, 176, 176, 8)
++    image[0x200:0x200 + len(interp)] = interp
++    # Two independent DT_NEEDED roots; the graph loader also deduplicates
++    # transitive references and rejects active-ancestry cycles.
++    dynamic = [(1, 1), (1, 12), (4, 0x00402300), (5, 0x00402340), (6, 0x00402380),
++               (7, 0x00402200), (8, 48), (9, 24), (10, 38), (11, 24), (0, 0)]
++    for i, pair in enumerate(dynamic): struct.pack_into("<QQ", image, 0x2100 + i * 16, *pair)
++    struct.pack_into("<QQq", image, 0x2200, 0x00402000, (1 << 32) | 6, 0)
++    struct.pack_into("<QQq", image, 0x2218, 0x00402008, (1 << 32) | 7, 0)
++    struct.pack_into("<IIII", image, 0x2300, 1, 2, 1, 0)
++    strings = b"\0AERALIB.SO\0AERASEC.SO\0aera_dep_probe\0"
++    image[0x2340:0x2340 + len(strings)] = strings
++    # ELF64 symbol: st_name=23, STB_GLOBAL|STT_FUNC, undefined in main.
++    struct.pack_into("<IBBHQQ", image, 0x2398, 23, 0x12, 0, 0, 0, 0)
++    if len(code) > 0x1000: raise SystemExit("D46 main code exceeds RX segment")
++    image[0x1000:0x1000 + len(code)] = code
++    return bytes(image)
++
++
++def build_d46_dependency_elf() -> bytes:
++    code = (Path(__file__).resolve().parent / "linux-l3-d47-dependency1.bin").read_bytes()
++    image = bytearray(0x2000)
++    image[0:7] = b"\x7fELF\x02\x01\x01"
++    struct.pack_into("<HHIQQQIHHHHHH", image, 16, 3, 62, 1, 0x1000, 64, 0, 0, 64, 56, 2, 0, 0, 0)
++    struct.pack_into("<IIQQQQQQ", image, 64, 1, 5, 0, 0, 0, 0x2000, 0x2000, 0x1000)
++    struct.pack_into("<IIQQQQQQ", image, 120, 2, 4, 0x1800, 0x1800, 0, 112, 112, 8)
++    dynamic = [(4, 0x1900), (5, 0x1940), (6, 0x1980), (10, 16), (11, 24),
++               (0x6ffffef5, 0x1A00), (0, 0)]
++    for i, pair in enumerate(dynamic): struct.pack_into("<QQ", image, 0x1800 + i * 16, *pair)
++    struct.pack_into("<IIII", image, 0x1900, 1, 2, 1, 0)
++    strings = b"\0aera_dep_probe\0"
++    image[0x1940:0x1940 + len(strings)] = strings
++    struct.pack_into("<IBBHQQ", image, 0x1998, 1, 0x12, 0, 1, 0x1000, 0)
++    _write_gnu_hash(image, 0x1A00, {1: b"aera_dep_probe"}, 2, 1)
++    if len(code) > 0x800: raise SystemExit("D46 dependency code exceeds RX fixture window")
++    image[0x1000:0x1000 + len(code)] = code
++    return bytes(image)
++
++def _gnu_hash(name: bytes) -> int:
++    value = 5381
++    for byte in name:
++        value = ((value * 33) + byte) & 0xFFFFFFFF
++    return value
++
++
++def _write_gnu_hash(image: bytearray, offset: int, names_by_symbol: dict[int, bytes],
++                    symbol_count: int, symbol_offset: int) -> None:
++    # Bounded one-bucket GNU hash fixture. Undefined symbols before
++    # symbol_offset remain in .dynsym but are intentionally not indexed.
++    bucket_count = 1
++    bloom_count = 1
++    bloom_shift = 5
++    hashes = [(index, _gnu_hash(name)) for index, name in sorted(names_by_symbol.items())]
++    struct.pack_into("<IIII", image, offset, bucket_count, symbol_offset, bloom_count, bloom_shift)
++    bloom = 0
++    for _, value in hashes:
++        bloom |= 1 << (value % 64)
++        bloom |= 1 << ((value >> bloom_shift) % 64)
++    struct.pack_into("<Q", image, offset + 16, bloom)
++    bucket = hashes[0][0] if hashes else 0
++    struct.pack_into("<I", image, offset + 24, bucket)
++    for i, (symbol_index, value) in enumerate(hashes):
++        terminal = i == len(hashes) - 1
++        struct.pack_into("<I", image, offset + 28 + (symbol_index - symbol_offset) * 4,
++                         value | (1 if terminal else 0))
++
++
++def build_d50_main_elf() -> bytes:
++    code = (Path(__file__).resolve().parent / "linux-l3-d50-main.bin").read_bytes()
++    image = bytearray(0x3000)
++    interp = b"/AERALD.SO\0"
++    image[0:7] = b"\x7fELF\x02\x01\x01"
++    struct.pack_into("<HHIQQQIHHHHHH", image, 16, 2, 62, 1, 0x00401000, 64, 0, 0, 64, 56, 4, 0, 0, 0)
++    struct.pack_into("<IIQQQQQQ", image, 64, 1, 5, 0, 0x00400000, 0, 0x2000, 0x2000, 0x1000)
++    struct.pack_into("<IIQQQQQQ", image, 120, 1, 6, 0x2000, 0x00402000, 0, 0x1000, 0x1000, 0x1000)
++    struct.pack_into("<IIQQQQQQ", image, 176, 3, 4, 0x200, 0, 0, len(interp), len(interp), 1)
++    struct.pack_into("<IIQQQQQQ", image, 232, 2, 4, 0x2100, 0x00402100, 0, 192, 192, 8)
++    image[0x200:0x200 + len(interp)] = interp
++    dynamic = [(1, 1), (1, 12), (4, 0x00402300), (5, 0x00402340), (6, 0x00402380),
++               (7, 0x00402200), (8, 72), (9, 24), (10, 54), (11, 24),
++               (0x6ffffef5, 0x00402400), (0, 0)]
++    for i, pair in enumerate(dynamic): struct.pack_into("<QQ", image, 0x2100 + i * 16, *pair)
++    struct.pack_into("<QQq", image, 0x2200, 0x00402000, (1 << 32) | 6, 0)
++    struct.pack_into("<QQq", image, 0x2218, 0x00402008, (1 << 32) | 7, 0)
++    struct.pack_into("<QQq", image, 0x2230, 0x00402010, (2 << 32) | 7, 0)
++    struct.pack_into("<IIII", image, 0x2300, 1, 3, 1, 0)
++    strings = b"\0AERALIB.SO\0AERASEC.SO\0aera_dep_probe\0aera_dep_probe2\0"
++    image[0x2340:0x2340 + len(strings)] = strings
++    struct.pack_into("<IBBHQQ", image, 0x2398, 23, 0x12, 0, 0, 0, 0)
++    struct.pack_into("<IBBHQQ", image, 0x23B0, 38, 0x12, 0, 0, 0, 0)
++    _write_gnu_hash(image, 0x2400, {}, 3, 3)
++    if len(code) > 0x1000: raise SystemExit("D48 main code exceeds RX segment")
++    image[0x1000:0x1000 + len(code)] = code
++    return bytes(image)
++
++
++def build_d50_second_dependency_elf() -> bytes:
++    code = (Path(__file__).resolve().parent / "linux-l3-d50-dependency2.bin").read_bytes()
++    image = bytearray(0x3000)
++    image[0:7] = b"\x7fELF\x02\x01\x01"
++    struct.pack_into("<HHIQQQIHHHHHH", image, 16, 3, 62, 1, 0x1000, 64, 0, 0, 64, 56, 3, 0, 0, 0)
++    # RX text/dynamic metadata, then a separate RW relocation target segment.
++    struct.pack_into("<IIQQQQQQ", image, 64, 1, 5, 0, 0, 0, 0x2000, 0x2000, 0x1000)
++    struct.pack_into("<IIQQQQQQ", image, 120, 1, 6, 0x2000, 0x3000, 0, 0x1000, 0x1000, 0x1000)
++    struct.pack_into("<IIQQQQQQ", image, 176, 2, 4, 0x1800, 0x1800, 0, 192, 192, 8)
++    dynamic = [(1, 1), (5, 0x1940), (6, 0x1980),
++               (7, 0x1A00), (8, 72), (9, 24), (10, 43), (11, 24),
++               (0x6ffffef5, 0x1B00), (0, 0)]
++    for i, pair in enumerate(dynamic): struct.pack_into("<QQ", image, 0x1800 + i * 16, *pair)
++    # D50: deliberately no DT_HASH tag/table; symbol count comes from GNU chains.
++    strings = b"\0AERALIB.SO\0aera_dep_probe\0aera_dep_probe2\0"
++    image[0x1940:0x1940 + len(strings)] = strings
++    # Symbol 1: undefined AERALIB.SO function. Symbol 2: this object's export.
++    struct.pack_into("<IBBHQQ", image, 0x1998, 12, 0x12, 0, 0, 0, 0)
++    struct.pack_into("<IBBHQQ", image, 0x19B0, 27, 0x12, 0, 1, 0x1000, 0)
++    struct.pack_into("<QQq", image, 0x1A00, 0x3000, (1 << 32) | 6, 0)
++    struct.pack_into("<QQq", image, 0x1A18, 0x3008, (1 << 32) | 7, 0)
++    struct.pack_into("<QQq", image, 0x1A30, 0x3010, 8, 0x1000)
++    _write_gnu_hash(image, 0x1B00, {2: b"aera_dep_probe2"}, 3, 2)
++    if len(code) > 0x800: raise SystemExit("D48 second dependency code exceeds RX fixture window")
++    image[0x1000:0x1000 + len(code)] = code
++    return bytes(image)
++
++
++
++def _elf_version_hash(name: bytes) -> int:
++    """SysV ELF hash used by GNU symbol-version Vernaux/Verdef records."""
++    value = 0
++    for byte in name:
++        value = ((value << 4) + byte) & 0xFFFFFFFF
++        high = value & 0xF0000000
++        if high:
++            value ^= high >> 24
++        value &= ~high
++    return value
++
++
++def _build_d52_main_image(code_name: str, required_version: bytes, bad: bool) -> bytes:
++    code = (Path(__file__).resolve().parent / code_name).read_bytes()
++    image = bytearray(0x3000)
++    interp = b"/AERALD.SO\0"
++    image[0:7] = b"\x7fELF\x02\x01\x01"
++    struct.pack_into("<HHIQQQIHHHHHH", image, 16, 2, 62, 1, 0x00401000,
++                     64, 0, 0, 64, 56, 4, 0, 0, 0)
++    struct.pack_into("<IIQQQQQQ", image, 64, 1, 5, 0, 0x00400000, 0,
++                     0x2000, 0x2000, 0x1000)
++    struct.pack_into("<IIQQQQQQ", image, 120, 1, 6, 0x2000, 0x00402000, 0,
++                     0x1000, 0x1000, 0x1000)
++    struct.pack_into("<IIQQQQQQ", image, 176, 3, 4, 0x200, 0, 0,
++                     len(interp), len(interp), 1)
++
++    strings = bytearray(b"\0AERAVERS.SO\0aera_version_probe\0")
++    version_file_offset = 1
++    symbol_name_offset = strings.index(b"aera_version_probe")
++    version_name_offset = len(strings)
++    strings.extend(required_version + b"\0")
++    dynamic_tags = [
++        (1, version_file_offset),
++        (4, 0x00402300),
++        (5, 0x00402340),
++        (6, 0x004023A0),
++        (10, len(strings)),
++        (11, 24),
++        (7, 0x00402200),
++        (8, 24 if bad else 48),
++        (9, 24),
++        (0x6FFFFFF0, 0x00402400),
++        (0x6FFFFFFE, 0x00402410),
++        (0x6FFFFFFF, 1),
++    ]
++    if not bad:
++        # Main constructor is dispatched after dependency constructors.
++        dynamic_tags.extend([(25, 0x00402020), (27, 8)])
++    dynamic_tags.append((0, 0))
++    dynamic_size = len(dynamic_tags) * 16
++    struct.pack_into("<IIQQQQQQ", image, 232, 2, 4, 0x2100, 0x00402100, 0,
++                     dynamic_size, dynamic_size, 8)
++    image[0x200:0x200 + len(interp)] = interp
++    for index, pair in enumerate(dynamic_tags):
++        struct.pack_into("<QQ", image, 0x2100 + index * 16, *pair)
++
++    # Two imported references in the positive fixture: exact VER_1 and
++    # unversioned. The negative fixture has only the deliberately absent version.
++    if bad:
++        struct.pack_into("<QQq", image, 0x2200, 0x00402000, (1 << 32) | 6, 0)
++    else:
++        struct.pack_into("<QQq", image, 0x2200, 0x00402000, (1 << 32) | 6, 0)
++        struct.pack_into("<QQq", image, 0x2218, 0x00402008, (2 << 32) | 6, 0)
++        struct.pack_into("<Q", image, 0x2020, 0x00401400)
++
++    # SysV DT_HASH provides the bounded .dynsym count. The main image has no
++    # hashable definitions; its imported symbols remain in the symbol table.
++    symbol_count = 2 if bad else 3
++    struct.pack_into("<" + "I" * (3 + symbol_count), image, 0x2300,
++                     1, symbol_count, 0, *([0] * symbol_count))
++    image[0x2340:0x2340 + len(strings)] = strings
++    struct.pack_into("<IBBHQQ", image, 0x23A0 + 24, symbol_name_offset, 0x12, 0, 0, 0, 0)
++    if not bad:
++        struct.pack_into("<IBBHQQ", image, 0x23A0 + 48, symbol_name_offset, 0x12, 0, 0, 0, 0)
++    versyms = [0, 2] if bad else [0, 2, 1]
++    struct.pack_into("<" + "H" * len(versyms), image, 0x2400, *versyms)
++    # Elf_Verneed + one Elf_Vernaux. vna_other=2 ties the import to the
++    # exact name/hash pair retained from this record.
++    struct.pack_into("<HHIII", image, 0x2410, 1, 1, version_file_offset, 16, 0)
++    struct.pack_into("<IHHII", image, 0x2420, _elf_version_hash(required_version),
++                     0, 2, version_name_offset, 0)
++    if len(code) > 0x1000:
++        raise SystemExit("D52 main fixture exceeds RX PT_LOAD window")
++    image[0x1000:0x1000 + len(code)] = code
++    return bytes(image)
++
++
++def build_d52_main_elf() -> bytes:
++    return _build_d52_main_image("linux-l3-d52-main.bin", b"VER_1", False)
++
++
++def build_d52_bad_main_elf() -> bytes:
++    return _build_d52_main_image("linux-l3-d52-bad-main.bin", b"VER_MISSING", True)
++
++
++def build_d52_versioned_dependency_elf() -> bytes:
++    code = (Path(__file__).resolve().parent / "linux-l3-d52-dependency.bin").read_bytes()
++    image = bytearray(0x4000)
++    image[0:7] = b"\x7fELF\x02\x01\x01"
++    struct.pack_into("<HHIQQQIHHHHHH", image, 16, 3, 62, 1, 0x1000,
++                     64, 0, 0, 64, 56, 3, 0, 0, 0)
++    # Keep code/dynamic metadata RX and put the init-array slot in a separate
++    # RW PT_LOAD so the loader's W^X and relocation-target rules remain intact.
++    struct.pack_into("<IIQQQQQQ", image, 64, 1, 5, 0, 0, 0,
++                     0x2000, 0x2000, 0x1000)
++    struct.pack_into("<IIQQQQQQ", image, 120, 1, 6, 0x3000, 0x3000, 0,
++                     0x1000, 0x1000, 0x1000)
++    strings = b"\0aera_version_probe\0VER_1\0VER_2\0"
++    symbol_name_offset = strings.index(b"aera_version_probe")
++    ver1_offset = strings.index(b"VER_1")
++    ver2_offset = strings.index(b"VER_2")
++    dynamic = [
++        (4, 0x1900), (5, 0x1940), (6, 0x1980),
++        (10, len(strings)), (11, 24),
++        (0x6FFFFFF0, 0x19C8), (0x6FFFFFFC, 0x19D0),
++        (0x6FFFFFFD, 2),
++        # D53: direct DT_INIT/init-array and DT_FINI/fini-array lifecycle.
++        (12, 0x1120),
++        (13, 0x1160),
++        (7, 0x1A40), (8, 48), (9, 24),
++        (25, 0x3000), (27, 8),
++        (26, 0x3008), (28, 8),
++        (0, 0),
++    ]
++    # The expanded lifecycle table now lives at 0x1700 so it cannot overlap
++    # the existing SysV hash table at 0x1900.
++    struct.pack_into("<IIQQQQQQ", image, 176, 2, 4, 0x1700, 0x1700, 0,
++                     len(dynamic) * 16, len(dynamic) * 16, 8)
++    for index, pair in enumerate(dynamic):
++        struct.pack_into("<QQ", image, 0x1700 + index * 16, *pair)
++    # One bucket; both same-name definitions are chained in dynsym order.
++    struct.pack_into("<IIIIII", image, 0x1900, 1, 3, 1, 0, 2, 0)
++    image[0x1940:0x1940 + len(strings)] = strings
++    struct.pack_into("<IBBHQQ", image, 0x1980 + 24, symbol_name_offset, 0x12, 0, 1, 0x1000, 0)
++    struct.pack_into("<IBBHQQ", image, 0x1980 + 48, symbol_name_offset, 0x12, 0, 1, 0x1010, 0)
++    struct.pack_into("<HHH", image, 0x19C8, 0, 0x8002, 3)
++    # Two Elf_Verdef records with out-of-line Verdaux entries.
++    struct.pack_into("<HHHHIII", image, 0x19D0, 1, 0, 2, 1,
++                     _elf_version_hash(b"VER_1"), 48, 20)
++    struct.pack_into("<HHHHIII", image, 0x19E4, 1, 0, 3, 1,
++                     _elf_version_hash(b"VER_2"), 36, 0)
++    struct.pack_into("<II", image, 0x1A00, ver1_offset, 0)
++    struct.pack_into("<II", image, 0x1A08, ver2_offset, 0)
++    struct.pack_into("<QQq", image, 0x1A40, 0x3000, 8, 0x1100)
++    struct.pack_into("<QQq", image, 0x1A58, 0x3008, 8, 0x1140)
++    struct.pack_into("<Q", image, 0x3000, 0x1100)
++    struct.pack_into("<Q", image, 0x3008, 0x1140)
++    if len(code) > 0x1000:
++        raise SystemExit("D52 versioned dependency code exceeds RX PT_LOAD window")
++    image[0x1000:0x1000 + len(code)] = code
++    return bytes(image)
++
++def make_image(path: Path) -> None:
++    if path.exists():
++        raise SystemExit(f"Refusing to overwrite existing disk image: {path}")
++    if CLUSTER_COUNT <= 65_525:
++        raise SystemExit("Internal fixture geometry does not meet FAT32 cluster threshold")
++
++    path.parent.mkdir(parents=True, exist_ok=True)
++    flags = os.O_CREAT | os.O_EXCL | os.O_RDWR
++    fd = os.open(path, flags, 0o644)
++    try:
++        with os.fdopen(fd, "w+b", buffering=0) as fp:
++            fp.truncate(DISK_SECTORS * SECTOR)
++
++            # Protective MBR.
++            mbr = bytearray(SECTOR)
++            mbr[446 + 4] = 0xEE
++            struct.pack_into("<II", mbr, 446 + 8, 1, DISK_SECTORS - 1)
++            mbr[510:512] = b"\x55\xaa"
++            put_at(fp, 0, mbr)
++
++            # Primary and backup GPT partition-entry arrays.
++            entries = bytearray(ENTRY_COUNT * ENTRY_SIZE)
++            e = memoryview(entries)[:ENTRY_SIZE]
++            e[0:16] = ESP_GUID_ON_DISK
++            e[16:32] = uuid.UUID("0aea0001-0000-4000-8000-000000000001").bytes_le
++            struct.pack_into("<QQQ", e, 32, PARTITION_FIRST, PARTITION_LAST, 0)
++            name = "AERA L3-D52 TEST".encode("utf-16le")
++            e[56:56 + len(name)] = name
++            entries_crc = zlib.crc32(entries) & 0xFFFFFFFF
++            backup_entries_lba = DISK_SECTORS - 1 - ENTRY_SECTORS
++            put_at(fp, 2 * SECTOR, entries)
++            put_at(fp, backup_entries_lba * SECTOR, entries)
++            disk_guid = uuid.UUID("0aea0002-0000-4000-8000-000000000002").bytes_le
++            put_at(fp, SECTOR, gpt_header(1, DISK_SECTORS - 1, 2, entries_crc,
++                                         disk_guid, 34, DISK_SECTORS - 34))
++            put_at(fp, (DISK_SECTORS - 1) * SECTOR,
++                   gpt_header(DISK_SECTORS - 1, 1, backup_entries_lba,
++                              entries_crc, disk_guid, 34, DISK_SECTORS - 34))
++
++            part_offset = PARTITION_FIRST * SECTOR
++
++            # FAT32 BPB / boot sector.
++            boot = bytearray(SECTOR)
++            boot[0:3] = b"\xeb\x58\x90"
++            boot[3:11] = b"AERAOS  "
++            struct.pack_into("<HBHBHHBHHHII", boot, 11,
++                             SECTOR, SECTORS_PER_CLUSTER, RESERVED, FAT_COUNT,
++                             0, 0, 0xF8, 0, 63, 255, PARTITION_FIRST,
++                             PARTITION_SECTORS)
++            struct.pack_into("<IHHIHH", boot, 36, SECTORS_PER_FAT, 0, 0,
++                             2, 1, 6)
++            boot[64] = 0x80
++            boot[66] = 0x29
++            struct.pack_into("<I", boot, 67, 0xA3EA2026)
++            boot[71:82] = b"AERA L3A   "
++            boot[82:90] = b"FAT32   "
++            boot[510:512] = b"\x55\xaa"
++            put_at(fp, part_offset, boot)
++            put_at(fp, part_offset + 6 * SECTOR, boot)
++
++            # FAT32 FSInfo (primary and backup).
++            fsinfo = bytearray(SECTOR)
++            struct.pack_into("<I", fsinfo, 0, 0x41615252)
++            struct.pack_into("<I", fsinfo, 484, 0x61417272)
++            struct.pack_into("<I", fsinfo, 488, CLUSTER_COUNT - 33)
++            struct.pack_into("<I", fsinfo, 492, 35)
++            struct.pack_into("<I", fsinfo, 508, 0xAA550000)
++            put_at(fp, part_offset + SECTOR, fsinfo)
++            put_at(fp, part_offset + 7 * SECTOR, fsinfo)
++
++            # Both FAT copies: root cluster 2; AERA.TXT, LFN and WRITE.TXT
++            # use clusters 3..5; the static child uses 6->7, D45 main uses
++            # 8->9, the interpreter uses 10..13, D48/D50 main and libraries
++            # use 14..21, D52 main/bad-main use 22..27, and the 16KiB
++            # versioned dependency uses 28->29->30->31. The D53 finalizer
++            # executable uses 32->33->34. FSInfo reflects 33 allocated
++            # clusters and points to cluster 35 as the next free.
++            fat = bytearray(SECTORS_PER_FAT * SECTOR)
++            struct.pack_into("<" + "I" * 35, fat, 0,
++                             0x0FFFFFF8, 0x0FFFFFFF, 0x0FFFFFFF,
++                             0x0FFFFFFF, 0x0FFFFFFF, 0x0FFFFFFF,
++                             7, 0x0FFFFFFF, 9, 0x0FFFFFFF, 11, 12,
++                             13, 0x0FFFFFFF, 15, 16, 0x0FFFFFFF,
++                             18, 0x0FFFFFFF, 20, 21, 0x0FFFFFFF,
++                             23, 24, 0x0FFFFFFF, 26, 27, 0x0FFFFFFF,
++                             29, 30, 31, 0x0FFFFFFF,
++                             33, 34, 0x0FFFFFFF)
++            fat_start = part_offset + RESERVED * SECTOR
++            for copy in range(FAT_COUNT):
++                put_at(fp, fat_start + copy * SECTORS_PER_FAT * SECTOR, fat)
++
++            # Root directory: short-name file, then LFN + short alias.
++            alias = b"AERAL~1 TXT"
++            directory = bytearray(SECTORS_PER_CLUSTER * SECTOR)
++            cursor = 0
++            first_name = b"AERA    TXT"
++            directory[cursor:cursor + 32] = short_entry(
++                first_name, 3, len(b"AERA FAT32 READ TEST OK\n"))
++            cursor += 32
++            for entry in lfn_entries("Aera Long Filename Read Test.txt", alias):
++                directory[cursor:cursor + 32] = entry
++                cursor += 32
++            directory[cursor:cursor + 32] = short_entry(
++                alias, 4, len(b"AERA LONG FILENAME TEST OK\n"))
++            cursor += 32
++            directory[cursor:cursor + 32] = short_entry(
++                b"WRITE   TXT", 5, len(b"AERA FAT32 INIT FILE OK\n"))
++            cursor += 32
++            child_elf = build_l2b_child_elf()
++            directory[cursor:cursor + 32] = short_entry(
++                b"L2BCHLD ELF", 6, len(child_elf))
++            cursor += 32
++            main_elf = build_d45_main_elf()
++            directory[cursor:cursor + 32] = short_entry(
++                b"D45MAIN ELF", 8, len(main_elf))
++            cursor += 32
++            interpreter_elf = build_d45_interpreter_elf()
++            directory[cursor:cursor + 32] = short_entry(
++                b"AERALD  SO ", 10, len(interpreter_elf))
++            cursor += 32
++            d48_main = build_d50_main_elf()
++            directory[cursor:cursor + 32] = short_entry(b"D48MAIN ELF", 14, len(d48_main))
++            cursor += 32
++            d46_dependency = build_d46_dependency_elf()
++            directory[cursor:cursor + 32] = short_entry(b"AERALIB SO ", 17, len(d46_dependency))
++            cursor += 32
++            d48_second_dependency = build_d50_second_dependency_elf()
++            directory[cursor:cursor + 32] = short_entry(b"AERASEC SO ", 19, len(d48_second_dependency))
++            cursor += 32
++            d52_main = build_d52_main_elf()
++            directory[cursor:cursor + 32] = short_entry(b"D52MAIN ELF", 22, len(d52_main))
++            cursor += 32
++            d52_bad_main = build_d52_bad_main_elf()
++            directory[cursor:cursor + 32] = short_entry(b"D52BAD  ELF", 25, len(d52_bad_main))
++            cursor += 32
++            d52_dependency = build_d52_versioned_dependency_elf()
++            # FAT 8.3 stores the eight-byte basename immediately followed by
++            # the three-byte extension. The correct alias for AERAVERS.SO is
++            # b"AERAVERSSO "; inserting a separator space makes the extension
++            # " SO" and prevents VFS lookup of /AERAVERS.SO.
++            directory[cursor:cursor + 32] = short_entry(b"AERAVERSSO ", 28, len(d52_dependency))
++            cursor += 32
++            d53_fini_main = build_d53_fini_main_elf()
++            directory[cursor:cursor + 32] = short_entry(b"D53FINI ELF", 32, len(d53_fini_main))
++            data_start = part_offset + FIRST_DATA * SECTOR
++            put_at(fp, data_start, directory)  # cluster 2: root directory
++            put_at(fp, data_start + SECTORS_PER_CLUSTER * SECTOR,
++                   b"AERA FAT32 READ TEST OK\n")  # cluster 3
++            put_at(fp, data_start + 2 * SECTORS_PER_CLUSTER * SECTOR,
++                   b"AERA LONG FILENAME TEST OK\n")  # cluster 4
++            put_at(fp, data_start + 3 * SECTORS_PER_CLUSTER * SECTOR,
++                   b"AERA FAT32 INIT FILE OK\n")  # cluster 5, fixed-size write target
++            put_at(fp, data_start + 4 * SECTORS_PER_CLUSTER * SECTOR,
++                   child_elf[:SECTORS_PER_CLUSTER * SECTOR])  # cluster 6
++            put_at(fp, data_start + 5 * SECTORS_PER_CLUSTER * SECTOR,
++                   child_elf[SECTORS_PER_CLUSTER * SECTOR:])  # cluster 7
++            put_at(fp, data_start + 6 * SECTORS_PER_CLUSTER * SECTOR, main_elf[:SECTORS_PER_CLUSTER * SECTOR])  # cluster 8
++            put_at(fp, data_start + 7 * SECTORS_PER_CLUSTER * SECTOR, main_elf[SECTORS_PER_CLUSTER * SECTOR:])  # cluster 9
++            put_at(fp, data_start + 8 * SECTORS_PER_CLUSTER * SECTOR, interpreter_elf[:SECTORS_PER_CLUSTER * SECTOR])  # cluster 10
++            put_at(fp, data_start + 9 * SECTORS_PER_CLUSTER * SECTOR, interpreter_elf[SECTORS_PER_CLUSTER * SECTOR:2 * SECTORS_PER_CLUSTER * SECTOR])  # cluster 11
++            put_at(fp, data_start + 10 * SECTORS_PER_CLUSTER * SECTOR, interpreter_elf[2 * SECTORS_PER_CLUSTER * SECTOR:3 * SECTORS_PER_CLUSTER * SECTOR])  # cluster 12
++            put_at(fp, data_start + 11 * SECTORS_PER_CLUSTER * SECTOR, interpreter_elf[3 * SECTORS_PER_CLUSTER * SECTOR:])  # cluster 13
++            for i in range(3):
++                put_at(fp, data_start + (12 + i) * SECTORS_PER_CLUSTER * SECTOR,
++                       d48_main[i * SECTORS_PER_CLUSTER * SECTOR:(i + 1) * SECTORS_PER_CLUSTER * SECTOR])
++            for i in range(2):
++                put_at(fp, data_start + (15 + i) * SECTORS_PER_CLUSTER * SECTOR,
++                       d46_dependency[i * SECTORS_PER_CLUSTER * SECTOR:(i + 1) * SECTORS_PER_CLUSTER * SECTOR])
++            for i in range(3):
++                put_at(fp, data_start + (17 + i) * SECTORS_PER_CLUSTER * SECTOR,
++                       d48_second_dependency[i * SECTORS_PER_CLUSTER * SECTOR:(i + 1) * SECTORS_PER_CLUSTER * SECTOR])
++            for i in range(3):
++                put_at(fp, data_start + (20 + i) * SECTORS_PER_CLUSTER * SECTOR,
++                       d52_main[i * SECTORS_PER_CLUSTER * SECTOR:(i + 1) * SECTORS_PER_CLUSTER * SECTOR])
++            for i in range(3):
++                put_at(fp, data_start + (23 + i) * SECTORS_PER_CLUSTER * SECTOR,
++                       d52_bad_main[i * SECTORS_PER_CLUSTER * SECTOR:(i + 1) * SECTORS_PER_CLUSTER * SECTOR])
++            for i in range(4):
++                put_at(fp, data_start + (26 + i) * SECTORS_PER_CLUSTER * SECTOR,
++                       d52_dependency[i * SECTORS_PER_CLUSTER * SECTOR:(i + 1) * SECTORS_PER_CLUSTER * SECTOR])
++            for i in range(3):
++                put_at(fp, data_start + (30 + i) * SECTORS_PER_CLUSTER * SECTOR,
++                       d53_fini_main[i * SECTORS_PER_CLUSTER * SECTOR:(i + 1) * SECTORS_PER_CLUSTER * SECTOR])
++            fp.flush()
++            os.fsync(fp.fileno())
++    except Exception:
++        try:
++            path.unlink()
++        except OSError:
++            pass
++        raise
++
++    print(f"Created {path} ({DISK_SECTORS * SECTOR // (1024 * 1024)} MiB sparse GPT/FAT32 test disk).")
++    print(f"FAT32 geometry: {CLUSTER_COUNT} clusters, {SECTORS_PER_CLUSTER * SECTOR}-byte clusters.")
++    print("VFS executable fixtures: inherited L2/L3/D45-D52 set plus /D53FINI.ELF (Ring-3 reverse-order finalizer fixture) and /AERAVERS.SO (D53 DT_INIT/DT_FINI plus init/fini arrays).")
++
++
++def main() -> None:
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("output", type=Path)
++    args = parser.parse_args()
++    make_image(args.output)
++
++
++if __name__ == "__main__":
++    main()
+--- D54/doc/verify-linux-l3-d50-disk.py
++++ D55/doc/verify-linux-l3-d50-disk.py
+@@ -399,6 +399,8 @@
+         raise SystemExit("FAIL: FAT32 root does not expose /D53FINI.ELF")
+     if b"AERA D54 finalizer mappings immutable PASS\n" not in fini_main:
+         raise SystemExit("FAIL: D53FINI.ELF does not contain the D54 protected-mapping guest probes")
++    if b"AERA D55 deliberate finalizer fault injected\n" not in interpreter:
++        raise SystemExit("FAIL: AERALD.SO does not contain the D55 deliberate finalizer-fault injection")
+     if dep_tags.get(0x6FFFFFF0) != [0x19C8] or dep_tags.get(0x6FFFFFFC) != [0x19D0] or dep_tags.get(0x6FFFFFFD) != [2]:
+         raise SystemExit("FAIL: AERAVERS.SO GNU VERDEF/VERSYM dynamic tags mismatch")
+     dep_hash_off = d52_file_offset(dep, dep_tags[4][0], 24, "AERAVERS.SO")
+@@ -445,7 +447,7 @@
+     print("[HOST-DISK] PASS: D52 main/bad-main VERNEED records, exact version hashes, dependency VERDEF records, hidden/default VERSYM flags and FAT32 chains verified.")
+     print("[HOST-DISK] PASS: /AERAVERS.SO root-directory 8.3 alias resolves to the exact VFS pathname.")
+     print("[HOST-DISK] PASS: D53 dependency direct/array init and fini tags, both RELATIVE array relocations, main init/fini arrays, reverse-order fixture pointers and W^X PT_LOAD metadata verified.")
+-    print("[HOST-DISK] PASS: D54 protected-mapping munmap/mprotect guest probes are present in D53FINI.ELF.")
++    print("[HOST-DISK] PASS: D54 protected-mapping probes are present in D53FINI.ELF; D55 finalizer-fault injection is present in AERALD.SO.")
+ 
+ if __name__ == "__main__":
+     main()
+--- D54/doc/verify-linux-l3-d55-disk.py
++++ D55/doc/verify-linux-l3-d55-disk.py
+@@ -0,0 +1,453 @@
++#!/usr/bin/env python3
++"""Verify the inherited D45-D50 and D52 GPT/FAT32 test disk and exact VFS ELF fixture bytes."""
++from __future__ import annotations
++import importlib.util
++import struct
++import sys
++from pathlib import Path
++
++SECTOR = 512
++ESP_GUID = bytes.fromhex("28732ac11ff8d211ba4b00a0c93ec93b")
++WRITE_EXPECTED = b"AERA FAT32 WRITE TEST!!\n"
++
++def u16(b, o): return struct.unpack_from("<H", b, o)[0]
++def u32(b, o): return struct.unpack_from("<I", b, o)[0]
++def u64(b, o): return struct.unpack_from("<Q", b, o)[0]
++
++def main():
++    if len(sys.argv) != 2:
++        raise SystemExit("usage: verify-linux-l3-d50-disk.py DISK.img")
++    disk_path = Path(sys.argv[1])
++    disk = disk_path.read_bytes()
++    if len(disk) != 512 * 1_048_576:
++        raise SystemExit("FAIL: unexpected D50 disk size")
++    gpt = disk[SECTOR:2*SECTOR]
++    if gpt[:8] != b"EFI PART":
++        raise SystemExit("FAIL: GPT signature missing")
++    entries_lba, entry_count, entry_size = u64(gpt, 72), u32(gpt, 80), u32(gpt, 84)
++    if entry_size != 128 or entry_count != 128:
++        raise SystemExit("FAIL: GPT entry geometry mismatch")
++    part_first = None
++    for i in range(entry_count):
++        off = entries_lba * SECTOR + i * entry_size
++        ent = disk[off:off+entry_size]
++        if ent[:16] == ESP_GUID:
++            part_first = u64(ent, 32)
++            break
++    if part_first is None:
++        raise SystemExit("FAIL: FAT32 partition missing")
++    boot = disk[part_first*SECTOR:(part_first+1)*SECTOR]
++    if boot[510:512] != b"\x55\xaa" or u16(boot, 11) != SECTOR:
++        raise SystemExit("FAIL: FAT32 boot sector invalid")
++    spc, reserved, fats = boot[13], u16(boot, 14), boot[16]
++    spf, root_cluster = u32(boot, 36), u32(boot, 44)
++    first_data = reserved + fats * spf
++    fsinfo = disk[(part_first + 1) * SECTOR:(part_first + 2) * SECTOR]
++    if u32(fsinfo, 0) != 0x41615252 or u32(fsinfo, 484) != 0x61417272 or u32(fsinfo, 508) != 0xAA550000:
++        raise SystemExit("FAIL: FAT32 FSInfo signatures are invalid")
++    if u32(fsinfo, 488) != ((u32(boot, 32) - (reserved + fats * spf)) // spc) - 33 or u32(fsinfo, 492) != 35:
++        raise SystemExit("FAIL: FAT32 FSInfo free-cluster count/next-free hint mismatch")
++    fat_start = (part_first + reserved) * SECTOR
++    fat = disk[fat_start:fat_start + spf*SECTOR]
++    def cluster_data(cluster):
++        sector = first_data + (cluster - 2) * spc
++        off = (part_first + sector) * SECTOR
++        return disk[off:off + spc*SECTOR]
++    root = cluster_data(root_cluster)
++    entries = {}
++    for off in range(0, len(root), 32):
++        ent = root[off:off+32]
++        if not ent or ent[0] == 0:
++            break
++        if ent[0] == 0xE5 or ent[11] == 0x0F:
++            continue
++        entries[ent[:11]] = ent
++    def display_short_name(raw_name):
++        base = raw_name[:8].rstrip(b" ")
++        extension = raw_name[8:11].rstrip(b" ")
++        return base + (b"." + extension if extension else b"")
++
++    def read_file(short_name):
++        ent = entries.get(short_name)
++        if ent is None:
++            raise SystemExit(f"FAIL: missing FAT32 file {short_name!r}")
++        first = (u16(ent,20) << 16) | u16(ent,26)
++        remaining = u32(ent,28)
++        chain, data, current = [], bytearray(), first
++        while remaining:
++            if current < 2 or current >= 0x0FFFFFF8 or current in chain:
++                raise SystemExit("FAIL: invalid/cyclic FAT32 chain")
++            chain.append(current)
++            block = cluster_data(current)
++            take = min(remaining, len(block))
++            data.extend(block[:take])
++            remaining -= take
++            current = u32(fat, current*4) & 0x0FFFFFFF
++        return bytes(data), chain
++    persisted = read_file(b"WRITE   TXT")[0]
++    initial = b"AERA FAT32 INIT FILE OK\n"
++    if persisted not in (WRITE_EXPECTED, initial):
++        raise SystemExit("FAIL: WRITE.TXT payload is neither the initial fixture nor the expected persisted write")
++
++    generator_path = Path(__file__).resolve().with_name("mk-linux-l3-d55-disk.py")
++    spec = importlib.util.spec_from_file_location("d50_fixture_generator", generator_path)
++    module = importlib.util.module_from_spec(spec)
++    spec.loader.exec_module(module)
++    expected = [
++        (b"L2BCHLD ELF", module.build_l2b_child_elf(), [6,7]),
++        (b"D45MAIN ELF", module.build_d45_main_elf(), [8,9]),
++        (b"AERALD  SO ", module.build_d45_interpreter_elf(), [10,11,12,13]),
++        (b"D48MAIN ELF", module.build_d50_main_elf(), [14,15,16]),
++        (b"AERALIB SO ", module.build_d46_dependency_elf(), [17,18]),
++        (b"AERASEC SO ", module.build_d50_second_dependency_elf(), [19,20,21]),
++        (b"D52MAIN ELF", module.build_d52_main_elf(), [22,23,24]),
++        (b"D52BAD  ELF", module.build_d52_bad_main_elf(), [25,26,27]),
++        (b"AERAVERSSO ", module.build_d52_versioned_dependency_elf(), [28,29,30,31]),
++        (b"D53FINI ELF", module.build_d53_fini_main_elf(), [32,33,34]),
++    ]
++    loaded = {}
++    for name, expected_bytes, expected_chain in expected:
++        actual, chain = read_file(name)
++        if actual != expected_bytes or chain != expected_chain:
++            raise SystemExit(f"FAIL: {name!r} bytes or FAT32 chain mismatch: {chain}")
++        loaded[name] = actual
++
++    interpreter = loaded[b"AERALD  SO "]
++    interpreter_rw_stack = False
++    for index in range(u16(interpreter, 56)):
++        ph_at = u64(interpreter, 32) + index * 56
++        if u32(interpreter, ph_at) == 1:
++            flags = u32(interpreter, ph_at + 4)
++            vaddr = u64(interpreter, ph_at + 16)
++            filesz = u64(interpreter, ph_at + 32)
++            memsz = u64(interpreter, ph_at + 40)
++            if flags & 3 == 3:
++                raise SystemExit("FAIL: D45 interpreter PT_LOAD violates W^X")
++            if flags & 2 and vaddr <= 0x4000 and 0x8000 <= vaddr + memsz and filesz == 0x1000:
++                interpreter_rw_stack = True
++    if not interpreter_rw_stack:
++        raise SystemExit("FAIL: D53 interpreter-owned finalizer stack is not covered by its RW PT_LOAD")
++
++    def check_d48_rela(elf, expected_records, label):
++        phoff, phnum = u64(elf, 32), u16(elf, 56)
++        dynamic = None
++        for index in range(phnum):
++            off = phoff + index * 56
++            if u32(elf, off) == 2:
++                dynamic = (u64(elf, off + 8), u64(elf, off + 16), u64(elf, off + 32))
++        if dynamic is None:
++            raise SystemExit(f"FAIL: {label} lacks PT_DYNAMIC")
++        dyn_off, _, dyn_size = dynamic
++        tags = {}
++        for pos in range(dyn_off, dyn_off + dyn_size, 16):
++            tag, value = u64(elf, pos), u64(elf, pos + 8)
++            if tag == 0:
++                break
++            tags.setdefault(tag, []).append(value)
++        expected_size = len(expected_records) * 24
++        if tags.get(7) is None or tags.get(8) != [expected_size] or tags.get(9) != [24]:
++            raise SystemExit(f"FAIL: {label} DT_RELA geometry mismatch")
++        rela_vaddr = tags[7][0]
++        rela_off = None
++        for index in range(phnum):
++            off = phoff + index * 56
++            if u32(elf, off) != 1:
++                continue
++            p_offset, p_vaddr, p_filesz = u64(elf, off + 8), u64(elf, off + 16), u64(elf, off + 32)
++            if rela_vaddr >= p_vaddr and rela_vaddr + expected_size <= p_vaddr + p_filesz:
++                rela_off = p_offset + rela_vaddr - p_vaddr
++                break
++        if rela_off is None:
++            raise SystemExit(f"FAIL: {label} RELA table is not file-backed")
++        records = []
++        for index in range(len(expected_records)):
++            off = rela_off + index * 24
++            target, info = u64(elf, off), u64(elf, off + 8)
++            records.append((target, info & 0xffffffff, info >> 32))
++        if records != expected_records:
++            raise SystemExit(f"FAIL: {label} relocation records mismatch: {records!r}")
++
++    check_d48_rela(loaded[b"AERASEC SO "],
++                   [(0x3000, 6, 1), (0x3008, 7, 1), (0x3010, 8, 0)],
++                   "AERASEC.SO")
++    check_d48_rela(loaded[b"AERAVERSSO "],
++                   [(0x3000, 8, 0), (0x3008, 8, 0)],
++                   "AERAVERS.SO D53 lifecycle arrays")
++    check_d48_rela(loaded[b"D48MAIN ELF"],
++                   [(0x402000, 6, 1), (0x402008, 7, 1), (0x402010, 7, 2)],
++                   "D48MAIN.ELF")
++
++    def check_gnu_hash(elf, address, expected_symbol_offset, expected_bucket, label, names):
++        phoff, phnum = u64(elf, 32), u16(elf, 56)
++        def file_offset(vaddr, size):
++            for index in range(phnum):
++                off = phoff + index * 56
++                if u32(elf, off) != 1:
++                    continue
++                p_offset, p_vaddr, p_filesz = u64(elf, off + 8), u64(elf, off + 16), u64(elf, off + 32)
++                if p_vaddr <= vaddr and vaddr + size <= p_vaddr + p_filesz:
++                    return p_offset + vaddr - p_vaddr
++            raise SystemExit(f"FAIL: {label} GNU hash range is not file-backed")
++        off = file_offset(address, 28)
++        buckets, symoff, bloom_count, shift = struct.unpack_from("<IIII", elf, off)
++        if buckets != 1 or bloom_count != 1 or shift != 5 or symoff != expected_symbol_offset:
++            raise SystemExit(f"FAIL: {label} GNU hash header mismatch")
++        bloom = u64(elf, off + 16)
++        bucket = u32(elf, off + 24)
++        if bucket != expected_bucket:
++            raise SystemExit(f"FAIL: {label} GNU hash bucket mismatch")
++        for index, name in names.items():
++            value = 5381
++            for byte in name:
++                value = ((value * 33) + byte) & 0xFFFFFFFF
++            if value % buckets != 0:
++                raise SystemExit(f"FAIL: {label} GNU hash bucket assignment mismatch")
++            mask = (1 << (value % 64)) | (1 << ((value >> shift) % 64))
++            if bloom & mask != mask:
++                raise SystemExit(f"FAIL: {label} GNU bloom filter omits {name!r}")
++            chain_off = file_offset(address + 28 + (index - symoff) * 4, 4)
++            chain = u32(elf, chain_off)
++            if (chain & ~1) != (value & ~1) or (chain & 1) == 0:
++                raise SystemExit(f"FAIL: {label} GNU hash chain mismatch/unterminated")
++
++    check_gnu_hash(loaded[b"D48MAIN ELF"], 0x402400, 3, 0, "D48MAIN.ELF", {})
++    check_gnu_hash(loaded[b"AERALIB SO "], 0x1A00, 1, 1, "AERALIB.SO", {1: b"aera_dep_probe"})
++    check_gnu_hash(loaded[b"AERASEC SO "], 0x1B00, 2, 2, "AERASEC.SO", {2: b"aera_dep_probe2"})
++    # D50's second dependency must carry GNU hash without a SysV DT_HASH tag.
++    sec = loaded[b"AERASEC SO "]
++    sec_dyn = None
++    for index in range(u16(sec, 56)):
++        off = u64(sec, 32) + index * 56
++        if u32(sec, off) == 2:
++            sec_dyn = (u64(sec, off + 8), u64(sec, off + 32))
++    if sec_dyn is None:
++        raise SystemExit("FAIL: D50 AERASEC.SO lacks PT_DYNAMIC")
++    tags = []
++    for pos in range(sec_dyn[0], sec_dyn[0] + sec_dyn[1], 16):
++        tag, value = u64(sec, pos), u64(sec, pos + 8)
++        if tag == 0: break
++        tags.append(tag)
++    if 4 in tags or 0x6ffffef5 not in tags:
++        raise SystemExit("FAIL: D50 AERASEC.SO is not GNU-hash-only")
++    sec_phoff, sec_phnum = u64(sec, 32), u16(sec, 56)
++    writable_slot = False
++    for index in range(sec_phnum):
++        off = sec_phoff + index * 56
++        if u32(sec, off) == 1 and u32(sec, off + 4) & 2:
++            vaddr, memsz = u64(sec, off + 16), u64(sec, off + 40)
++            if vaddr <= 0x3000 and 0x3018 <= vaddr + memsz:
++                writable_slot = True
++    if not writable_slot:
++        raise SystemExit("FAIL: AERASEC.SO relocation targets are not covered by a writable PT_LOAD")
++    def d52_file_offset(elf, address, size, label):
++        phoff, phnum = u64(elf, 32), u16(elf, 56)
++        for index in range(phnum):
++            off = phoff + index * 56
++            if u32(elf, off) != 1:
++                continue
++            p_offset, p_vaddr, p_filesz = u64(elf, off + 8), u64(elf, off + 16), u64(elf, off + 32)
++            if p_vaddr <= address and address + size <= p_vaddr + p_filesz:
++                return p_offset + address - p_vaddr
++        raise SystemExit(f"FAIL: {label} D52 metadata is not backed by PT_LOAD")
++
++    def dynamic_tags(elf, label):
++        phoff, phnum = u64(elf, 32), u16(elf, 56)
++        for index in range(phnum):
++            off = phoff + index * 56
++            if u32(elf, off) == 2:
++                start, size = u64(elf, off + 8), u64(elf, off + 32)
++                tags = {}
++                for pos in range(start, start + size, 16):
++                    tag, value = u64(elf, pos), u64(elf, pos + 8)
++                    if tag == 0:
++                        return tags
++                    tags.setdefault(tag, []).append(value)
++        raise SystemExit(f"FAIL: {label} lacks PT_DYNAMIC")
++
++    def elf_hash(name):
++        value = 0
++        for byte in name:
++            value = ((value << 4) + byte) & 0xFFFFFFFF
++            high = value & 0xF0000000
++            if high:
++                value ^= high >> 24
++            value &= ~high
++        return value
++
++    def check_d52_relocations(elf, label, expected):
++        tags = dynamic_tags(elf, label)
++        if tags.get(7) != [0x00402200] or tags.get(8) != [24 * len(expected)] or tags.get(9) != [24]:
++            raise SystemExit(f"FAIL: {label} D52 RELA dynamic tags mismatch")
++        rela_off = d52_file_offset(elf, tags[7][0], tags[8][0], label)
++        actual = []
++        for index in range(len(expected)):
++            target, info, addend = struct.unpack_from("<QQq", elf, rela_off + index * 24)
++            actual.append((target, info & 0xFFFFFFFF, info >> 32, addend))
++        if actual != expected:
++            raise SystemExit(f"FAIL: {label} D52 relocation records mismatch: {actual!r}")
++
++    check_d52_relocations(loaded[b"D52MAIN ELF"], "D52MAIN.ELF",
++                          [(0x00402000, 6, 1, 0), (0x00402008, 6, 2, 0)])
++    check_d52_relocations(loaded[b"D52BAD  ELF"], "D52BAD.ELF",
++                          [(0x00402000, 6, 1, 0)])
++
++    # D53 constructor fixture: the dependency array entry is relocated by a
++    # dependency-side RELATIVE relocation; the main array points at its
++    # ET_EXEC constructor directly. The negative image has no constructor.
++    d52main_tags = dynamic_tags(loaded[b"D52MAIN ELF"], "D52MAIN.ELF")
++    if d52main_tags.get(25) != [0x00402020] or d52main_tags.get(27) != [8]:
++        raise SystemExit("FAIL: D52MAIN.ELF D53 init-array tags mismatch")
++    main_array_off = d52_file_offset(loaded[b"D52MAIN ELF"], 0x00402020, 8, "D52MAIN.ELF")
++    if u64(loaded[b"D52MAIN ELF"], main_array_off) != 0x00401400:
++        raise SystemExit("FAIL: D52MAIN.ELF constructor pointer mismatch")
++    bad_tags = dynamic_tags(loaded[b"D52BAD  ELF"], "D52BAD.ELF")
++    if 25 in bad_tags or 27 in bad_tags:
++        raise SystemExit("FAIL: D52BAD.ELF must not carry a lifecycle constructor")
++
++    for label, short_name, required_name in (
++        ("D52MAIN.ELF", b"D52MAIN ELF", b"VER_1"),
++        ("D52BAD.ELF", b"D52BAD  ELF", b"VER_MISSING"),
++    ):
++        elf = loaded[short_name]
++        tags = dynamic_tags(elf, label)
++        if tags.get(0x6FFFFFF0) != [0x00402400] or tags.get(0x6FFFFFFE) != [0x00402410] or tags.get(0x6FFFFFFF) != [1]:
++            raise SystemExit(f"FAIL: {label} GNU VERNEED/VERSYM dynamic tags mismatch")
++        if tags.get(1) != [1]:
++            raise SystemExit(f"FAIL: {label} DT_NEEDED does not reference AERAVERS.SO")
++        hash_off = d52_file_offset(elf, tags[4][0], 24, label)
++        bucket_count, symbol_count = struct.unpack_from("<II", elf, hash_off)
++        expected_count = 2 if label == "D52BAD.ELF" else 3
++        if (bucket_count, symbol_count) != (1, expected_count):
++            raise SystemExit(f"FAIL: {label} DT_HASH symbol-count mismatch")
++        symtab_off = d52_file_offset(elf, tags[6][0], symbol_count * 24, label)
++        strtab_off = d52_file_offset(elf, tags[5][0], tags[10][0], label)
++        symbol_names = []
++        for symbol_index in range(1, symbol_count):
++            name_offset = u32(elf, symtab_off + symbol_index * 24)
++            name_end = elf.index(b"\0", strtab_off + name_offset)
++            symbol_names.append(elf[strtab_off + name_offset:name_end])
++            if elf[symtab_off + symbol_index * 24 + 4] != 0x12 or u16(elf, symtab_off + symbol_index * 24 + 6) != 0:
++                raise SystemExit(f"FAIL: {label} import symbol binding/type/section mismatch")
++        if any(name != b"aera_version_probe" for name in symbol_names):
++            raise SystemExit(f"FAIL: {label} imported symbol name mismatch")
++        vs_off = d52_file_offset(elf, tags[0x6FFFFFF0][0], 4 if label == "D52BAD.ELF" else 6, label)
++        symbol_count = 2 if label == "D52BAD.ELF" else 3
++        versyms = struct.unpack_from("<" + "H" * symbol_count, elf, vs_off)
++        if versyms != ((0, 2) if label == "D52BAD.ELF" else (0, 2, 1)):
++            raise SystemExit(f"FAIL: {label} VERSYM values mismatch: {versyms!r}")
++        need_off = d52_file_offset(elf, tags[0x6FFFFFFE][0], 32, label)
++        vn_version, vn_count, file_name, aux_delta, vn_next = struct.unpack_from("<HHIII", elf, need_off)
++        aux = need_off + aux_delta
++        vna_hash, vna_flags, vna_other, name_offset, vna_next = struct.unpack_from("<IHHII", elf, aux)
++        strtab_off = d52_file_offset(elf, tags[5][0], tags[10][0], label)
++        def cstr(offset):
++            end = elf.index(b"\0", strtab_off + offset)
++            return elf[strtab_off + offset:end]
++        if (vn_version, vn_count, cstr(file_name), aux_delta, vn_next) != (1, 1, b"AERAVERS.SO", 16, 0):
++            raise SystemExit(f"FAIL: {label} Verneed header mismatch")
++        if (vna_hash, vna_flags, vna_other, cstr(name_offset), vna_next) != (elf_hash(required_name), 0, 2, required_name, 0):
++            raise SystemExit(f"FAIL: {label} Vernaux exact name/hash/index mismatch")
++
++    dep_alias = b"AERAVERSSO "
++    if display_short_name(dep_alias) != b"AERAVERS.SO":
++        raise SystemExit("FAIL: AERAVERS.SO FAT 8.3 alias does not resolve to the required VFS path")
++    if dep_alias not in entries or display_short_name(dep_alias) != b"AERAVERS.SO":
++        raise SystemExit("FAIL: FAT32 root directory does not expose /AERAVERS.SO")
++    dep = loaded[dep_alias]
++    dep_tags = dynamic_tags(dep, "AERAVERS.SO")
++    if (dep_tags.get(12) != [0x1120] or dep_tags.get(25) != [0x3000]
++            or dep_tags.get(27) != [8] or dep_tags.get(13) != [0x1160]
++            or dep_tags.get(26) != [0x3008] or dep_tags.get(28) != [8]):
++        raise SystemExit("FAIL: AERAVERS.SO D53 DT_INIT/DT_FINI and lifecycle-array tags mismatch")
++    if dep_tags.get(7) != [0x1A40] or dep_tags.get(8) != [48] or dep_tags.get(9) != [24]:
++        raise SystemExit("FAIL: AERAVERS.SO D53 RELATIVE relocation tags mismatch")
++    dep_rela_off = d52_file_offset(dep, 0x1A40, 48, "AERAVERS.SO")
++    if (struct.unpack_from("<QQq", dep, dep_rela_off) != (0x3000, 8, 0x1100)
++            or struct.unpack_from("<QQq", dep, dep_rela_off + 24) != (0x3008, 8, 0x1140)):
++        raise SystemExit("FAIL: AERAVERS.SO init/fini-array RELATIVE relocations mismatch")
++    dep_array_off = d52_file_offset(dep, 0x3000, 8, "AERAVERS.SO")
++    if u64(dep, dep_array_off) != 0x1100:
++        raise SystemExit("FAIL: AERAVERS.SO pre-relocation constructor pointer mismatch")
++    dep_fini_array_off = d52_file_offset(dep, 0x3008, 8, "AERAVERS.SO")
++    if u64(dep, dep_fini_array_off) != 0x1140:
++        raise SystemExit("FAIL: AERAVERS.SO pre-relocation finalizer pointer mismatch")
++    fini_main = loaded[b"D53FINI ELF"]
++    fini_main_tags = dynamic_tags(fini_main, "D53FINI.ELF")
++    if (fini_main_tags.get(1) != [1] or fini_main_tags.get(13) != [0x00401440]
++            or fini_main_tags.get(25) != [0x00402020] or fini_main_tags.get(27) != [8]
++            or fini_main_tags.get(26) != [0x00402028] or fini_main_tags.get(28) != [8]):
++        raise SystemExit("FAIL: D53FINI.ELF DT_NEEDED/direct-fini/init-array/fini-array tags mismatch")
++    fini_strtab_off = d52_file_offset(fini_main, fini_main_tags[5][0], fini_main_tags[10][0], "D53FINI.ELF")
++    if fini_main[fini_strtab_off + 1:fini_strtab_off + 12] != b"AERAVERS.SO":
++        raise SystemExit("FAIL: D53FINI.ELF DT_NEEDED does not resolve the AERAVERS.SO fixture")
++    main_init_array_off = d52_file_offset(fini_main, 0x00402020, 8, "D53FINI.ELF")
++    main_fini_array_off = d52_file_offset(fini_main, 0x00402028, 8, "D53FINI.ELF")
++    if (u64(fini_main, main_init_array_off) != 0x00401400
++            or u64(fini_main, main_fini_array_off) != 0x00401420):
++        raise SystemExit("FAIL: D53FINI.ELF lifecycle array callback pointers mismatch")
++    main_load_flags = []
++    for index in range(u16(fini_main, 56)):
++        ph_at = u64(fini_main, 32) + index * 56
++        if u32(fini_main, ph_at) == 1:
++            flags = u32(fini_main, ph_at + 4)
++            if flags & 3 == 3:
++                raise SystemExit("FAIL: D53FINI.ELF violates W^X in a PT_LOAD segment")
++            main_load_flags.append(flags)
++    if 5 not in main_load_flags or 6 not in main_load_flags:
++        raise SystemExit("FAIL: D53FINI.ELF must retain distinct RX and RW PT_LOAD segments")
++    if b"D53FINI ELF" not in entries or display_short_name(b"D53FINI ELF") != b"D53FINI.ELF":
++        raise SystemExit("FAIL: FAT32 root does not expose /D53FINI.ELF")
++    if b"AERA D54 finalizer mappings immutable PASS\n" not in fini_main:
++        raise SystemExit("FAIL: D53FINI.ELF does not contain the D54 protected-mapping guest probes")
++    if b"AERA D55 deliberate finalizer fault injected\n" not in interpreter:
++        raise SystemExit("FAIL: AERALD.SO does not contain the D55 deliberate finalizer-fault injection")
++    if dep_tags.get(0x6FFFFFF0) != [0x19C8] or dep_tags.get(0x6FFFFFFC) != [0x19D0] or dep_tags.get(0x6FFFFFFD) != [2]:
++        raise SystemExit("FAIL: AERAVERS.SO GNU VERDEF/VERSYM dynamic tags mismatch")
++    dep_hash_off = d52_file_offset(dep, dep_tags[4][0], 24, "AERAVERS.SO")
++    if struct.unpack_from("<II", dep, dep_hash_off) != (1, 3):
++        raise SystemExit("FAIL: AERAVERS.SO DT_HASH symbol count mismatch")
++    dep_symtab_off = d52_file_offset(dep, dep_tags[6][0], 72, "AERAVERS.SO")
++    dep_versym_off = d52_file_offset(dep, dep_tags[0x6FFFFFF0][0], 6, "AERAVERS.SO")
++    if dep_symtab_off < dep_versym_off + 6 and dep_versym_off < dep_symtab_off + 72:
++        raise SystemExit("FAIL: AERAVERS.SO DT_VERSYM overlaps the complete DT_SYMTAB range")
++    dep_strtab_off = d52_file_offset(dep, dep_tags[5][0], dep_tags[10][0], "AERAVERS.SO")
++    for index, expected_value in ((1, 0x1000), (2, 0x1010)):
++        sym_off = dep_symtab_off + index * 24
++        name_offset = u32(dep, sym_off)
++        name_end = dep.index(b"\0", dep_strtab_off + name_offset)
++        if dep[dep_strtab_off + name_offset:name_end] != b"aera_version_probe" or dep[sym_off + 4] != 0x12 or u16(dep, sym_off + 6) != 1 or u64(dep, sym_off + 8) != expected_value:
++            raise SystemExit("FAIL: AERAVERS.SO versioned function symbol entry mismatch")
++    dep_vs_off = dep_versym_off
++    if struct.unpack_from("<HHH", dep, dep_vs_off) != (0, 0x8002, 3):
++        raise SystemExit("FAIL: AERAVERS.SO must expose hidden VER_1 and default VER_2 symbol versions")
++    dep_str_off = d52_file_offset(dep, dep_tags[5][0], dep_tags[10][0], "AERAVERS.SO")
++    for index, (record_off, expected_index, expected_name, expected_next) in enumerate((
++        (0x19D0, 2, b"VER_1", 20), (0x19E4, 3, b"VER_2", 0),
++    )):
++        verdef_off = d52_file_offset(dep, record_off, 20, "AERAVERS.SO")
++        version, flags, ndx, count, hash_value, aux_delta, next_delta = struct.unpack_from("<HHHHIII", dep, verdef_off)
++        aux_off = verdef_off + aux_delta
++        name_offset, aux_next = struct.unpack_from("<II", dep, aux_off)
++        name_end = dep.index(b"\0", dep_str_off + name_offset)
++        version_name = dep[dep_str_off + name_offset:name_end]
++        if (version, flags, ndx, count, hash_value, next_delta, aux_next, version_name) != (
++            1, 0, expected_index, 1, elf_hash(expected_name), expected_next, 0, expected_name
++        ):
++            raise SystemExit(f"FAIL: AERAVERS.SO Verdef record {index} mismatch")
++
++    if persisted == WRITE_EXPECTED:
++        print("[HOST-DISK] PASS: L3-B WRITE.TXT payload remains persisted after QEMU shutdown.")
++    else:
++        print("[HOST-DISK] PASS: initial WRITE.TXT fixture is intact (post-QEMU run must verify the persisted payload).")
++    print("[HOST-DISK] PASS: VFS-backed L2-B ELF bytes and FAT32 cluster chain match the source fixture.")
++    print("[HOST-DISK] PASS: D45 PT_DYNAMIC main/interpreter and D50 main/dependency ELF bytes and FAT32 chains match source fixtures.")
++    print("[HOST-DISK] PASS: D53 interpreter-owned finalizer stack is covered by a separate RW PT_LOAD; interpreter W^X preserved.")
++    print("[HOST-DISK] PASS: D50 second dependency RELATIVE/GLOB_DAT/JUMP_SLOT records and writable target segment verified.")
++    print("[HOST-DISK] PASS: D50 GNU-hash-only AERASEC.SO and D49 dual-hash regression metadata verified.")
++    print("[HOST-DISK] PASS: D52 main/bad-main VERNEED records, exact version hashes, dependency VERDEF records, hidden/default VERSYM flags and FAT32 chains verified.")
++    print("[HOST-DISK] PASS: /AERAVERS.SO root-directory 8.3 alias resolves to the exact VFS pathname.")
++    print("[HOST-DISK] PASS: D53 dependency direct/array init and fini tags, both RELATIVE array relocations, main init/fini arrays, reverse-order fixture pointers and W^X PT_LOAD metadata verified.")
++    print("[HOST-DISK] PASS: D54 protected-mapping probes are present in D53FINI.ELF; D55 finalizer-fault injection is present in AERALD.SO.")
++
++if __name__ == "__main__":
++    main()

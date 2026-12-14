@@ -1,0 +1,41 @@
+name: Bug report
+description: Report a reproducible AERA OS defect
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      options:
+        - Kernel
+        - Native ABI
+        - Linux ABI
+        - FerriFirm
+        - Galvin
+        - QRE
+        - Documentation
+        - Assets
+    validations:
+      required: true
+  - type: textarea
+    id: summary
+    attributes:
+      label: Summary
+      description: What happened, and what did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Reproduction
+      description: Exact commands and steps. Remove secrets and personal data.
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment and evidence
+      description: Commit, host OS, Rust toolchain, QEMU version, and relevant logs. State whether this was host, QEMU, or physical hardware.
+    validations:
+      required: true

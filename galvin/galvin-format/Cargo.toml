@@ -1,0 +1,9 @@
+[package]
+name = "galvin-format"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license-file.workspace = true
+description = "Zero-allocation, #![no_std], zero-FFI .gvn format, SHA-256, and RFC 8032 Ed25519 cryptography for AERA"
+
+[dependencies]

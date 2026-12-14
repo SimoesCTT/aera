@@ -1,0 +1,3 @@
+[build]
+# Uncomment when vendoring crates locally for airgapped sovereign builds:
+# offline = true

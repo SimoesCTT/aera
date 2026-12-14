@@ -1,0 +1,8 @@
+[package]
+name = "ferrifirm-allocator"
+version = "0.1.0"
+edition = "2021"
+license-file = "../LICENSE"
+repository = "https://github.com/SimoesCTT/ferrifirm"
+
+[dependencies]

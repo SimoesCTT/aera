@@ -1,0 +1,15 @@
+D55 acceptance marker count audit (2026-11-29 07:24 UTC)
+
+Workspace: ABI 6 + kernel 53 + Linux ABI 6 + QRE 33 = 98 passed, 0 failed.
+
+1  AERA D54 finalizer mappings immutable PASS
+1  AERA D53 finalizer order main->dependency PASS
+1  AERA D53 Ring-3 finalizer dispatch PASS
+1  AERA D55 deliberate finalizer fault injected
+1  [LINUX-ABI] D54 finalizer fault contained: PID 13 vector=6 RIP=0x400014e3 error=0x0
+1  [PROCESS] PID 13 exited and was reaped; scheduling next runnable context.
+1  [SCHED-D51] PASS: process table empty, no current or Ready process, input services drained; BSP may enter permanent idle.
+1  [SCHED-D51] PASS: final BSP idle context received a hardware IRQ and resumed safely.
+
+Fatal D54 containment fallback: absent.
+Post-QEMU host disk-verifier transcript: not supplied with these logs.

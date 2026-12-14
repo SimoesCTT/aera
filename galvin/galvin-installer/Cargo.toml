@@ -1,0 +1,15 @@
+[package]
+name = "galvin-installer"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license-file.workspace = true
+description = "Zero-allocation, #![no_std] AERA Ring-3 capability loader with int 0x80 syscall bridge"
+
+[features]
+default = []
+# Enable when compiling directly for AERA x86_64 Ring-3 userland
+aera-ring3 = []
+
+[dependencies]
+galvin-format = { path = "../galvin-format" }

@@ -1,0 +1,1262 @@
+--- D53-R2-R2-R4/AERA-README.md
++++ D54/AERA-README.md
+@@ -536,10 +536,12 @@
+ interpreter auxv handoff. That run did not execute non-empty lifecycle arrays.
+ The supplied 2026-11-29 Fedora 45 R2-R2-R3 run is accepted: 92/92 workspace
+ tests passed and the D52 guest fixture verified dependency direct-init,
+-dependency array and main-array order. The current R2-R2-R4 source candidate
+-adds process-owned exactly-once finalizer dispatch in Ring 3 and a separate
+-guest fixture for main-before-dependency teardown. Fedora 45 verification for
+-R2-R2-R4 is pending.
++dependency array and main-array order. D53-R2-R2-R4 is accepted from the
++supplied 2026-11-29 Fedora 45 run:
++95/95 workspace tests passed, the guest verified main-before-dependency
++finalizer order, Ring-3 interpreter dispatch completed, and the L2-B process
++was reaped with inherited D45-D52 and D51 regressions intact. D54 is the
++current source candidate; see `doc/LINUX-L3-D54-LIFECYCLE-HARDENING.md`.
+ 
+ 
+ ### D53-R2-R1 — dependency lifecycle order groundwork (source candidate)
+@@ -622,36 +624,47 @@
+ `AERA D53 constructor order dependency->main PASS` marker. The same run
+ retained the D45-D52 regressions, D51 process drain and final BSP IRQ wakeup.
+ 
+-### D53-R2-R2-R4 — Ring-3 finalizer dispatch (source candidate)
+-
+-This increment adds per-process lifecycle exit state containing the read-only
+-manifest address, the interpreter finalizer entry and an exactly-once claim
+-bit. The first Linux `SYS_EXIT` for a dynamically linked image returns to the
+-interpreter in Ring 3 with the manifest and original exit status. The
+-interpreter walks manifest records in reverse order (main before dependencies),
+-calls each `DT_FINI_ARRAY` in reverse entry order, then calls that object's
+-`DT_FINI`. After dispatch it issues `SYS_EXIT` again; the claimed guard sends
+-that second request to the existing independent kernel cleanup stack. An
+-`execve` replacement resets the guard and installs the replacement image's
+-lifecycle metadata.
+-
+-The new `/D53FINI.ELF` guest fixture uses the existing versioned dependency.
+-Its shared marker checks dependency constructors before the main constructor,
+-then checks main fini-array, main `DT_FINI`, dependency fini-array and
+-dependency `DT_FINI` in the required teardown order. The dependency carries
+-two `R_X86_64_RELATIVE` records for its init/fini array slots, both in the
+-separate RW `PT_LOAD`; executable callback code remains RX. Three unit tests
+-cover exactly-once claiming, guard reset on image replacement and incomplete
+-handoff rejection. The fixture is execve'd by the existing L2-B test process,
+-so the eight-PCB regression workload does not need an additional process slot.
+-The interpreter uses a validated 20 KiB RW `PT_LOAD` region with a dedicated 16 KiB finalizer stack rather
+-than depending on the exiting application's user RSP.
+-
+-Packaging checks passed: GNU assembly fixtures assembled and matched their
+-stored binaries, `bash -n build-linux-l3-d53.sh` passed, Python syntax checks
+-passed, and the fresh GPT/FAT32 image passed the host verifier. Rust formatting,
+-the expected 95 workspace tests, release kernel build, fresh ISO and Fedora 45
+-QEMU runtime verification are still required. Do not mark finalizer execution
+-runtime-verified until the guest emits both
+-`AERA D53 finalizer order main->dependency PASS` and
+-`AERA D53 Ring-3 finalizer dispatch PASS` and the test process is reaped.
++### D53-R2-R2-R4 — Ring-3 finalizer dispatch (runtime accepted)
++
++The first Linux `SYS_EXIT` for a dynamically linked process is intercepted by
++the Linux syscall path and redirected to a fixed, executable entry inside the
++Ring-3 interpreter. The kernel supplies the read-only manifest address and
++preserves the requested exit status. A process-owned lifecycle guard is
++claimed before returning to Ring 3; a second exit request therefore cannot
++re-enter the finalizer path. Successful `execve` replacement installs the new
++image's manifest/finalizer pair and resets the guard.
++
++The interpreter traverses manifest records backwards (main executable first,
++then dependencies in reverse post-order). For each object it traverses
++`DT_FINI_ARRAY` entries backwards, skips null and reserved `-1` entries, then
++calls `DT_FINI`. Only after all callbacks return does it issue the second
++`SYS_EXIT` for the existing kernel cleanup path. No application finalizer is
++called from kernel mode.
++
++The new `/D53FINI.ELF` fixture uses `/AERAVERS.SO`. Constructors establish the
++shared marker sequence `0 -> 1 -> 0x11 -> 0x22`. Finalizers then advance
++`0x22 -> 0x33 -> 0x44 -> 0x55 -> 0x66`, proving main fini-array, main DT_FINI,
++dependency fini-array and dependency DT_FINI ordering. The dependency's two
++array slots are populated by separate `R_X86_64_RELATIVE` records targeting
++its RW `PT_LOAD`; callback code remains RX. The supplied 2026-11-29 Fedora 45
++run passed 95/95 workspace tests, constructor/finalizer guest ordering,
++interpreter completion, L2-B process reaping and inherited D45-D52/D51 gates.
++
++### D54 — Ring-3 lifecycle finalizer hardening (source candidate)
++
++D54 protects the read-only lifecycle manifest page, interpreter finalizer
++text page and dedicated 16-KiB finalizer stack from overlapping Linux
++`munmap`/`mprotect` requests. Synchronous user exceptions during an active
++finalizer are redirected to the independent process-exit cleanup trampoline;
++NMI, double fault and machine check remain fatal. The D54 guest fixture tests
++mapping-change rejection while preserving normal reverse-order finalization.
++
++Three new process tests cover protected-range overlap, rejection of unknown
++interpreter layouts and activation of fault containment only after the
++one-shot finalizer claim. Host assembly, shell/Python syntax and disk fixture
++verification passed. The D54 runner retains the full D45-D53 regression set
++and expects 98 workspace tests. The source package still requires Fedora
++45 formatting/tests, release build, fresh ISO, four-vCPU QEMU and post-run
++disk verification. A deliberate guest callback-fault injection fixture is
++still outstanding, so fault-containment runtime behavior is not yet verified.
++
+--- D53-R2-R2-R4/D54-PACKAGE-NOTES.md
++++ D54/D54-PACKAGE-NOTES.md
+@@ -0,0 +1,66 @@
++# AERA D54 — Ring-3 lifecycle finalizer hardening
++
++## Baseline
++
++This package is based on D53-R2-R2-R4, accepted from the supplied Fedora 45
++run on 2026-11-29: 95/95 workspace tests, dependency-before-main constructor
++ordering, main-before-dependency finalizer ordering, interpreter dispatch
++completion, L2-B process reaping and inherited D45-D52/D51 regressions.
++
++## D54 source changes
++
++- Per-process lifecycle state now records three protected page ranges: the
++  read-only manifest, interpreter finalizer code page and dedicated 16-KiB
++  finalizer stack.
++- `munmap` and `mprotect` reject rounded ranges that overlap protected pages,
++  returning `-EINVAL` without modifying page tables.
++- The fixed interpreter handoff is validated before deriving protected ranges:
++  base `0x40000000`, finalizer entry `+0x1400`, stack `+0x4000..+0x8000`, and
++  page-aligned user manifest.
++- Synchronous CPL3 exceptions during active finalization are logged and
++  redirected to the existing process-exit cleanup trampoline. NMI, double
++  fault and machine check are deliberately not treated as recoverable process
++  faults.
++- The D53FINI guest fixture attempts to `mprotect` the finalizer text page,
++  `munmap` the finalizer stack and manifest, and `mprotect` the stack. All
++  requests must return `-EINVAL`; the normal finalizer ordering must then pass.
++- Three new unit tests cover protected-range overlap, fixed-layout rejection
++  and finalizer-fault marker activation after the one-shot claim.
++
++## Verification in this packaging environment
++
++The environment does not contain Cargo, rustc, rustfmt or QEMU. Therefore no
++Rust formatting/test, release build, ISO build or QEMU runtime result is
++claimed for D54. The source runner expects 98 workspace tests and retains all
++D45-D53 acceptance gates.
++
++The exception-containment implementation is not yet guest-fault-injection
++verified. A follow-up fixture should deliberately fault inside a finalizer
++callback and assert the D54 containment marker, process reaping, and continued
++kernel operation.
++
++## Fedora 45 acceptance
++
++Run:
++
++```bash
++bash build-linux-l3-d54.sh
++```
++
++Expected additional guest marker:
++
++```text
++AERA D54 finalizer mappings immutable PASS
++```
++
++The inherited markers `AERA D53 finalizer order main->dependency PASS` and
++`AERA D53 Ring-3 finalizer dispatch PASS` must still occur exactly once, and
++the existing L2-B process must be reaped. The normal mapping-protection fixture
++must not emit a D54 finalizer-fault containment marker.
++
++## Integrity
++
++The runner rebuilds a fresh 512-MiB GPT/FAT32 data disk and UEFI ISO by default,
++then runs the workspace tests and four-vCPU QEMU workload. Preserve the
++executable mode of `build-linux-l3-d54.sh` (0755). No nested `.git` directory,
++`target` tree or generated data disk is included in the source ZIP.
+--- D53-R2-R2-R4/README.md
++++ D54/README.md
+@@ -7,60 +7,56 @@
+ 
+ See [AERA-README.md](AERA-README.md) for architecture and milestone status, and
+ [doc/CONSOLIDATED-ROADMAP.md](doc/CONSOLIDATED-ROADMAP.md) for the roadmap.
+-See [D52 exact-version resolver notes](doc/LINUX-L3-D52-EXACT-VERSION-RESOLVER.md) and [D53 ELF lifecycle metadata notes](doc/LINUX-L3-D53-ELF-LIFECYCLE-METADATA.md).
+-See [D53-R2-R2-R4 package notes](D53-R2-R2-R4-PACKAGE-NOTES.md) for the current source candidate and Fedora 45 acceptance gates.
++See [D52 exact-version resolver notes](doc/LINUX-L3-D52-EXACT-VERSION-RESOLVER.md),
++[D53 ELF lifecycle metadata notes](doc/LINUX-L3-D53-ELF-LIFECYCLE-METADATA.md),
++and [D54 lifecycle hardening notes](doc/LINUX-L3-D54-LIFECYCLE-HARDENING.md).
++See [D54 package notes](D54-PACKAGE-NOTES.md) for the source-candidate scope
++and Fedora 45 acceptance gates.
+ 
+-## Current milestone: D53-R2-R2-R4 Ring-3 finalizer dispatch (source candidate)
++## Current milestone: D54 Ring-3 lifecycle finalizer hardening (source candidate)
+ 
+-D52 is runtime-verified by the supplied 2026-11-29 Fedora 45 run: all 79
+-workspace tests passed, versioned guest relocations selected exact hidden
+-VER_1/default VER_2 definitions, VER_MISSING was rejected transactionally
+-while the original Ring-3 image continued, and the inherited D45-D51
+-four-vCPU QEMU workload reached process drain and BSP idle IRQ wakeup.
++D53-R2-R2-R4 is accepted from the supplied 2026-11-29 Fedora 45 run:
++95/95 workspace tests passed, the guest proved dependency-before-main
++constructor order and main-before-dependency finalizer order, the interpreter
++reported successful Ring-3 finalizer dispatch, and the L2-B process was reaped.
++The inherited D45-D52 regressions, D51 process drain, four-CPU scheduler/SMP
++workload, graphics, input and BSP idle IRQ gates shown in the logs also passed.
+ 
+-D53 adds bounded parsing and validation of DT_INIT, DT_FINI,
+-DT_INIT_ARRAY/DT_INIT_ARRAYSZ and DT_FINI_ARRAY/DT_FINI_ARRAYSZ for main,
+-interpreter and dependency objects. The supplied Fedora 45 D53-R2-R2-R2 run
+-passed 92/92 workspace tests and the inherited four-vCPU QEMU regression
+-gates, including read-only manifest publication and auxv handoff. R2-R1 adds
+-bounded dependency DFS post-order while preserving pre-order mapping slots;
+-R2-R2-R1 defines the fixed-layout manifest contract; R2-R2-R2 populates and
+-publishes the manifest with post-relocation executable-range validation.
++D54 hardens the accepted D53 lifecycle path. It records protected page ranges
++for the read-only lifecycle manifest, finalizer code page and dedicated
++finalizer stack; Linux `munmap` and `mprotect` reject overlapping requests.
++Synchronous user exceptions while the finalizer claim is active are redirected
++to the existing process-exit cleanup trampoline, while double fault, NMI and
++machine check remain fatal. The D54 guest fixture exercises mapping-change
++rejection and preserves the existing reverse-order finalizer regression.
+ 
+-R2-R2-R3 is now accepted from the supplied 2026-11-29 Fedora 45 run: 92/92
+-workspace tests passed; the interpreter dispatched dependency direct-init,
+-dependency init-array and main init-array callbacks; and the main executable
+-proved dependency-before-main ordering. D51 process drain, BSP permanent idle,
+-hardware IRQ wakeup and inherited D45-D52 regressions also passed.
+-
+-The current R2-R2-R4 source candidate adds a process-owned, exactly-once exit
+-guard and redirects the first Linux SYS_EXIT back into a Ring-3 interpreter
+-trampoline. That trampoline walks the lifecycle manifest backwards, invokes
+-DT_FINI_ARRAY entries in reverse order, then DT_FINI, and issues SYS_EXIT again
+-for ordinary kernel cleanup. A new D53FINI.ELF fixture checks main-before-
+-dependency teardown with shared-state callbacks. The host disk verifier,
+-assembly checks and shell syntax checks pass here; Fedora 45 formatting,
+-workspace tests (expected 95), release build, fresh ISO and QEMU verification
+-remain pending.
++D54 remains a source candidate. Host assembly fixture comparisons, Python
++syntax, shell syntax and fresh GPT/FAT32 disk verification have passed here.
++The Rust toolchain and QEMU are not installed in this packaging environment,
++so Fedora 45 formatting, workspace tests (expected 98), release build, fresh
++ISO, four-vCPU QEMU and post-run disk verification remain required.
++A separate deliberate finalizer-callback fault-injection guest fixture is
++still outstanding, so the new fault-containment branch is not yet runtime
++verified.
+ 
+ Run on Fedora 45:
+ 
+ ```bash
+-bash build-linux-l3-d53.sh
++bash build-linux-l3-d54.sh
+ ```
+ 
+ The runner writes workspace, serial and debugcon evidence to
+-`linux-l3-d-d53-logs/`. A passing run verifies constructor and finalizer
+-dispatch plus inherited regressions; it does not establish physical-PC
+-compatibility.
++`linux-l3-d-d54-logs/`. A passing run verifies protected lifecycle mappings,
++normal finalizer dispatch and inherited regressions; it does not establish
++physical-PC compatibility.
+ 
+ ## Lean source package
+ 
+-`build-linux-l3-d53.sh` is the active Linux ABI milestone runner. It rebuilds
+-the inherited D52 GPT/FAT32 test disk by default, checks the D52 assembly
+-fixtures, runs the full workspace suite, builds the bare-metal kernel, rebuilds
+-a fresh UEFI ISO, and runs four-vCPU QEMU with the inherited runtime gates.
++`build-linux-l3-d54.sh` is the active Linux ABI milestone runner. It rebuilds
++the inherited D53 GPT/FAT32 test disk by default, checks the inherited
++D45-D53 assembly fixtures, runs the full workspace suite, builds the bare-metal kernel, rebuilds
++a fresh D54 UEFI ISO, and runs four-vCPU QEMU with the inherited runtime gates.
+ The D52 R7 boot-media seed and OVMF variable template are retained.
+ 
+-Build integrity: `build-linux-l3-d53.sh` runs `cargo test --workspace` with `pipefail`; any test execution failure stops the build. QEMU acceptance injects a deterministic key-A event and verifies the decoded IRQ1 make/break records in `debugcon.log`.
++Build integrity: `build-linux-l3-d54.sh` runs `cargo test --workspace` with `pipefail`; any test execution failure stops the build. QEMU acceptance injects a deterministic key-A event and verifies the decoded IRQ1 make/break records in `debugcon.log`.
+ 
+--- D53-R2-R2-R4/build-linux-l3-d54.sh
++++ D54/build-linux-l3-d54.sh
+@@ -0,0 +1,476 @@
++#!/usr/bin/env bash
++set -Eeuo pipefail
++
++ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
++cd "$ROOT"
++
++if [[ -n "${AERA_D54_BASE_ISO:-}" ]]; then
++  BASE_ISO="$AERA_D54_BASE_ISO"
++elif [[ -s "$ROOT/aera-linux-l3-d-d46.iso" ]]; then
++  # Prefer the immediately preceding accepted milestone ISO when it is present.
++  BASE_ISO="$ROOT/aera-linux-l3-d-d46.iso"
++else
++  # The source archive does not bundle a D46 output ISO; use the known-good
++  # Limine/UEFI boot-media seed and replace its kernel with this fresh build.
++  BASE_ISO="$ROOT/aera-nmi-r7.iso"
++fi
++OUTPUT_ISO="$ROOT/aera-linux-l3-d-d54.iso"
++KERNEL="$ROOT/target/x86_64-unknown-none/release/aera-kernel"
++LOG_DIR="$ROOT/linux-l3-d-d54-logs"
++DATA_DISK_WAS_EXPLICIT="${AERA_D54_DATA_DISK+x}"
++AERA_D54_DATA_DISK="${AERA_D54_DATA_DISK:-$ROOT/aera-linux-l3-d-d54-data.img}"
++
++for tool in cargo rustup xorriso qemu-system-x86_64 as ld objcopy cmp python3; do
++  command -v "$tool" >/dev/null 2>&1 || {
++    echo "ERROR: required tool '$tool' is missing." >&2
++    exit 2
++  }
++done
++
++[[ -f "$BASE_ISO" ]] || { echo "ERROR: baseline ISO missing: $BASE_ISO" >&2; exit 2; }
++if [[ "$DATA_DISK_WAS_EXPLICIT" == "x" ]]; then
++  [[ -s "$AERA_D54_DATA_DISK" ]] || {
++    echo "ERROR: explicitly selected AERA_D54_DATA_DISK does not exist or is empty: $AERA_D54_DATA_DISK" >&2
++    exit 2
++  }
++  echo '[0/5] Validating the explicitly selected D54 persistent disk and inherited executable fixtures'
++  python3 "$ROOT/doc/verify-linux-l3-d50-disk.py" "$AERA_D54_DATA_DISK"
++else
++  # The source package may contain a disk from an earlier FIX revision. Always
++  # regenerate the default milestone disk so the L2-B child bytes on disk match
++  # the checked-in fixture. Generate beside the destination, verify it, then
++  # atomically replace the stale image. Never overwrite an explicitly supplied
++  # user disk.
++  echo '[0/5] Rebuilding the D54 GPT/FAT32 disk with inherited D52 versioned ELF fixtures'
++  DISK_PARENT="$(dirname -- "$AERA_D54_DATA_DISK")"
++  mkdir -p "$DISK_PARENT"
++  DISK_STAGE="$(mktemp -d "$DISK_PARENT/.d51-disk.XXXXXX")"
++  trap 'rm -rf "$DISK_STAGE"' EXIT
++  python3 "$ROOT/doc/mk-linux-l3-d50-disk.py" "$DISK_STAGE/aera-d53-data.img"
++  python3 "$ROOT/doc/verify-linux-l3-d50-disk.py" "$DISK_STAGE/aera-d53-data.img"
++  mv -f "$DISK_STAGE/aera-d53-data.img" "$AERA_D54_DATA_DISK"
++  rmdir "$DISK_STAGE"
++  trap - EXIT
++fi
++
++if ! rustup target list --installed | grep -qx 'x86_64-unknown-none'; then
++  rustup target add x86_64-unknown-none
++fi
++if ! rustup component list --installed | grep -q '^rustfmt-'; then
++  rustup component add rustfmt
++fi
++
++echo '[1/5] Verifying inherited D45-D52 ELF fixtures and D54 Ring-3 lifecycle hardening'
++FIXTURE_TMP="$(mktemp -d)"
++trap 'rm -rf "$FIXTURE_TMP"' EXIT
++as --64 -o "$FIXTURE_TMP/linux-l3-c-smoke.o" "$ROOT/doc/linux-l3-c-smoke.S"
++ld -nostdlib -Ttext=0x1000 -e _start -o "$FIXTURE_TMP/linux-l3-c-smoke.elf" "$FIXTURE_TMP/linux-l3-c-smoke.o"
++objcopy -O binary -j .text "$FIXTURE_TMP/linux-l3-c-smoke.elf" "$FIXTURE_TMP/linux-l3-c-smoke.bin"
++cmp "$FIXTURE_TMP/linux-l3-c-smoke.bin" "$ROOT/doc/linux-l3-c-smoke.bin"
++as --64 -o "$FIXTURE_TMP/linux-l2-b-child.o" "$ROOT/doc/linux-l2-b-child.S"
++ld -nostdlib -Ttext=0x1000 -e _start -o "$FIXTURE_TMP/linux-l2-b-child.elf" "$FIXTURE_TMP/linux-l2-b-child.o"
++objcopy -O binary -j .text "$FIXTURE_TMP/linux-l2-b-child.elf" "$FIXTURE_TMP/linux-l2-b-child.bin"
++cmp "$FIXTURE_TMP/linux-l2-b-child.bin" "$ROOT/doc/linux-l2-b-child.bin"
++as --64 -o "$FIXTURE_TMP/linux-l3-d45-main.o" "$ROOT/doc/linux-l3-d45-main.S"
++ld -nostdlib -Ttext=0x1000 -e _start -o "$FIXTURE_TMP/linux-l3-d45-main.elf" "$FIXTURE_TMP/linux-l3-d45-main.o"
++objcopy -O binary -j .text "$FIXTURE_TMP/linux-l3-d45-main.elf" "$FIXTURE_TMP/linux-l3-d45-main.bin"
++cmp "$FIXTURE_TMP/linux-l3-d45-main.bin" "$ROOT/doc/linux-l3-d45-main.bin"
++as --64 -o "$FIXTURE_TMP/linux-l3-d45-interpreter.o" "$ROOT/doc/linux-l3-d45-interpreter.S"
++ld -nostdlib -Ttext=0x1000 -e _start -o "$FIXTURE_TMP/linux-l3-d45-interpreter.elf" "$FIXTURE_TMP/linux-l3-d45-interpreter.o"
++objcopy -O binary -j .text "$FIXTURE_TMP/linux-l3-d45-interpreter.elf" "$FIXTURE_TMP/linux-l3-d45-interpreter.bin"
++cmp "$FIXTURE_TMP/linux-l3-d45-interpreter.bin" "$ROOT/doc/linux-l3-d45-interpreter.bin"
++as --64 -o "$FIXTURE_TMP/linux-l3-d53-fini-main.o" "$ROOT/doc/linux-l3-d53-fini-main.S"
++ld -nostdlib -Ttext=0x401000 -e _start -o "$FIXTURE_TMP/linux-l3-d53-fini-main.elf" "$FIXTURE_TMP/linux-l3-d53-fini-main.o"
++objcopy -O binary -j .text "$FIXTURE_TMP/linux-l3-d53-fini-main.elf" "$FIXTURE_TMP/linux-l3-d53-fini-main.bin"
++cmp "$FIXTURE_TMP/linux-l3-d53-fini-main.bin" "$ROOT/doc/linux-l3-d53-fini-main.bin"
++as --64 -o "$FIXTURE_TMP/linux-l3-d50-main.o" "$ROOT/doc/linux-l3-d50-main.S"
++ld -nostdlib -Ttext=0x401000 -e _start -o "$FIXTURE_TMP/linux-l3-d50-main.elf" "$FIXTURE_TMP/linux-l3-d50-main.o"
++objcopy -O binary -j .text "$FIXTURE_TMP/linux-l3-d50-main.elf" "$FIXTURE_TMP/linux-l3-d50-main.bin"
++cmp "$FIXTURE_TMP/linux-l3-d50-main.bin" "$ROOT/doc/linux-l3-d50-main.bin"
++as --64 -o "$FIXTURE_TMP/linux-l3-d47-dependency1.o" "$ROOT/doc/linux-l3-d47-dependency1.S"
++ld -nostdlib -Ttext=0x1000 -e aera_dep_probe -o "$FIXTURE_TMP/linux-l3-d47-dependency1.elf" "$FIXTURE_TMP/linux-l3-d47-dependency1.o"
++objcopy -O binary -j .text "$FIXTURE_TMP/linux-l3-d47-dependency1.elf" "$FIXTURE_TMP/linux-l3-d47-dependency1.bin"
++cmp "$FIXTURE_TMP/linux-l3-d47-dependency1.bin" "$ROOT/doc/linux-l3-d47-dependency1.bin"
++as --64 -o "$FIXTURE_TMP/linux-l3-d50-dependency2.o" "$ROOT/doc/linux-l3-d50-dependency2.S"
++ld -nostdlib -Ttext=0x1000 -e aera_dep_probe2 -o "$FIXTURE_TMP/linux-l3-d50-dependency2.elf" "$FIXTURE_TMP/linux-l3-d50-dependency2.o"
++objcopy -O binary -j .text "$FIXTURE_TMP/linux-l3-d50-dependency2.elf" "$FIXTURE_TMP/linux-l3-d50-dependency2.bin"
++cmp "$FIXTURE_TMP/linux-l3-d50-dependency2.bin" "$ROOT/doc/linux-l3-d50-dependency2.bin"
++
++# D52 versioned ELF fixtures carry dependency direct-init/init-array and
++# direct-fini/fini-array callbacks. D53FINI is execve'd by the existing L2-B
++# process so the Ring-3 interpreter proves both constructor and finalizer order
++# without increasing the eight-PCB workload.
++as --64 -o "$FIXTURE_TMP/linux-l3-d52-main.o" "$ROOT/doc/linux-l3-d52-main.S"
++ld -nostdlib -Ttext=0x401000 -e _start -o "$FIXTURE_TMP/linux-l3-d52-main.elf" "$FIXTURE_TMP/linux-l3-d52-main.o"
++objcopy -O binary -j .text "$FIXTURE_TMP/linux-l3-d52-main.elf" "$FIXTURE_TMP/linux-l3-d52-main.bin"
++cmp "$FIXTURE_TMP/linux-l3-d52-main.bin" "$ROOT/doc/linux-l3-d52-main.bin"
++as --64 -o "$FIXTURE_TMP/linux-l3-d52-bad-main.o" "$ROOT/doc/linux-l3-d52-bad-main.S"
++ld -nostdlib -Ttext=0x401000 -e _start -o "$FIXTURE_TMP/linux-l3-d52-bad-main.elf" "$FIXTURE_TMP/linux-l3-d52-bad-main.o"
++objcopy -O binary -j .text "$FIXTURE_TMP/linux-l3-d52-bad-main.elf" "$FIXTURE_TMP/linux-l3-d52-bad-main.bin"
++cmp "$FIXTURE_TMP/linux-l3-d52-bad-main.bin" "$ROOT/doc/linux-l3-d52-bad-main.bin"
++as --64 -o "$FIXTURE_TMP/linux-l3-d52-dependency.o" "$ROOT/doc/linux-l3-d52-dependency.S"
++ld -nostdlib -Ttext=0x1000 -e aera_version_probe_ver1 -o "$FIXTURE_TMP/linux-l3-d52-dependency.elf" "$FIXTURE_TMP/linux-l3-d52-dependency.o"
++objcopy -O binary -j .text "$FIXTURE_TMP/linux-l3-d52-dependency.elf" "$FIXTURE_TMP/linux-l3-d52-dependency.bin"
++cmp "$FIXTURE_TMP/linux-l3-d52-dependency.bin" "$ROOT/doc/linux-l3-d52-dependency.bin"
++as --64 -o "$FIXTURE_TMP/linux-l2-b-child.o" "$ROOT/doc/linux-l2-b-child.S"
++ld -nostdlib -Ttext=0x1000 -e _start -o "$FIXTURE_TMP/linux-l2-b-child.elf" "$FIXTURE_TMP/linux-l2-b-child.o"
++objcopy -O binary -j .text "$FIXTURE_TMP/linux-l2-b-child.elf" "$FIXTURE_TMP/linux-l2-b-child.bin"
++cmp "$FIXTURE_TMP/linux-l2-b-child.bin" "$ROOT/doc/linux-l2-b-child.bin"
++
++echo '[2/5] Formatting and workspace tests'
++cargo fmt --all
++cargo fmt --all -- --check
++TEST_LOG="$LOG_DIR/workspace-tests.log"
++mkdir -p "$LOG_DIR"
++cargo test --workspace 2>&1 | tee "$TEST_LOG"
++TEST_COUNT="$(awk '/^test result: ok\./ { total += $4 } END { print total + 0 }' "$TEST_LOG")"
++[[ "$TEST_COUNT" -eq 98 ]] || {
++  echo "ERROR: expected 98 workspace tests, observed $TEST_COUNT" >&2
++  exit 4
++}
++for test_name in \
++  'elf::d52_symbol_version_tests::versym_index_is_bounded_and_hidden_bit_is_ignored_for_index' \
++  'elf::d52_symbol_version_tests::version_names_are_bounded_nul_terminated_utf8_strings' \
++  'elf::d52_symbol_version_tests::retains_exact_verneed_index_hash_and_name_mapping' \
++  'elf::d52_symbol_version_tests::retains_exact_verdef_index_hash_and_name_mapping' \
++  'elf::d52_symbol_version_tests::rejects_verneed_auxiliary_offset_into_its_header' \
++  'elf::d52_symbol_version_tests::version_records_have_a_fixed_upper_bound' \
++  'elf::d52_symbol_version_tests::rejects_incomplete_verneed_pair' \
++  'elf::d52_symbol_version_tests::exact_version_resolution_matches_name_and_hash_not_symbol_name_alone' \
++  'elf::d52_symbol_version_tests::unversioned_import_uses_default_but_not_hidden_nondefault_definition' \
++  'elf::d52_symbol_version_tests::first_default_definition_in_dependency_scope_wins_interposition' \
++  'elf::d52_symbol_version_tests::unversioned_definition_remains_eligible_for_unversioned_import' \
++  'elf::d53_elf_lifecycle_tests::runtime_lifecycle_record_applies_load_bias_to_every_address' \
++  'elf::d53_elf_lifecycle_tests::runtime_lifecycle_manifest_is_bounded_and_rejects_duplicate_bias' \
++  'elf::d53_elf_lifecycle_tests::runtime_lifecycle_record_rejects_load_bias_overflow' \
++  'elf::d53_elf_lifecycle_tests::runtime_manifest_preserves_dependency_postorder_and_main_last' \
++  'elf::d53_elf_lifecycle_tests::runtime_lifecycle_target_must_remain_inside_biased_executable_segment' \
++  'elf::d53_elf_lifecycle_tests::validates_init_fini_and_both_arrays' \
++  'elf::d53_elf_lifecycle_tests::rejects_lifecycle_function_outside_executable_segment' \
++  'elf::d53_elf_lifecycle_tests::rejects_array_function_outside_executable_segment' \
++  'elf::d53_elf_lifecycle_tests::rejects_unpaired_array_tags_and_unaligned_sizes' \
++  'elf::d53_elf_lifecycle_tests::rejects_unaligned_lifecycle_array_address' \
++  'elf::d53_elf_lifecycle_tests::rejects_duplicate_lifecycle_tags_and_unterminated_table' \
++  'process::d53_lifecycle_exit_tests::lifecycle_exit_claim_is_exactly_once' \
++  'process::d53_lifecycle_exit_tests::lifecycle_exit_guard_resets_for_replaced_image' \
++  'process::d53_lifecycle_exit_tests::lifecycle_exit_rejects_incomplete_handoff_pair' \
++  'process::d53_lifecycle_exit_tests::finalizer_code_and_stack_are_protected_from_mapping_changes' \
++  'process::d53_lifecycle_exit_tests::finalizer_protection_rejects_unknown_interpreter_layout' \
++  'process::d53_lifecycle_exit_tests::finalizer_fault_containment_is_armed_only_after_exit_claim' \
++  'usermode::d51_input_lifecycle_tests::initial_broker_exits_after_one_empty_or_successful_input_poll' \
++  'usermode::d51_input_lifecycle_tests::replacement_broker_checks_shutdown_before_polling_input' \
++  'usermode::d51_input_lifecycle_tests::replacement_broker_empty_poll_backs_off_and_shutdown_reaches_exit' \
++  'usermode::d51_input_lifecycle_tests::input_clients_check_supervisor_shutdown_before_waiting_for_ipc'; do
++  grep -Fq "test $test_name ... ok" "$TEST_LOG" || {
++    echo "ERROR: required regression test did not pass: $test_name" >&2
++    exit 4
++  }
++done
++
++echo '[3/5] Building AERA kernel for bare-metal x86_64'
++cargo build --release -p aera-kernel --target x86_64-unknown-none
++[[ -s "$KERNEL" ]] || { echo "ERROR: kernel artifact missing: $KERNEL" >&2; exit 3; }
++
++echo '[4/5] Rebuilding a fresh D54 UEFI ISO with the newly compiled kernel'
++rm -f "$OUTPUT_ISO"
++xorriso -indev "$BASE_ISO" -outdev "$OUTPUT_ISO" \
++  -map "$KERNEL" /boot/aera-kernel \
++  -boot_image any replay -commit -end
++[[ -s "$OUTPUT_ISO" ]] || { echo 'ERROR: xorriso did not create the output ISO' >&2; exit 4; }
++
++OVMF_CODE=""
++for candidate in \
++  /usr/share/edk2/ovmf/OVMF_CODE.fd \
++  /usr/share/edk2/ovmf/OVMF_CODE.secboot.fd \
++  /usr/share/OVMF/OVMF_CODE.fd; do
++  if [[ -f "$candidate" ]]; then OVMF_CODE="$candidate"; break; fi
++done
++[[ -n "$OVMF_CODE" ]] || { echo 'ERROR: OVMF_CODE.fd not found; install edk2-ovmf.' >&2; exit 2; }
++
++mkdir -p "$LOG_DIR"
++VARS="$ROOT/OVMF_VARS_LINUX_L3_D_D53.fd"
++cp "$ROOT/OVMF_VARS_R7.fd" "$VARS"
++SERIAL="$LOG_DIR/serial.log"
++DEBUG="$LOG_DIR/debugcon.log"
++rm -f "$SERIAL" "$DEBUG"
++
++echo '[5/5] Booting D53 in four-vCPU QEMU; checking Ring-3 constructor/finalizer dispatch and inherited runtime regressions'
++MONITOR_SOCKET="/tmp/aera-d53-monitor-$$.sock"
++rm -f "$MONITOR_SOCKET"
++qemu-system-x86_64 \
++  -machine q35 -cpu max -smp 4 -m 4G \
++  -device virtio-gpu-pci \
++  -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" \
++  -drive "if=pflash,format=raw,file=$VARS" \
++  -drive "if=ide,format=raw,file=$AERA_D54_DATA_DISK" \
++  -cdrom "$OUTPUT_ISO" -boot d \
++  -serial "file:$SERIAL" \
++  -debugcon "file:$DEBUG" \
++  -monitor "unix:$MONITOR_SOCKET,server=on,wait=off" \
++  -global isa-debugcon.iobase=0xe9 -no-reboot &
++QEMU_PID=$!
++cleanup_qemu() {
++  if [[ -n "${QEMU_PID:-}" ]] && kill -0 "$QEMU_PID" 2>/dev/null; then
++    kill -INT "$QEMU_PID" 2>/dev/null || true
++    wait "$QEMU_PID" 2>/dev/null || true
++  fi
++  rm -f "${MONITOR_SOCKET:-}"
++}
++trap cleanup_qemu EXIT
++
++IDLE_DEADLINE=$((SECONDS + 120))
++QEMU_STOPPED=0
++while (( SECONDS < IDLE_DEADLINE )); do
++  if ! kill -0 "$QEMU_PID" 2>/dev/null; then
++    set +e
++    wait "$QEMU_PID"
++    QEMU_STATUS=$?
++    set -e
++    QEMU_PID=""
++    echo "ERROR: QEMU exited before D53 inherited idle acceptance (status $QEMU_STATUS)." >&2
++    tail -80 "$SERIAL" >&2 || true
++    exit 5
++  fi
++  if [[ "${KEY_INJECTED:-0}" -eq 0 ]] && grep -Fq '[PS2-KBD] PASS: 8042 configured' "$SERIAL"; then
++    echo '[QEMU] Injecting a deterministic PS/2 keyboard make/break event (key A).'
++    python3 - "$MONITOR_SOCKET" <<'PYMON'
++import socket, sys, time
++path = sys.argv[1]
++last = None
++for _ in range(50):
++    client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
++    client.settimeout(1.0)
++    try:
++        client.connect(path)
++        client.recv(4096)
++        client.sendall(b"sendkey a\n")
++        time.sleep(0.35)
++        client.close()
++        last = None
++        break
++    except OSError as exc:
++        last = exc
++        client.close()
++        time.sleep(0.1)
++if last is not None:
++    raise SystemExit(f"could not inject PS/2 keyboard event: {last}")
++PYMON
++    KEY_INJECTED=1
++  fi
++  if grep -Fq '[SCHED-D51] PASS: process table empty, no current or Ready process, input services drained; BSP may enter permanent idle.' "$SERIAL" \
++    && grep -Fq '[SCHED-D51] PASS: final BSP idle context received a hardware IRQ and resumed safely.' "$SERIAL"; then
++    echo '[QEMU] D51 workload drained and BSP completed an idle IRQ wakeup; requesting clean monitor shutdown.'
++    python3 - "$MONITOR_SOCKET" <<'PYMON'
++import socket, sys, time
++path = sys.argv[1]
++last = None
++for _ in range(50):
++    client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
++    client.settimeout(1.0)
++    try:
++        client.connect(path)
++        client.sendall(b"quit\n")
++        client.close()
++        last = None
++        break
++    except OSError as exc:
++        last = exc
++        client.close()
++        time.sleep(0.1)
++if last is not None:
++    raise SystemExit(f"could not request QEMU monitor shutdown: {last}")
++PYMON
++    for _ in {1..10}; do
++      if ! kill -0 "$QEMU_PID" 2>/dev/null; then break; fi
++      sleep 1
++    done
++    if kill -0 "$QEMU_PID" 2>/dev/null; then
++      echo 'ERROR: QEMU did not stop after the monitor quit command.' >&2
++      kill -TERM "$QEMU_PID" 2>/dev/null || true
++    fi
++    set +e
++    wait "$QEMU_PID"
++    QEMU_STATUS=$?
++    set -e
++    QEMU_PID=""
++    QEMU_STOPPED=1
++    break
++  fi
++  sleep 1
++done
++if [[ "$QEMU_STOPPED" -ne 1 ]]; then
++  echo 'ERROR: D53 did not reach inherited workload drain + permanent-idle IRQ acceptance within 120 seconds.' >&2
++  kill -INT "$QEMU_PID" 2>/dev/null || true
++  set +e
++  wait "$QEMU_PID"
++  set -e
++  QEMU_PID=""
++  tail -100 "$SERIAL" >&2 || true
++  exit 5
++fi
++if [[ "$QEMU_STATUS" -ne 0 ]]; then
++  echo "ERROR: QEMU monitor shutdown returned status $QEMU_STATUS." >&2
++  exit "$QEMU_STATUS"
++fi
++
++fail_on_marker() {
++  local marker="$1"
++  local description="$2"
++  if grep -Fq "$marker" "$SERIAL"; then
++    echo "FAIL: $description" >&2
++    grep -F "$marker" "$SERIAL" >&2
++    exit 6
++  fi
++}
++
++# Report the earliest kernel invariant failure before checking disk contents.
++# An unchanged disk after an early guest abort is a consequence, not a storage
++# regression diagnosis.
++fail_on_marker '[PCB-TRACE] CORRUPT' 'Process-table integrity audit failed.'
++fail_on_marker '[PCB-TRACE] STACK-OVERLAP' 'A process stack overlaps its PCB storage.'
++fail_on_marker '[PCB-TRACE] STACK-ALIAS' 'Two live processes share kernel-stack storage.'
++fail_on_marker '[SYSCALL-STACK] FATAL' 'Linux syscall entered on a foreign kernel stack.'
++fail_on_marker '[SYSCALL] FAIL:' 'Aggregate syscall regression counters did not satisfy the acceptance contract.'
++fail_on_marker '[LINUX-ABI] FAIL: execve could not load /D52MAIN.ELF:' 'D52 main image was rejected by the loader; exact reason is printed in serial output.'
++fail_on_marker '[PROCESS] FATAL:' 'Process lifecycle failed.'
++fail_on_marker '[SCHED] FATAL:' 'Scheduler reported a fatal invariant failure.'
++fail_on_marker '[SCHED-D51] FAIL:' 'D51 workload drain or process-table quiescence failed.'
++fail_on_marker '[INPUT-LIFECYCLE] D51 FAIL:' 'D51 input broker exited before all clients retired.'
++fail_on_marker '[INPUT-LIFECYCLE] FATAL:' 'Input service lifecycle encountered a fatal teardown invariant.'
++fail_on_marker 'AERA Linux ABI D52 FAIL:' 'D52 exact-version guest binding, mismatch rejection or image rollback failed.'
++
++require_marker() {
++  local marker="$1"
++  local description="$2"
++  if ! grep -Fq "$marker" "$SERIAL"; then
++    echo "FAIL: $description" >&2
++    echo "Inspect: $SERIAL and $DEBUG" >&2
++    exit 5
++  fi
++}
++
++require_debug_marker() {
++  local marker="$1"
++  local description="$2"
++  if ! grep -Fq "$marker" "$DEBUG"; then
++    echo "FAIL: $description" >&2
++    echo "Inspect: $DEBUG" >&2
++    exit 5
++  fi
++}
++
++require_debug_regex() {
++  local pattern="$1"
++  local description="$2"
++  if ! grep -Eq "$pattern" "$DEBUG"; then
++    echo "FAIL: $description" >&2
++    echo "Inspect: $DEBUG" >&2
++    exit 5
++  fi
++}
++
++require_marker '[GDT] descriptor and selector validation PASS' 'GDT validation failed.'
++require_debug_marker 'SC:1E' 'QEMU did not deliver the injected PS/2 key-A scan code through IRQ1.'
++require_debug_regex 'EV:01E\+[0-9A-F]{2}Q' 'PS/2 key-A make event was not decoded and queued.'
++require_debug_regex 'EV:01E-[0-9A-F]{2}Q' 'PS/2 key-A break event was not decoded and queued.'
++require_marker 'AERA Linux ABI L2-A: mmap/munmap/mprotect/brk/TLS PASS' 'L2-A regression failed.'
++require_marker 'AERA Linux ABI L2-B: failed-execve-preserved + image-replacement PASS' 'L2-B failed-execve preservation or interpreter-to-main transfer failed.'
++require_marker 'AERA Linux ABI L3-D: PT_DYNAMIC + RELATIVE relocation + PT_INTERP PASS' 'D45 interpreter did not verify the applied relocation and transfer control to the main executable.'
++require_marker '[LINUX-ABI] PASS: D48 dependency graph resolved 2 unique object(s), 2 exported function(s); duplicate references coalesced and cycles rejected.' 'D48 dependency graph was not traversed/deduplicated.'
++require_marker '[LINUX-ABI] PASS: D48 resolved 3 main-image symbol relocation(s) (GLOB_DAT/JUMP_SLOT) across the dependency graph.' 'D48 main-image symbol relocations did not resolve.'
++require_marker '[LINUX-ABI] PASS: D48 applied 1 R_X86_64_RELATIVE and 2 GLOB_DAT/JUMP_SLOT relocation(s) inside dependency objects.' 'D48 dependency-side relocations did not all apply.'
++require_marker '[LINUX-ABI] PASS: D49 validated bounded DT_GNU_HASH bloom, bucket and chain metadata against DT_HASH symbols.' 'D49 dual-hash regression did not run.'
++require_marker '[LINUX-ABI] PASS: D50 derived and validated bounded GNU-hash-only dynamic symbol count, bloom, buckets and chains.' 'D50 GNU-hash-only symbol-count derivation did not run.'
++require_marker '[D47] dependency function executed' 'D50 shared-object function was not executed.'
++require_marker 'targeted input-client shutdown wakeups' 'The IPC endpoint self-test did not verify the D51 blocked-client wakeup path.'
++require_marker '[INPUT-LIFECYCLE] D51 initial broker PID' 'D51 initial broker did not retire after its bounded first poll; replacement would depend on physical keyboard input.'
++require_marker '[INPUT-LIFECYCLE] D51 rechecking shutdown gate after replacement broker publication.' 'D51 did not re-evaluate workload drain after publishing the replacement broker.'
++# The supplied run includes real IRQ1 input, so clients can retire after
++# consuming queued events rather than requiring a synthetic shutdown wake.
++# Require the durable lifecycle outcome, not an optional wake-path diagnostic.
++require_marker '[INPUT-LIFECYCLE] D51 clients retired: both Ring-3 input client processes have been reaped.' 'D51 did not retire both input clients.'
++require_marker '[INPUT-LIFECYCLE-TRACE] D51 shutdown gate:' 'D51 supervisor did not emit the process-table drain-gate snapshot.'
++require_marker '[SCHED-D51-TRACE] process exit handoff:' 'D51 scheduler did not emit the selected-process RIP/RSP handoff trace.'
++require_marker '[INPUT-LIFECYCLE] D51 clients retired: both Ring-3 input client processes have been reaped.' 'D51 did not reap both Ring-3 input clients.'
++require_marker '[INPUT-LIFECYCLE] D51 requested replacement-broker shutdown after the final client was reaped.' 'D51 did not request broker shutdown after the final client retired.'
++require_marker '[INPUT-LIFECYCLE] D51 PASS: replacement broker' 'D51 replacement broker did not acknowledge shutdown.'
++require_marker '[INPUT-LIFECYCLE] D51 PASS: broker and both clients exited and were reaped; all input subscriptions and broker generations are retired.' 'D51 final input-service lifecycle summary did not pass.'
++require_marker '[SCHED-D51] PASS: process table empty, no current or Ready process, input services drained; BSP may enter permanent idle.' 'D51 did not prove a fully drained process table and input service lifecycle.'
++require_marker '[SCHED] PASS: Permanent no-runnable-process idle context and IRQ wakeup verified.' 'The existing permanent-idle IRQ regression did not pass.'
++require_marker '[SCHED-D51] PASS: final BSP idle context received a hardware IRQ and resumed safely.' 'The final post-drain BSP idle context did not receive and resume from a hardware IRQ.'
++require_marker 'AERA Linux ABI L3-D50: GNU-hash-only dependency + D49 dual-hash regression + RELA PASS' 'D50 main image did not complete its dynamic-linking checks.'
++require_marker 'AERA Linux ABI D52: exact VER_1 + default VER_2 guest relocations PASS' 'D52 guest did not execute both the exact non-default VER_1 and unversioned default VER_2 bindings.'
++require_marker 'AERA Linux ABI D52: VER_MISSING rejected; original Ring-3 image preserved PASS' 'D52 mismatched version did not fail transactionally while preserving the running process image.'
++require_marker '[LINUX-ABI] PASS: D52 VER_MISSING exact-version relocation rejected; in-progress address space destroyed before execve returned.' 'D52 negative fixture did not reach exact-version resolution and complete address-space rollback.'
++# D52 has Ring-3 guest fixtures for exact non-default VER_1 selection,
++# unversioned default VER_2 selection, and a VER_MISSING relocation failure
++# whose execve return path proves the original image remains runnable.
++require_marker '[LINUX-ABI] PASS: D53 main-object lifecycle metadata validated (init=false, init_array=0, fini=false, fini_array=0); Ring-3 interpreter owns execution.' 'D53 main-object lifecycle metadata parser did not run.'
++require_marker '[LINUX-ABI] PASS: D53 main-object lifecycle metadata validated (init=false, init_array=1, fini=false, fini_array=0); Ring-3 interpreter owns execution.' 'D53 main-object init-array fixture was not parsed.'
++require_marker '[LINUX-ABI] PASS: D53 dependency lifecycle metadata validated at 0x50000000 (init=true, init_array=1, fini=true, fini_array=1); execution remains in Ring-3 interpreter.' 'D53 dependency direct-init/init-array and direct-fini/fini-array metadata was not parsed.'
++require_marker '[LINUX-ABI] PASS: D53 runtime manifest published read-only at' 'D53 bounded lifecycle manifest was not mapped read-only and published through auxv.'
++require_marker 'AERA D53 lifecycle manifest handoff PASS' 'Ring-3 interpreter did not validate the manifest header, bounds and main-last record.'
++require_marker 'AERA D53 Ring-3 constructor dispatch PASS' 'Ring-3 interpreter did not dispatch the manifest constructors.'
++require_marker 'AERA D53 constructor order dependency->main PASS' 'D53 dependency constructor did not run before the main-object constructor.'
++require_marker '[LINUX-ABI] PASS: D53 main-object lifecycle metadata validated (init=false, init_array=1, fini=true, fini_array=1); Ring-3 interpreter owns execution.' 'D53 finalizer fixture main-object lifecycle metadata was not parsed.'
++require_marker 'AERA D53 finalizer fixture main entry PASS' 'D53 finalizer fixture main executable did not observe completed constructors.'
++require_marker 'AERA D54 finalizer mappings immutable PASS' 'D54 did not reject munmap/mprotect attempts against the manifest, interpreter finalizer text and dedicated stack.'
++[[ "$(grep -Fc 'AERA D54 finalizer mappings immutable PASS' "$SERIAL")" -eq 1 ]] || {
++  echo 'FAIL: D54 finalizer mapping-protection fixture did not complete exactly once.' >&2
++  exit 5
++}
++require_marker '[LINUX-ABI] D53 PID ' 'D53 Linux SYS_EXIT was not redirected to the Ring-3 finalizer trampoline.'
++require_marker 'AERA D53 finalizer order main->dependency PASS' 'D53 main/dependency finalizers did not run in reverse dependency order.'
++require_marker 'AERA D53 Ring-3 finalizer dispatch PASS' 'D53 interpreter did not complete Ring-3 finalizer dispatch.'
++if grep -Fq '[LINUX-ABI] D54 finalizer fault contained:' "$SERIAL"; then
++  echo 'FAIL: normal D54 mapping-protection fixture unexpectedly faulted during finalization.' >&2
++  exit 5
++fi
++[[ "$(grep -Fc 'AERA D53 finalizer order main->dependency PASS' "$SERIAL")" -eq 1 ]] || {
++  echo 'FAIL: D53 dependency finalizer order callback did not execute exactly once.' >&2
++  exit 5
++}
++[[ "$(grep -Fc 'AERA D53 Ring-3 finalizer dispatch PASS' "$SERIAL")" -eq 1 ]] || {
++  echo 'FAIL: D53 interpreter finalizer dispatch did not complete exactly once.' >&2
++  exit 5
++}
++if grep -Fq 'AERA D53 FAIL:' "$SERIAL"; then
++  echo 'FAIL: D53 Ring-3 lifecycle fixture reported a callback/dispatch failure.' >&2
++  exit 5
++fi
++require_marker '[LINUX-ABI] PASS: PT_DYNAMIC parsed; 1 R_X86_64_RELATIVE relocation(s) applied at bias 0x40000000.' 'D45 interpreter path did not parse PT_DYNAMIC and apply its RELATIVE relocation.'
++require_marker '[LINUX-ABI] PASS: execve loaded 6144 bytes from persistent VFS path /L2BCHLD.ELF.' 'D43 static VFS-backed child executable did not load.'
++require_marker '[LINUX-ABI] PASS: PT_INTERP /AERALD.SO loaded at 0x40000000; AT_ENTRY=0x401000 placed on initial stack.' 'D45 interpreter was not loaded or AT_ENTRY was not installed.'
++require_marker 'AERA D53 finalizer fixture PT_DYNAMIC + PT_INTERP handoff PASS' 'D53 finalizer fixture did not reach its Ring-3 main entry after interpreter handoff.'
++L2B_PID="$(tr -d '\r' < "$SERIAL" | sed -n 's/.*L2-B execve test process PID \([0-9][0-9]*\) scheduled\./\1/p' | tail -n 1)"
++[[ -n "$L2B_PID" ]] || { echo 'FAIL: L2-B/D50 execve process PID was not reported.' >&2; exit 5; }
++require_marker "[LINUX-ABI] D53 PID $L2B_PID exit redirected to Ring-3 finalizers" 'The D53 finalizer fixture did not execute in the existing L2-B execve process.'
++require_marker "[LINUX-ABI] PASS: PID $L2B_PID invoked Linux exit; transferring to managed process cleanup." 'D52/D53 execve process did not complete finalizers and exit.'
++require_marker "[PROCESS] PID $L2B_PID exited and was reaped; scheduling next runnable context." 'D52/D53 execve process was not reaped after finalizer dispatch.'
++require_marker '[LINUX-VFS] PASS: Persistent FAT32 root mounted; filesystem ownership retained beyond boot probe.' 'Persistent FAT32 root was not installed.'
++require_marker 'AERA Linux ABI L3-A: openat/read/close PASS' 'L3-A read/close regression failed.'
++require_marker 'AERA Linux ABI L3-B: write/fsync/lseek/dup PASS' 'L3-B write/fsync/lseek/dup regression failed.'
++require_marker 'AERA Linux ABI L3-C: newfstatat/readlink PASS' 'L3-C metadata/readlink regression failed.'
++L3C_PID="$(tr -d '\r' < "$SERIAL" | sed -n 's/.*L3-C persistent-VFS test process PID \([0-9][0-9]*\) scheduled\./\1/p' | tail -n 1)"
++[[ -n "$L3C_PID" ]] || { echo 'FAIL: L3-C process PID was not reported.' >&2; exit 5; }
++require_marker "[LINUX-ABI] PASS: PID $L3C_PID invoked Linux exit; transferring to managed process cleanup." 'L3-C process did not invoke Linux exit.'
++require_marker "[PROCESS] PID $L3C_PID exited and was reaped; scheduling next runnable context." 'L3-C process was not reaped.'
++
++echo '[PASS] D54 inherited D51 workload drained: Ring-3 input broker and clients reaped; process table empty; BSP entered permanent idle and completed an IRQ wakeup.'
++echo '[PASS] D52 exact VER_1/default VER_2 guest relocations and VER_MISSING transactional execve rejection completed.'
++echo '[PASS] D50 GNU-hash-only + D49 dual-hash + D48 dependency RELA + D45 interpreter regressions completed.'
++
++# Verify the physical disk image only after the guest has demonstrated that
++# L3-B actually ran and L3-C completed. This remains an independent persistence
++# gate rather than a substitute for guest-side functional markers.
++python3 "$ROOT/doc/verify-linux-l3-d50-disk.py" "$AERA_D54_DATA_DISK"
++
++echo
++echo 'AERA D54 lifecycle mapping hardening, D53 Ring-3 constructors/finalizers and inherited D45-D52 Ring-3/QEMU regressions passed.'
++echo "ISO:    $OUTPUT_ISO"
++echo "ISO base: $BASE_ISO"
++echo "Serial: $SERIAL"
++echo "Debug:  $DEBUG"
++echo "Disk:   $AERA_D54_DATA_DISK"
++echo 'Scope: D54 protects the lifecycle manifest page, fixed interpreter finalizer text page and dedicated 16-KiB finalizer stack from munmap/mprotect; synchronous CPL3 exceptions during active finalization are contained through the independent process-exit trampoline (NMI, double fault and machine check remain fatal). D53 parses and validates bounded DT_INIT, DT_FINI, DT_INIT_ARRAY and DT_FINI_ARRAY metadata for the main image, interpreter and dependency objects; constructs a dependency-post-order/main-last manifest; validates post-relocation lifecycle targets against executable PT_LOAD ranges; maps the manifest read-only/NX; dispatches DT_INIT then forward DT_INIT_ARRAY callbacks in Ring 3; and redirects the first Linux SYS_EXIT to a Ring-3 interpreter trampoline that dispatches reverse-manifest DT_FINI_ARRAY callbacks then DT_FINI before the second SYS_EXIT enters ordinary kernel cleanup. A process-owned guard prevents duplicate finalizer dispatch for one image and is reset on successful execve replacement. Preserves D50 GNU-hash-only + D49 dual-hash + D48 dependency RELA + D45 interpreter + L2/L3 VFS regressions; deterministically drains the replacement Ring-3 input broker after both clients are reaped; verifies zero live PCBs/current/Ready process, BSP permanent idle, timer IRQ wakeup, clean QEMU monitor shutdown and post-QEMU persistent disk integrity.'
++echo 'Limitations: D54 still needs a deliberate guest callback-fault injection fixture before the new exception-containment branch is runtime-verified. D53 lifecycle objects are bounded to the existing five-record manifest and each array is limited to 256 file-backed entries; relocated callback values must name executable PT_LOAD addresses. The finalizer entry is the fixed D45 interpreter fixture offset, and the guard covers one exit-finalization claim per committed image; thread groups/exit_group, cancellation semantics, failed-load non-execution fixtures, future interpreter re-entry and dynamic-loading refcounts remain outside this increment. D52 remains bounded to 32 version records, 64-byte version names, 128 dynamic symbols/object and the existing four-object dependency graph. D51 verifies the bounded boot-time test workload and BSP idle path; it does not implement a general service manager, arbitrary process shutdown API, or SMP scheduler drain. D50 dynamic-linker limitations remain: at most four unique ET_DYN objects/four levels, 128 symbols/object, 32 aggregate exports, function exports, RELA RELATIVE/GLOB_DAT/JUMP_SLOT only; no weak fallback, lazy PLT, COPY/TLS, ET_DYN main, ASLR, real ld-linux or glibc. FAT32 limitations remain unchanged.'
+--- D53-R2-R2-R4/doc/CONSOLIDATED-ROADMAP.md
++++ D54/doc/CONSOLIDATED-ROADMAP.md
+@@ -5,7 +5,7 @@
+ | D37 kernel | D37-C-R7 ACCEPTED: guarded per-CPU NMI IST2, GS-relative entry counters, xAPIC NMI injection, BSP/AP runtime probes, AP IRETQ return and follow-up IPI, and stack-canary verification passed in four-CPU QEMU | D37-C-R7 Fedora 45 formatting, 51 workspace tests, release build, exact-kernel ISO verification and `[SMP-NMI] PASS` QEMU runtime acceptance completed |
+ | FerriFirm | SEC/PEI/DXE source integrated under `firmware/ferrifirm`; current DXE halts | Versioned boot handoff + AERA native entry |
+ | Native boot | Limine is still the active AERA boot contract | Keep Limine path while implementing and testing FerriFirm handoff |
+-| Linux ABI | L1/L2-A/L2-B/L3-A/L3-B/L3-C and D43-D48 accepted by user-supplied Fedora 45 host-QEMU runs; D48 dependency-side RELA and post-QEMU disk checks passed; workspace test execution was blocked by host Permission denied; D49 accepted; D50 GNU-hash-only metadata accepted with 64 workspace tests and post-QEMU disk verification; D51 accepted; latest D52 run passed 72 workspace tests and inherited D45–D51 four-vCPU QEMU regressions; bounded GNU symbol-version metadata parser is present | Complete version-aware dependency resolution, interposition rules and versioned guest fixtures |
++| Linux ABI | L1/L2-A/L2-B/L3-A/L3-B/L3-C and D43-D52 accepted by supplied Fedora 45 host-QEMU runs; D53-R2-R2-R4 accepted with 95 workspace tests and Ring-3 reverse-order finalization; D54 source candidate adds protected lifecycle mappings and finalizer-fault containment | Fedora 45 D54 runner (98 workspace tests), QEMU mapping-protection guest checks, post-run disk verification, then a dedicated callback-fault injection fixture |
+ | Fedora userspace | Not yet running on AERA | Build compatibility incrementally from static ELF to glibc/Bash/coreutils, then RPM/DNF and services |
+ | Physical PC | Not established by supplied QEMU evidence | UEFI/platform discovery and staged real-hardware matrix |
+ 
+@@ -18,7 +18,7 @@
+ 5. Add a second AERA entry path that consumes the new handoff; do not remove Limine yet.
+ 6. L1 is host-QEMU accepted: static Linux ELF `write/getpid/exit`.
+ 7. L2-A anonymous private `mmap`/`munmap`, `mprotect`, `brk`, and FS-base `arch_prctl` are user-reported host-QEMU accepted.
+-8. L2-B constrained `execve` is user-reported host-QEMU accepted. D43 static VFS-backed exec, D44 interpreter handoff, D45 PT_DYNAMIC/DT_RELA, D46 symbol relocations, D47 multi-object graph loading and D48 dependency-side RELA relocations are accepted in Fedora 45 QEMU. D49 bounded GNU-hash validation alongside SysV `DT_HASH` is accepted; D50 GNU-hash-only symbol-count derivation is accepted with all 64 workspace tests and post-QEMU disk checks; D51 orderly input-service teardown and BSP permanent-idle gate are accepted by the supplied R4 Fedora 45 run. D52 is runtime-verified by the supplied 2026-11-29 Fedora 45 run: 79 workspace tests, exact/default versioned guest binding, mismatch rejection with failed-execve preservation, and inherited D45-D51 four-vCPU QEMU gates. D53-R2-R2-R2 is accepted with 92/92 workspace tests and read-only manifest publication/auxv handoff. D53-R2-R2-R3 is accepted by the supplied 2026-11-29 Fedora 45 run: 92/92 workspace tests, dependency direct-init/array then main-array guest ordering, and inherited D45-D52/D51 drain/idle/IRQ regressions. D53-R2-R2-R4 is the current source candidate: process-owned exactly-once exit claim, first Linux SYS_EXIT redirected to Ring 3, reverse manifest traversal, reverse DT_FINI_ARRAY followed by DT_FINI, and a new guest fixture checking main-before-dependency finalizer order. Packaging assembly, shell/Python syntax and host GPT/FAT32 verification passed; Fedora 45 Rust formatting/tests (expected 95), release build, fresh ISO and QEMU runtime acceptance remain pending.
++8. L2-B constrained `execve` is user-reported host-QEMU accepted. D43-D50 are accepted with their respective VFS/ELF/hash/relocation regressions. D51 orderly input-service teardown and BSP permanent-idle gate are accepted by the supplied R4 Fedora 45 run. D52 is runtime-verified by the supplied 2026-11-29 Fedora 45 run: 79 workspace tests, exact/default versioned guest binding, mismatch rejection with failed-execve preservation, and inherited D45-D51 four-vCPU QEMU gates. D53-R2-R2-R2 is accepted with 92/92 workspace tests and read-only manifest publication/auxv handoff; R2-R2-R3 is accepted with 92/92 tests and dependency-before-main constructor ordering. D53-R2-R2-R4 is accepted by the supplied 2026-11-29 Fedora 45 run: 95/95 workspace tests, main-before-dependency finalizers, Ring-3 interpreter completion, process reaping and inherited D45-D52/D51 gates. D54 is the current source candidate: protected lifecycle manifest/finalizer-code/finalizer-stack mappings, synchronous CPL3 finalizer-fault containment, and guest `munmap`/`mprotect` rejection checks; Fedora 45 runtime acceptance and a deliberate fault-injection guest remain pending.
+ 
+ 
+ ## Linux ABI implementation update — 2026-11-28
+@@ -293,23 +293,29 @@
+ dependency-before-main guest marker passed, together with inherited D45-D52
+ and D51 drain/idle/IRQ regressions.
+ 
+-### D53-R2-R2-R4 — Ring-3 finalizer dispatch (source candidate)
++### D53-R2-R2-R4 — Ring-3 finalizer dispatch (runtime accepted)
+ 
+ - [x] Store a per-process lifecycle manifest/finalizer handoff and exactly-once
+   claim bit; reset the state on successful `execve` image replacement.
+-- [x] Redirect the first Linux `SYS_EXIT` into the Ring-3 interpreter rather
+-  than running application callbacks in kernel mode.
++- [x] Redirect the first Linux `SYS_EXIT` into the Ring-3 interpreter.
+ - [x] Walk lifecycle objects in reverse manifest order; dispatch
+   `DT_FINI_ARRAY` in reverse entry order, followed by `DT_FINI`.
+-- [x] Add a main/dependency fixture that validates constructor and reverse
+-  finalizer order through shared state, plus exactly-once state unit tests.
+-- [x] Extend the dependency RELATIVE table to relocate both init- and
+-  fini-array pointers while preserving the separate RW `PT_LOAD`.
+-- [x] Assemble fixtures, validate shell/Python syntax and verify a fresh
+-  512 MiB GPT/FAT32 image in the packaging environment.
+-- [ ] Run `cargo fmt --all -- --check`, all workspace tests (expected 95),
+-  release kernel build, fresh UEFI ISO, four-vCPU Fedora 45 QEMU and disk
+-  verification; inspect finalizer-order and process-reap markers.
+-
+-This remains a source candidate until the Fedora 45 runner and runtime logs
+-confirm the finalizer callbacks actually execute in the intended order.
++- [x] Prove main-before-dependency teardown through guest shared-state callbacks.
++- [x] Supplied Fedora 45 run passed 95/95 workspace tests, finalizer dispatch,
++  process reaping and inherited D45-D52/D51 runtime gates.
++
++### D54 — Ring-3 lifecycle finalizer hardening (source candidate)
++
++- [x] Protect lifecycle manifest, interpreter finalizer text and dedicated
++  finalizer stack against overlapping Linux `munmap` and `mprotect` requests.
++- [x] Route synchronous CPL3 exceptions during active finalization to the
++  existing independent process-exit cleanup stack; keep NMI, double fault and
++  machine check fatal.
++- [x] Add unit coverage for protected-range overlap, fixed interpreter layout
++  and finalizer-claim activation; add guest mapping-protection attempts.
++- [ ] Run `bash build-linux-l3-d54.sh` on Fedora 45 (expected 98 workspace
++  tests), including fresh ISO, four-vCPU QEMU and post-run disk verification.
++- [ ] Add a deliberate callback-fault guest fixture to runtime-verify fault
++  containment rather than relying only on implementation and unit coverage.
++
++D54 remains a source candidate until Fedora 45 and guest acceptance gates pass.
+--- D53-R2-R2-R4/doc/LINUX-L3-D53-ELF-LIFECYCLE-METADATA.md
++++ D54/doc/LINUX-L3-D53-ELF-LIFECYCLE-METADATA.md
+@@ -2,11 +2,13 @@
+ 
+ ## Scope and current implementation state
+ 
+-The original D53 foundation parses bounded lifecycle metadata. R2-R2-R2
+-publishes a validated read-only manifest to the Ring-3 interpreter. R2-R2-R3
+-adds constructor dispatch and is accepted from the supplied Fedora 45 run.
+-The current R2-R2-R4 source candidate adds process-exit finalizer dispatch;
+-its Fedora 45 verification is pending.
++The D53 foundation parses bounded lifecycle metadata. R2-R2-R2 publishes a
++validated read-only manifest to the Ring-3 interpreter; R2-R2-R3 adds
++constructor dispatch; R2-R2-R4 adds process-exit finalizer dispatch. D53-R2-R2-R4
++is accepted from the supplied 2026-11-29 Fedora 45 run: 95/95 workspace tests,
++constructor and finalizer ordering, interpreter completion and process reaping
++passed with inherited D45-D52/D51 gates. D54 hardening is tracked separately in
++`LINUX-L3-D54-LIFECYCLE-HARDENING.md`.
+ 
+ D53 parses the ELF dynamic lifecycle tags:
+ 
+@@ -57,21 +59,18 @@
+ 2026-11-29 Fedora 45 run: 92/92 tests, constructor dispatch and the guest
+  dependency-before-main marker passed with inherited D45-D52/D51 gates.
+ 
+-R2-R2-R4 is a source candidate. GNU assembly fixtures and exact binary
+-comparisons, `bash -n`, Python syntax checks, and fresh GPT/FAT32 host
+-verification passed in the packaging environment. Rust formatting,
+-`cargo test --workspace` (expected 95 tests), release build, fresh UEFI ISO and
+-four-vCPU QEMU must still be run on Fedora 45. Runtime acceptance requires the
+-D53 finalizer-order marker, interpreter dispatch marker, and successful test
+-reaping of the existing L2-B execve process in addition to all inherited gates.
++R2-R2-R4 is runtime accepted from the supplied Fedora 45 run: 95/95 workspace
++tests, the D53 finalizer-order marker, interpreter dispatch marker, successful
++L2-B process reaping and inherited runtime gates passed. D54 source checks and
++Fedora 45 runtime verification are tracked in the separate D54 hardening note.
+ 
+ ## Remaining D53 lifecycle work
+ 
+-After R2-R2-R4 runtime acceptance, add failed-load non-execution coverage and
+-a defined finalization fault/abort policy. Extend exactly-once semantics to
+-future interpreter re-entry and dynamic loading. The current R2-R2-R4 source
+-candidate already provides the first process-exit finalizer path and the
+-main-before-dependency teardown fixture.
++D54 defines the first finalization fault/abort policy and protects the
++interpreter finalizer mappings. A deliberate guest callback-fault injection
++fixture is still required to runtime-verify that policy. Failed-load
++non-execution coverage and exactly-once semantics for future interpreter
++re-entry and dynamic loading remain future work.
+ 
+ ## D53-R2-R1 — dependency constructor-order groundwork (source candidate)
+ 
+@@ -96,7 +95,7 @@
+ Verification status for this archive: source-level edits and static inspection
+ only. No `cargo fmt`, `cargo test`, release build, fresh ISO, or QEMU run was
+ possible in the packaging environment because the Rust toolchain and QEMU are
+-not installed here. The Fedora 45 runner remains `build-linux-l3-d53.sh`.
++not installed here. The accepted D53 runner is `build-linux-l3-d53.sh`; the next hardening runner is `build-linux-l3-d54.sh`.
+ 
+ 
+ ## D53-R2-R2-R1 — runtime manifest contract (source candidate)
+@@ -177,7 +176,7 @@
+ dispatch marker and the dependency-before-main marker. D51 process drain,
+ BSP idle/IRQ wakeup and inherited D45-D52 regressions also passed.
+ 
+-## D53-R2-R2-R4 — Ring-3 finalizer dispatch (source candidate)
++## D53-R2-R2-R4 — Ring-3 finalizer dispatch (runtime accepted)
+ 
+ The first Linux `SYS_EXIT` for a dynamically linked process is intercepted by
+ the Linux syscall path and redirected to a fixed, executable entry inside the
+@@ -203,9 +202,8 @@
+ cover exactly-once claiming, reset after image replacement and rejection of
+ an incomplete manifest/finalizer pair.
+ 
+-Packaging checks completed: assembly and binary comparisons passed, shell and
+-Python syntax checks passed, and the regenerated 512 MiB GPT/FAT32 disk passed
+-the host verifier. Rust formatting, workspace tests (expected 95), release
+-build, fresh ISO and Fedora 45 QEMU remain unverified. Runtime acceptance must
+-require `AERA D53 finalizer order main->dependency PASS`,
+-`AERA D53 Ring-3 finalizer dispatch PASS`, and successful process reaping.
++The supplied 2026-11-29 Fedora 45 run accepted this increment: 95/95
++workspace tests passed, the guest emitted
++`AERA D53 finalizer order main->dependency PASS` and
++`AERA D53 Ring-3 finalizer dispatch PASS`, and the L2-B execve process was
++successfully reaped. Inherited D45-D52 and D51 drain/idle/IRQ gates passed.
+--- D53-R2-R2-R4/doc/LINUX-L3-D54-LIFECYCLE-HARDENING.md
++++ D54/doc/LINUX-L3-D54-LIFECYCLE-HARDENING.md
+@@ -0,0 +1,86 @@
++# D54 — Ring-3 lifecycle finalizer hardening
++
++## Status
++
++D54 is a source candidate based on the runtime-accepted D53-R2-R2-R4 baseline.
++The source package adds mapping protections and a process-exit containment path
++for synchronous user exceptions during finalizer execution. Fedora 45 Rust
++formatting/tests, kernel build, fresh ISO, QEMU and post-run disk verification
++are still required before acceptance.
++
++## Protected lifecycle mappings
++
++A dynamically linked process owns three protected user mapping ranges for the
++lifetime of its image:
++
++- The read-only lifecycle manifest page.
++- The interpreter page containing the fixed D53 finalizer entry.
++- The interpreter's dedicated 16-KiB finalizer stack.
++
++The process-owned lifecycle record derives these ranges only after validating
++the fixed interpreter ABI (`0x40000000` base, finalizer entry at `+0x1400`,
++stack at `+0x4000..+0x8000`) and a page-aligned user manifest. Unknown layouts
++are rejected rather than protecting guessed ranges. Linux `munmap` and
++`mprotect` reject any request whose rounded page range overlaps one of these
++protected mappings, returning `-EINVAL` before modifying page tables. The
++ordinary anonymous mmap allocator remains in its separate lower range.
++
++The guest fixture exercises attempts to remove the interpreter stack and
++manifest pages and to change permissions on the finalizer code, manifest and
++stack. It expects all five requests to return `-EINVAL`, then continues normal reverse
++finalization and process reaping.
++
++## Finalizer exception containment
++
++The per-process exactly-once claim is also the active-finalization marker. If a
++synchronous user exception occurs while that marker is set, the exception
++handler logs the vector, saved RIP and error code, then switches to the
++independent process-exit stack and enters the existing cleanup trampoline.
++The finalizer guard remains claimed, so a fault cannot re-enter callbacks.
++Double fault, NMI and machine-check exceptions remain fatal and are not
++converted into ordinary process exit.
++
++The normal D54 guest path verifies mapping protections and verifies that no
++unexpected finalizer fault occurred. The fault-containment branch is
++implemented but still needs a dedicated guest fault-injection fixture before
++its runtime behavior can be called verified. Unit coverage verifies that the
++containment marker becomes active only after the one-shot exit claim.
++
++## Tests and acceptance gates
++
++New unit tests cover:
++
++- Manifest, finalizer code and finalizer stack overlap detection, including
++  partial-page intersections and adjacent non-overlapping ranges.
++- Rejection of unknown interpreter layouts.
++- Activation of the finalizer-fault containment state only after the one-shot
++  claim.
++
++The D54 runner retains all D45-D53 acceptance gates and adds the guest marker
++`AERA D54 finalizer mappings immutable PASS`. It also requires the original
++D53 reverse-order finalizer marker, interpreter completion marker and process
++reaping, and rejects unexpected finalizer-fault containment in the normal
++mapping-protection fixture.
++
++Run on Fedora 45:
++
++```bash
++bash build-linux-l3-d54.sh
++```
++
++The runner creates a fresh D54 ISO and persistent GPT/FAT32 disk by default,
++executes the complete workspace test suite, boots four-vCPU QEMU, and performs
++the inherited serial/debugcon and disk-verification gates. ACPI topology and
++AP admission must be distinguished: report actual online CPU counts from the
++runtime log rather than inferring them from MADT discovery alone.
++
++## Explicit limitations
++
++- The finalizer layout is a fixed interpreter ABI, not a general dynamic
++  linker ABI with arbitrary interpreter bases.
++- The normal guest fixture proves `munmap`/`mprotect` rejection for the
++  protected mappings. A separate deliberate callback-fault guest fixture is
++  still outstanding.
++- `exit_group`, thread groups, cancellation, callback fault recovery policies
++  beyond terminating the affected process, interpreter re-entry and dynamic
++  loading reference counts remain future work.
+--- D53-R2-R2-R4/doc/linux-l3-d53-fini-main.S
++++ D54/doc/linux-l3-d53-fini-main.S
+@@ -80,9 +80,59 @@
+     movabs rax, 0x402018
+     cmp qword ptr [rax], 0x33
+     jne .main_fini_bad
++
++    # Attempts to remove the interpreter finalizer code page or change the
++    # dedicated finalizer stack permissions must fail with Linux EINVAL.
++    mov eax, 10                  # SYS_mprotect
++    mov edi, 0x40001000          # interpreter finalizer text page
++    mov esi, 0x1000
++    xor edx, edx                  # PROT_NONE
++    syscall
++    cmp rax, -22
++    jne .main_fini_bad
++
++    mov eax, 11                  # SYS_munmap
++    mov edi, 0x40004000          # first page of dedicated finalizer stack
++    mov esi, 0x1000
++    syscall
++    cmp rax, -22
++    jne .main_fini_bad
++
++    mov eax, 11                  # SYS_munmap
++    movabs rdi, 0x7fffffffd000   # read-only lifecycle manifest page
++    mov esi, 0x1000
++    syscall
++    cmp rax, -22
++    jne .main_fini_bad
++
++    mov eax, 10                  # SYS_mprotect
++    movabs rdi, 0x7fffffffd000   # read-only lifecycle manifest page
++    mov esi, 0x1000
++    mov edx, 3                   # attempt to make the manifest writable
++    syscall
++    cmp rax, -22
++    jne .main_fini_bad
++
++    mov eax, 10                  # SYS_mprotect
++    mov edi, 0x40007000          # last page of dedicated finalizer stack
++    mov esi, 0x1000
++    mov edx, 3                   # PROT_READ | PROT_WRITE
++    syscall
++    cmp rax, -22
++    jne .main_fini_bad
++
++    # RAX contains the last syscall errno; restore the marker through its
++    # absolute address after all protection probes have completed.
++    movabs rax, 0x402018
+     mov qword ptr [rax], 0x44
++    mov eax, 1
++    mov edi, 1
++    lea rsi, [rip + .d54_protection_ok]
++    mov edx, .d54_protection_ok_end - .d54_protection_ok
++    syscall
+     ret
+ .main_fini_bad:
++    movabs rax, 0x402018
+     mov qword ptr [rax], 0xBAD
+     ret
+ 
+@@ -98,3 +148,7 @@
+ .constructor_fail_message:
+     .ascii "AERA D53 FAIL: dependency/main constructor order mismatch\n"
+ .constructor_fail_end:
++
++.d54_protection_ok:
++    .ascii "AERA D54 finalizer mappings immutable PASS\n"
++.d54_protection_ok_end:
+--- D53-R2-R2-R4/doc/verify-linux-l3-d50-disk.py
++++ D54/doc/verify-linux-l3-d50-disk.py
+@@ -397,6 +397,8 @@
+         raise SystemExit("FAIL: D53FINI.ELF must retain distinct RX and RW PT_LOAD segments")
+     if b"D53FINI ELF" not in entries or display_short_name(b"D53FINI ELF") != b"D53FINI.ELF":
+         raise SystemExit("FAIL: FAT32 root does not expose /D53FINI.ELF")
++    if b"AERA D54 finalizer mappings immutable PASS\n" not in fini_main:
++        raise SystemExit("FAIL: D53FINI.ELF does not contain the D54 protected-mapping guest probes")
+     if dep_tags.get(0x6FFFFFF0) != [0x19C8] or dep_tags.get(0x6FFFFFFC) != [0x19D0] or dep_tags.get(0x6FFFFFFD) != [2]:
+         raise SystemExit("FAIL: AERAVERS.SO GNU VERDEF/VERSYM dynamic tags mismatch")
+     dep_hash_off = d52_file_offset(dep, dep_tags[4][0], 24, "AERAVERS.SO")
+@@ -443,6 +445,7 @@
+     print("[HOST-DISK] PASS: D52 main/bad-main VERNEED records, exact version hashes, dependency VERDEF records, hidden/default VERSYM flags and FAT32 chains verified.")
+     print("[HOST-DISK] PASS: /AERAVERS.SO root-directory 8.3 alias resolves to the exact VFS pathname.")
+     print("[HOST-DISK] PASS: D53 dependency direct/array init and fini tags, both RELATIVE array relocations, main init/fini arrays, reverse-order fixture pointers and W^X PT_LOAD metadata verified.")
++    print("[HOST-DISK] PASS: D54 protected-mapping munmap/mprotect guest probes are present in D53FINI.ELF.")
+ 
+ if __name__ == "__main__":
+     main()
+--- D53-R2-R2-R4/kernel/src/idt.rs
++++ D54/kernel/src/idt.rs
+@@ -934,6 +934,41 @@
+         }
+     }
+ 
++    // A synchronous exception during the one-shot Ring-3 finalizer is a
++    // failed finalization, not a reason to halt the entire kernel. The process
++    // manager guard was claimed before entering Ring 3, so redirect directly
++    // to the existing process-exit trampoline; it cannot re-enter callbacks.
++    if frame.cs & 0x03 == 3
++        && !matches!(frame.vector, 2 | 8 | 18)
++        && crate::process::linux_lifecycle_finalizer_active()
++    {
++        kprintln!(
++            "[LINUX-ABI] D54 finalizer fault contained: PID {} vector={} RIP={:#x} error={:#x}",
++            crate::process::current_pid().unwrap_or(0),
++            frame.vector,
++            frame.rip,
++            frame.error_code
++        );
++        match crate::process::exit_target() {
++            Ok((stack, trampoline)) => unsafe {
++                core::arch::asm!(
++                    "mov rdi, {stack}",
++                    "mov rsp, {stack}",
++                    "jmp {trampoline}",
++                    stack = in(reg) stack,
++                    trampoline = in(reg) trampoline,
++                    options(noreturn)
++                );
++            },
++            Err(error) => {
++                kprintln!("[LINUX-ABI] FATAL: D54 could not contain finalizer fault: {}", error);
++                loop {
++                    unsafe { core::arch::asm!("cli; hlt", options(nomem, nostack)); }
++                }
++            }
++        }
++    }
++
+     // A user-mode exception must arrive through the TSS.RSP0 stack.
+     // The extended frame fields are present for privilege transitions.
+     if frame.cs & 0x03 == 3 {
+--- D53-R2-R2-R4/kernel/src/process.rs
++++ D54/kernel/src/process.rs
+@@ -212,17 +212,63 @@
+ struct LinuxLifecycleExit {
+     manifest: u64,
+     finalizer_entry: u64,
++    // The D53 interpreter is mapped at a 64-KiB-aligned base. Keep its
++    // finalizer text page and dedicated stack immutable for the image's life.
++    protected_manifest: (u64, u64),
++    protected_code: (u64, u64),
++    protected_stack: (u64, u64),
+     started: bool,
+ }
+ 
+ impl LinuxLifecycleExit {
+-    const EMPTY: Self = Self { manifest: 0, finalizer_entry: 0, started: false };
++    const EMPTY: Self = Self {
++        manifest: 0,
++        finalizer_entry: 0,
++        protected_manifest: (0, 0),
++        protected_code: (0, 0),
++        protected_stack: (0, 0),
++        started: false,
++    };
+ 
+     fn configure(manifest: u64, finalizer_entry: u64) -> Result<Self, &'static str> {
+         if (manifest == 0) != (finalizer_entry == 0) {
+-            return Err("D53 lifecycle manifest/finalizer pair is incomplete");
+-        }
+-        Ok(Self { manifest, finalizer_entry, started: false })
++            return Err("D54 lifecycle manifest/finalizer pair is incomplete");
++        }
++        if manifest == 0 {
++            return Ok(Self::EMPTY);
++        }
++        // D53's fixed interpreter ABI places the finalizer entry at +0x1400,
++        // with its 16-KiB stack at +0x4000..+0x8000. Reject any handoff that
++        // does not match this exact layout instead of protecting guessed pages.
++        let interpreter_base = finalizer_entry & !0xffff;
++        if finalizer_entry != interpreter_base + 0x1400
++            || interpreter_base != 0x4000_0000
++            || manifest & 0xfff != 0
++            || manifest >= 0x0000_7fff_ffff_f000
++        {
++            return Err("D54 lifecycle interpreter layout is invalid");
++        }
++        Ok(Self {
++            manifest,
++            finalizer_entry,
++            protected_manifest: (manifest & !0xfff, (manifest & !0xfff) + 0x1000),
++            protected_code: (finalizer_entry & !0xfff, (finalizer_entry & !0xfff) + 0x1000),
++            protected_stack: (interpreter_base + 0x4000, interpreter_base + 0x8000),
++            started: false,
++        })
++    }
++
++    #[inline]
++    fn overlaps_protected(&self, start: u64, end: u64) -> bool {
++        if start >= end || self.manifest == 0 {
++            return false;
++        }
++        let overlaps = |range: (u64, u64)| {
++            range.0 < range.1 && start < range.1 && range.0 < end
++        };
++        overlaps(self.protected_manifest)
++            || overlaps(self.protected_code)
++            || overlaps(self.protected_stack)
+     }
+ 
+     fn claim(&mut self) -> Option<(u64, u64)> {
+@@ -1056,6 +1102,10 @@
+         }
+         let pid = self.current_pid.ok_or(-3)?;
+         let process = self.get_mut(pid).ok_or(-3)?;
++        if process.linux_lifecycle_exit.overlaps_protected(address, end) {
++            crate::kprintln!("[LINUX-ABI] D54 rejected munmap of lifecycle manifest/finalizer text/stack");
++            return Err(-22);
++        }
+         let mut page = address;
+         while page < end {
+             if crate::paging::inspect_root(process.address_space.root_physical(), page).is_none() {
+@@ -1098,6 +1148,10 @@
+         }
+         let pid = self.current_pid.ok_or(-3)?;
+         let process = self.get_mut(pid).ok_or(-3)?;
++        if process.linux_lifecycle_exit.overlaps_protected(address, end) {
++            crate::kprintln!("[LINUX-ABI] D54 rejected mprotect of lifecycle manifest/finalizer text/stack");
++            return Err(-22);
++        }
+         let mut page = address;
+         while page < end {
+             if crate::paging::inspect_root(process.address_space.root_physical(), page).is_none() {
+@@ -2738,6 +2792,14 @@
+     with_process_manager(|manager| manager.claim_linux_lifecycle_exit_current())?
+ }
+ 
++/// True only while a dynamic image is executing its one-shot Ring-3 finalizer.
++pub(crate) fn linux_lifecycle_finalizer_active() -> bool {
++    with_process_manager(|manager| {
++        manager.current_pid.and_then(|pid| manager.get(pid))
++            .is_some_and(|process| process.linux_lifecycle_exit.started)
++    }).unwrap_or(false)
++}
++
+ /// Activate a managed process and enter it at CPL3.
+ pub(crate) fn run(pid: u64) -> ! {
+     unsafe {
+@@ -3311,4 +3373,34 @@
+         assert!(LinuxLifecycleExit::configure(0, 0x4000_1400).is_err());
+         assert_eq!(LinuxLifecycleExit::configure(0, 0).unwrap().claim(), None);
+     }
+-}
++
++    #[test]
++    fn finalizer_code_and_stack_are_protected_from_mapping_changes() {
++        let state = LinuxLifecycleExit::configure(0x7fff_ffff_d000, 0x4000_1400).unwrap();
++        assert!(state.overlaps_protected(0x7fff_ffff_d000, 0x7fff_ffff_e000));
++        assert!(state.overlaps_protected(0x4000_1000, 0x4000_2000));
++        assert!(state.overlaps_protected(0x4000_4000, 0x4000_5000));
++        assert!(state.overlaps_protected(0x4000_7000, 0x4000_8000));
++        assert!(state.overlaps_protected(0x4000_1fff, 0x4000_2001));
++        assert!(!state.overlaps_protected(0x4000_2000, 0x4000_4000));
++        assert!(!state.overlaps_protected(0x7fff_ffff_e000, 0x7fff_ffff_f000));
++        assert!(!state.overlaps_protected(0x4000_8000, 0x4000_9000));
++        assert!(!state.overlaps_protected(0x1000_0000, 0x1000_1000));
++    }
++
++    #[test]
++    fn finalizer_protection_rejects_unknown_interpreter_layout() {
++        assert!(LinuxLifecycleExit::configure(0x7fff_ffff_d000, 0x4000_2400).is_err());
++        assert!(LinuxLifecycleExit::configure(0x7fff_ffff_d000, 0x5000_1400).is_err());
++    }
++
++    #[test]
++    fn finalizer_fault_containment_is_armed_only_after_exit_claim() {
++        let mut state = LinuxLifecycleExit::configure(0x7fff_ffff_d000, 0x4000_1400).unwrap();
++        assert!(!state.started);
++        assert!(state.claim().is_some());
++        assert!(state.started);
++        assert_eq!(state.claim(), None);
++        assert!(state.started);
++    }
++}

@@ -1,0 +1,11 @@
+[package]
+name = "ferrifirm-platform-scan"
+version = "0.1.0"
+edition = "2021"
+license-file = "../LICENSE"
+
+[dependencies]
+ferrifirm-platform-tables = { path = "../platform-tables" }
+
+[lib]
+path = "src/lib.rs"

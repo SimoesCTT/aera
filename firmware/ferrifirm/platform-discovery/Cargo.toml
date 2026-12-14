@@ -1,0 +1,11 @@
+[package]
+name = "ferrifirm-platform-discovery"
+version = "0.1.0"
+edition = "2021"
+license-file = "../LICENSE"
+
+[dependencies]
+ferrifirm-memory-map = { path = "../memory-map" }
+
+[lib]
+path = "src/lib.rs"

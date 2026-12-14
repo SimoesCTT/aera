@@ -1,0 +1,964 @@
+[2J[001;001H[=3h[2J[001;001H[2J[001;001H[8;056;240t[2J[001;001H[2J[001;001H[=3h[2J[001;001H[2J[001;001H[8;042;160t[2J[001;001HBdsDxe: loading Boot0002 "UEFI QEMU DVD-ROM QM00005 " from PciRoot(0x0)/Pci(0x1F,0x2)/Sata(0x2,0xFFFF,0x0)
+BdsDxe: starting Boot0002 "UEFI QEMU DVD-ROM QM00005 " from PciRoot(0x0)/Pci(0x1F,0x2)/Sata(0x2,0xFFFF,0x0)
+[2J[001;001H[001;001H[2J[001;001H[001;001H[CPU] BSP local record online: logical_id=0, APIC ID=0, online CPUs=1
+[CPU] PASS: Fixed-capacity CPU-local registry and bootstrap identity verified; APs remain parked until the D24 startup phase.
+========================================
+ AERA — REDUCED PRIVILEGE FOUNDATION
+========================================
+[CAPABILITY] PASS: Object-bound handles, holder/object/rights checks, attenuated delegation, descendant revocation and stale-slot rejection verified.
+[INPUT-IPC] PASS: D37-C generation-safe subscriber churn, stale-capability rejection, broker restart, isolated queues and backpressure verified.
+[IPC-ENDPOINT] PASS: Capability-bound endpoints, attenuated READ/WRITE delegation, kernel sender identity, FIFO, bounded saturation, queue wrap, waiter FIFO/capacity/recovery, targeted input-client shutdown wakeups, multi-waiter close wakeups, process-exit waiter removal and endpoint cleanup verified.
+[INPUT] PASS: Set-1 make/break decoding, modifiers, Caps Lock press/repeat/release/re-press transitions, E0 navigation keys, bounded FIFO, overflow accounting and recovery verified; hardware IRQ routing remains a separate acceptance gate.
+[INPUT-MOUSE] PASS: PS/2 packet synchronisation, signed X/Y movement, button bits, overflow rejection and recovery verified.
+[GDT] Configuring double-fault and NMI stacks...
+[GDT] Loading GDT and TSS...
+[GDT] descriptor and selector validation PASS
+[GDT] Initialized.
+[LINUX-ABI] PASS: x86-64 SYSCALL MSRs installed on BSP; native int 0x80 ABI remains separate.
+[CPU] PASS: GS-based CPU-local selection verified; user GS override disabled and SWAPGS intentionally unused.
+[CPU] PASS: Runtime stack policy rejects RSP0, IST1 and idle-stack guard corruption; TSS.RSP0 alignment and CPU-local active-stack agreement verified.
+[CPU] PASS: TSS.RSP0 stack switches commit with interrupts masked, read back both TSS and CPU-local state, and reject invalid candidates without changing the active tuple.
+[GDT] PASS: Loaded GDT base/limit, null and code/data descriptors, active segment selectors and task register validated; corrupted descriptor images rejected.
+[CPU] PASS: Live per-CPU TSS descriptor base, limit, busy/present access byte and reserved flags validated; corrupted descriptor images rejected.
+[GDT-D23O] PASS: Per-CPU GDT/TSS ownership, object isolation, active descriptor binding and pristine inactive slots verified.
+[CPU] PASS: Per-CPU interrupt-entry nesting and balanced exit accounting verified.
+[SYNC] PASS: Nested preemption guards, IRQ-state restoration, lock ownership and lock-order checks verified.
+[SYNC-D24G] PASS: bounded per-CPU lock stack, lock identity/rank tracking, strict LIFO release, out-of-order rejection and recovery verified.
+[FPU] XSAVE enabled: XCR0=0x7, area=832 bytes, mask=0x7, 64-byte aligned.
+[FPU] AVX/YMM state enabled; AVX-512 and other XSTATE components remain disabled.
+[FPU] PASS: Per-process architectural extended-state management initialized.
+[FPU] PASS: Per-CPU nested interrupt XSAVE slots and GS-relative restore selector verified (4 levels).
+[KTHREAD] Per-context x87/SSE/AVX state images initialized.
+[CPU] PASS: CPU-local bootstrap owner and TSS.RSP0 execution-context tuple verified.
+[CPU] PASS: Per-CPU 16 KiB idle stacks are distinct, aligned and guard-protected; low/high canary detection verified.
+[GDT] Ring-0 privilege stack configured: 0xffffffff80142c90
+[IDT] Installing CPU exception handlers...
+[IDT] Initialized: CPU exceptions, PIC/IOAPIC IRQ0 (0x20), PS/2 IRQ1 (0x21), and syscall vector 0x80.
+[HHDM] Requesting direct memory map...
+[HHDM] Response revision: 0
+[HHDM] Direct-map offset: 0xffff800000000000
+[HHDM] Physical address translation ready.
+[MEMORY] Requesting physical memory map...
+
+========== AERA PHYSICAL MEMORY MAP ==========
+[MEMORY] Response revision: 0
+[MEMORY] Memory regions: 37
+----------------------------------------------
+[MEMORY] 00: base=0x0000000000001000 length=0x0000000000001000 type=5 (Bootloader Reclaimable)
+[MEMORY] 01: base=0x0000000000002000 length=0x000000000009e000 type=0 (Usable)
+[MEMORY] 02: base=0x0000000000100000 length=0x0000000000700000 type=0 (Usable)
+[MEMORY] 03: base=0x0000000000800000 length=0x0000000000008000 type=3 (ACPI NVS)
+[MEMORY] 04: base=0x0000000000808000 length=0x0000000000003000 type=0 (Usable)
+[MEMORY] 05: base=0x000000000080b000 length=0x0000000000001000 type=3 (ACPI NVS)
+[MEMORY] 06: base=0x000000000080c000 length=0x0000000000006000 type=0 (Usable)
+[MEMORY] 07: base=0x0000000000812000 length=0x0000000000001000 type=1 (Reserved)
+[MEMORY] 08: base=0x0000000000813000 length=0x0000000000001000 type=0 (Usable)
+[MEMORY] 09: base=0x0000000000814000 length=0x00000000000ec000 type=3 (ACPI NVS)
+[MEMORY] 10: base=0x0000000000900000 length=0x00000000788ef000 type=0 (Usable)
+[MEMORY] 11: base=0x00000000791ef000 length=0x0000000000003000 type=5 (Bootloader Reclaimable)
+[MEMORY] 12: base=0x00000000791f2000 length=0x00000000002aa000 type=6 (Kernel/Modules)
+[MEMORY] 13: base=0x000000007949c000 length=0x00000000001fa000 type=5 (Bootloader Reclaimable)
+[MEMORY] 14: base=0x0000000079696000 length=0x0000000000008000 type=0 (Usable)
+[MEMORY] 15: base=0x000000007969e000 length=0x000000000009e000 type=5 (Bootloader Reclaimable)
+[MEMORY] 16: base=0x000000007973c000 length=0x0000000002820000 type=0 (Usable)
+[MEMORY] 17: base=0x000000007bf5c000 length=0x0000000000069000 type=5 (Bootloader Reclaimable)
+[MEMORY] 18: base=0x000000007bfc5000 length=0x00000000017d4000 type=0 (Usable)
+[MEMORY] 19: base=0x000000007d799000 length=0x0000000000005000 type=1 (Reserved)
+[MEMORY] 20: base=0x000000007d79e000 length=0x0000000000027000 type=0 (Usable)
+[MEMORY] 21: base=0x000000007d7c5000 length=0x0000000000070000 type=5 (Bootloader Reclaimable)
+[MEMORY] 22: base=0x000000007d835000 length=0x000000000000b000 type=1 (Reserved)
+[MEMORY] 23: base=0x000000007d840000 length=0x00000000023e0000 type=0 (Usable)
+[MEMORY] 24: base=0x000000007fc20000 length=0x0000000000100000 type=1 (Reserved)
+[MEMORY] 25: base=0x000000007fd20000 length=0x0000000000100000 type=1 (Reserved)
+[MEMORY] 26: base=0x000000007fe20000 length=0x0000000000080000 type=1 (Reserved)
+[MEMORY] 27: base=0x000000007fea0000 length=0x0000000000012000 type=2 (ACPI Reclaimable)
+[MEMORY] 28: base=0x000000007feb2000 length=0x0000000000080000 type=3 (ACPI NVS)
+[MEMORY] 29: base=0x000000007ff32000 length=0x000000000000e000 type=0 (Usable)
+[MEMORY] 30: base=0x000000007ff40000 length=0x0000000000020000 type=1 (Reserved)
+[MEMORY] 31: base=0x000000007ff60000 length=0x00000000000a0000 type=3 (ACPI NVS)
+[MEMORY] 32: base=0x0000000080000000 length=0x00000000003e8000 type=7 (Framebuffer)
+[MEMORY] 33: base=0x00000000e0000000 length=0x0000000010000000 type=1 (Reserved)
+[MEMORY] 34: base=0x00000000ffe00000 length=0x0000000000200000 type=1 (Reserved)
+[MEMORY] 35: base=0x0000000100000000 length=0x0000000080000000 type=0 (Usable)
+[MEMORY] 36: base=0x000000fd00000000 length=0x0000000300000000 type=1 (Reserved)
+----------------------------------------------
+[MEMORY] Limine usable RAM: 4084 MiB
+[PMM] Usable ranges: 12
+[PMM] Allocatable memory: 4084 MiB
+[PMM] Available frames: 1045514
+[PMM] Physical frame allocator initialized.
+[PMM] PASS: Invalid frame releases rejected.
+[PMM] PASS: Immediate double-free rejected.
+[PMM] PASS: Released frame safely reused.
+[PMM] Testing atomic batch release...
+[PMM] PASS: Invalid batch released nothing.
+[PMM] PASS: Duplicate batch released nothing.
+[PMM] PASS: Atomic batch-release tests completed.
+[LIMINE] PASS: Base revision 2 accepted; request delimiters are authoritative and RSDP pointers use HHDM semantics.
+[ACPI] Limine RSDP feature returned no response; checking EFI configuration tables.
+[ACPI] RSDP recovered from EFI ACPI 2.0 configuration table.
+[ACPI] MADT validated: LAPIC=0xfee00000, IOAPIC=0xfec00000, IOAPIC GSI base=0, IRQ0 GSI=2, IRQ1 GSI=1, enabled CPUs=4
+[ACPI] PASS: RSDP, root table and MADT topology validated; CPUs=4, MADT flags=0x1, APIC routing not yet enabled.
+[SMP-D24A] Limine response revision=0, flags=0x0, CPU count=4, BSP LAPIC ID=0
+[SMP-D24A] CPU 0: processor_id=0, LAPIC ID=0 — MADT match
+[SMP-D24A] CPU 1: processor_id=1, LAPIC ID=1 — MADT match
+[SMP-D24A] CPU 2: processor_id=2, LAPIC ID=2 — MADT match
+[SMP-D24A] CPU 3: processor_id=3, LAPIC ID=3 — MADT match
+[SMP-D24A] PASS: Limine and ACPI MADT processor inventories agree; 4 CPU(s), BSP LAPIC ID=0. APs remain parked until D24-B.
+
+========== AERA VIRTUAL MEMORY ==========
+[PAGING] Active CR3: 0x00000000796e6000
+[PAGING] PML4 physical address: 0x00000000796e6000
+[PAGING] CR4.PCIDE: false
+[PAGING] CR4.PGE: false
+[PAGING] CR4.LA57: false
+[PAGING] RFLAGS.IF: false
+[PAGING] Kernel entry:
+[PAGING]   Virtual:  0xffffffff8007c8f0
+[PAGING]   Physical: 0x000000007926e8f0
+[PAGING]   Page size: 4 KiB
+[PAGING]   Writable: false
+[PAGING]   User: false
+[PAGING]   Executable: true
+[PAGING] Current stack:
+[PAGING]   Virtual:  0xffffffff801eca70
+[PAGING]   Physical: 0x00000000793dea70
+[PAGING]   Page size: 4 KiB
+[PAGING]   Writable: true
+[PAGING]   User: false
+[PAGING]   Executable: false
+[PAGING] HHDM test frame:
+[PAGING]   Virtual:  0xffff800000100000
+[PAGING]   Physical: 0x0000000000100000
+[PAGING]   Page size: 1048576 KiB
+[PAGING]   Writable: true
+[PAGING]   User: false
+[PAGING]   Executable: true
+[PAGING] Read-only page-table inspection complete.
+[PROCESS] Permanent process table accessible: 0/8 slots occupied.
+[PMM] Allocated frame: 0x0000000000100000
+[HHDM] Physical memory read/write verified.
+[HHDM] Virtual address: 0xffff800000100000
+
+========== AERA MEMORY PROTECTION ==========
+[VM] Upper-half PML4 supervisor policy verified (2 firmware entries hardened).
+[ASPACE] Permanent kernel root captured: 0x00000000796e6000
+[VM] PAT support confirmed.
+[VM] PAT layout installed and verified.
+[VM] Uncacheable device-memory type available at PAT index 3.
+[VM] CPU NX support confirmed.
+[VM] EFER.NXE enabled.
+[VM] CR0.WP enabled.
+[VM] Global HHDM NX deferred until the D24-B AP handoff barrier.
+========== KERNEL SECTION MAPPINGS ==========
+[VM] .text start: VA=0xffffffff80001000, PA=0x00000000791f3000, page=4096 bytes, writable=false, executable=true
+[VM] .text last byte: VA=0xffffffff8008cafe, PA=0x000000007927eafe, page=4096 bytes, writable=false, executable=true
+[VM] .rodata start: VA=0xffffffff8008d000, PA=0x000000007927f000, page=4096 bytes, writable=false, executable=false
+[VM] .rodata last byte: VA=0xffffffff800b215f, PA=0x00000000792a415f, page=4096 bytes, writable=false, executable=false
+[VM] .data start: VA=0xffffffff800b3000, PA=0x00000000792a5000, page=4096 bytes, writable=true, executable=false
+[VM] .data last byte: VA=0xffffffff801de61f, PA=0x00000000793d061f, page=4096 bytes, writable=true, executable=false
+[VM] .bss start: VA=0xffffffff801df000, PA=0x00000000793d1000, page=4096 bytes, writable=true, executable=false
+[VM] .bss last byte: VA=0xffffffff802a9127, PA=0x000000007949b127, page=4096 bytes, writable=true, executable=false
+========== HHDM KERNEL ALIAS PROTECTION ==========
+[VM] Demoted HHDM 1 GiB leaf at PA=0x0000000040000000 into 512 equivalent 2 MiB leaves.
+[VM] .text alias protected: PA=0x00000000791f3000
+[VM] .text alias protected: PA=0x00000000791f4000
+[VM] .text alias protected: PA=0x00000000791f5000
+[VM] .text alias protected: PA=0x00000000791f6000
+[VM] .text alias protected: PA=0x00000000791f7000
+[VM] .text alias protected: PA=0x00000000791f8000
+[VM] .text alias protected: PA=0x00000000791f9000
+[VM] .text alias protected: PA=0x00000000791fa000
+[VM] .text alias protected: PA=0x00000000791fb000
+[VM] .text alias protected: PA=0x00000000791fc000
+[VM] .text alias protected: PA=0x00000000791fd000
+[VM] .text alias protected: PA=0x00000000791fe000
+[VM] .text alias protected: PA=0x00000000791ff000
+[VM] .text alias protected: PA=0x0000000079200000
+[VM] .text alias protected: PA=0x0000000079201000
+[VM] .text alias protected: PA=0x0000000079202000
+[VM] .text alias protected: PA=0x0000000079203000
+[VM] .text alias protected: PA=0x0000000079204000
+[VM] .text alias protected: PA=0x0000000079205000
+[VM] .text alias protected: PA=0x0000000079206000
+[VM] .text alias protected: PA=0x0000000079207000
+[VM] .text alias protected: PA=0x0000000079208000
+[VM] .text alias protected: PA=0x0000000079209000
+[VM] .text alias protected: PA=0x000000007920a000
+[VM] .text alias protected: PA=0x000000007920b000
+[VM] .text alias protected: PA=0x000000007920c000
+[VM] .text alias protected: PA=0x000000007920d000
+[VM] .text alias protected: PA=0x000000007920e000
+[VM] .text alias protected: PA=0x000000007920f000
+[VM] .text alias protected: PA=0x0000000079210000
+[VM] .text alias protected: PA=0x0000000079211000
+[VM] .text alias protected: PA=0x0000000079212000
+[VM] .text alias protected: PA=0x0000000079213000
+[VM] .text alias protected: PA=0x0000000079214000
+[VM] .text alias protected: PA=0x0000000079215000
+[VM] .text alias protected: PA=0x0000000079216000
+[VM] .text alias protected: PA=0x0000000079217000
+[VM] .text alias protected: PA=0x0000000079218000
+[VM] .text alias protected: PA=0x0000000079219000
+[VM] .text alias protected: PA=0x000000007921a000
+[VM] .text alias protected: PA=0x000000007921b000
+[VM] .text alias protected: PA=0x000000007921c000
+[VM] .text alias protected: PA=0x000000007921d000
+[VM] .text alias protected: PA=0x000000007921e000
+[VM] .text alias protected: PA=0x000000007921f000
+[VM] .text alias protected: PA=0x0000000079220000
+[VM] .text alias protected: PA=0x0000000079221000
+[VM] .text alias protected: PA=0x0000000079222000
+[VM] .text alias protected: PA=0x0000000079223000
+[VM] .text alias protected: PA=0x0000000079224000
+[VM] .text alias protected: PA=0x0000000079225000
+[VM] .text alias protected: PA=0x0000000079226000
+[VM] .text alias protected: PA=0x0000000079227000
+[VM] .text alias protected: PA=0x0000000079228000
+[VM] .text alias protected: PA=0x0000000079229000
+[VM] .text alias protected: PA=0x000000007922a000
+[VM] .text alias protected: PA=0x000000007922b000
+[VM] .text alias protected: PA=0x000000007922c000
+[VM] .text alias protected: PA=0x000000007922d000
+[VM] .text alias protected: PA=0x000000007922e000
+[VM] .text alias protected: PA=0x000000007922f000
+[VM] .text alias protected: PA=0x0000000079230000
+[VM] .text alias protected: PA=0x0000000079231000
+[VM] .text alias protected: PA=0x0000000079232000
+[VM] .text alias protected: PA=0x0000000079233000
+[VM] .text alias protected: PA=0x0000000079234000
+[VM] .text alias protected: PA=0x0000000079235000
+[VM] .text alias protected: PA=0x0000000079236000
+[VM] .text alias protected: PA=0x0000000079237000
+[VM] .text alias protected: PA=0x0000000079238000
+[VM] .text alias protected: PA=0x0000000079239000
+[VM] .text alias protected: PA=0x000000007923a000
+[VM] .text alias protected: PA=0x000000007923b000
+[VM] .text alias protected: PA=0x000000007923c000
+[VM] .text alias protected: PA=0x000000007923d000
+[VM] .text alias protected: PA=0x000000007923e000
+[VM] .text alias protected: PA=0x000000007923f000
+[VM] .text alias protected: PA=0x0000000079240000
+[VM] .text alias protected: PA=0x0000000079241000
+[VM] .text alias protected: PA=0x0000000079242000
+[VM] .text alias protected: PA=0x0000000079243000
+[VM] .text alias protected: PA=0x0000000079244000
+[VM] .text alias protected: PA=0x0000000079245000
+[VM] .text alias protected: PA=0x0000000079246000
+[VM] .text alias protected: PA=0x0000000079247000
+[VM] .text alias protected: PA=0x0000000079248000
+[VM] .text alias protected: PA=0x0000000079249000
+[VM] .text alias protected: PA=0x000000007924a000
+[VM] .text alias protected: PA=0x000000007924b000
+[VM] .text alias protected: PA=0x000000007924c000
+[VM] .text alias protected: PA=0x000000007924d000
+[VM] .text alias protected: PA=0x000000007924e000
+[VM] .text alias protected: PA=0x000000007924f000
+[VM] .text alias protected: PA=0x0000000079250000
+[VM] .text alias protected: PA=0x0000000079251000
+[VM] .text alias protected: PA=0x0000000079252000
+[VM] .text alias protected: PA=0x0000000079253000
+[VM] .text alias protected: PA=0x0000000079254000
+[VM] .text alias protected: PA=0x0000000079255000
+[VM] .text alias protected: PA=0x0000000079256000
+[VM] .text alias protected: PA=0x0000000079257000
+[VM] .text alias protected: PA=0x0000000079258000
+[VM] .text alias protected: PA=0x0000000079259000
+[VM] .text alias protected: PA=0x000000007925a000
+[VM] .text alias protected: PA=0x000000007925b000
+[VM] .text alias protected: PA=0x000000007925c000
+[VM] .text alias protected: PA=0x000000007925d000
+[VM] .text alias protected: PA=0x000000007925e000
+[VM] .text alias protected: PA=0x000000007925f000
+[VM] .text alias protected: PA=0x0000000079260000
+[VM] .text alias protected: PA=0x0000000079261000
+[VM] .text alias protected: PA=0x0000000079262000
+[VM] .text alias protected: PA=0x0000000079263000
+[VM] .text alias protected: PA=0x0000000079264000
+[VM] .text alias protected: PA=0x0000000079265000
+[VM] .text alias protected: PA=0x0000000079266000
+[VM] .text alias protected: PA=0x0000000079267000
+[VM] .text alias protected: PA=0x0000000079268000
+[VM] .text alias protected: PA=0x0000000079269000
+[VM] .text alias protected: PA=0x000000007926a000
+[VM] .text alias protected: PA=0x000000007926b000
+[VM] .text alias protected: PA=0x000000007926c000
+[VM] .text alias protected: PA=0x000000007926d000
+[VM] .text alias protected: PA=0x000000007926e000
+[VM] .text alias protected: PA=0x000000007926f000
+[VM] .text alias protected: PA=0x0000000079270000
+[VM] .text alias protected: PA=0x0000000079271000
+[VM] .text alias protected: PA=0x0000000079272000
+[VM] .text alias protected: PA=0x0000000079273000
+[VM] .text alias protected: PA=0x0000000079274000
+[VM] .text alias protected: PA=0x0000000079275000
+[VM] .text alias protected: PA=0x0000000079276000
+[VM] .text alias protected: PA=0x0000000079277000
+[VM] .text alias protected: PA=0x0000000079278000
+[VM] .text alias protected: PA=0x0000000079279000
+[VM] .text alias protected: PA=0x000000007927a000
+[VM] .text alias protected: PA=0x000000007927b000
+[VM] .text alias protected: PA=0x000000007927c000
+[VM] .text alias protected: PA=0x000000007927d000
+[VM] .text alias protected: PA=0x000000007927e000
+[VM] .rodata alias protected: PA=0x000000007927f000
+[VM] .rodata alias protected: PA=0x0000000079280000
+[VM] .rodata alias protected: PA=0x0000000079281000
+[VM] .rodata alias protected: PA=0x0000000079282000
+[VM] .rodata alias protected: PA=0x0000000079283000
+[VM] .rodata alias protected: PA=0x0000000079284000
+[VM] .rodata alias protected: PA=0x0000000079285000
+[VM] .rodata alias protected: PA=0x0000000079286000
+[VM] .rodata alias protected: PA=0x0000000079287000
+[VM] .rodata alias protected: PA=0x0000000079288000
+[VM] .rodata alias protected: PA=0x0000000079289000
+[VM] .rodata alias protected: PA=0x000000007928a000
+[VM] .rodata alias protected: PA=0x000000007928b000
+[VM] .rodata alias protected: PA=0x000000007928c000
+[VM] .rodata alias protected: PA=0x000000007928d000
+[VM] .rodata alias protected: PA=0x000000007928e000
+[VM] .rodata alias protected: PA=0x000000007928f000
+[VM] .rodata alias protected: PA=0x0000000079290000
+[VM] .rodata alias protected: PA=0x0000000079291000
+[VM] .rodata alias protected: PA=0x0000000079292000
+[VM] .rodata alias protected: PA=0x0000000079293000
+[VM] .rodata alias protected: PA=0x0000000079294000
+[VM] .rodata alias protected: PA=0x0000000079295000
+[VM] .rodata alias protected: PA=0x0000000079296000
+[VM] .rodata alias protected: PA=0x0000000079297000
+[VM] .rodata alias protected: PA=0x0000000079298000
+[VM] .rodata alias protected: PA=0x0000000079299000
+[VM] .rodata alias protected: PA=0x000000007929a000
+[VM] .rodata alias protected: PA=0x000000007929b000
+[VM] .rodata alias protected: PA=0x000000007929c000
+[VM] .rodata alias protected: PA=0x000000007929d000
+[VM] .rodata alias protected: PA=0x000000007929e000
+[VM] .rodata alias protected: PA=0x000000007929f000
+[VM] .rodata alias protected: PA=0x00000000792a0000
+[VM] .rodata alias protected: PA=0x00000000792a1000
+[VM] .rodata alias protected: PA=0x00000000792a2000
+[VM] .rodata alias protected: PA=0x00000000792a3000
+[VM] .rodata alias protected: PA=0x00000000792a4000
+[VM] .data HHDM alias remains writable; global NX is deferred.
+[VM] .bss HHDM alias remains writable; global NX is deferred.
+[VM] Kernel text and rodata HHDM aliases are read-only and NX.
+[VM] Kernel data and BSS HHDM aliases remain writable and NX.
+[VM] Test frame: 0x0000000000104000
+[VM] Supervisor RW/NX mapping installed.
+[VM] Initial RW/NX permissions verified.
+[VM] protect_4k changed mapping to RO/NX.
+[VM] Read through RO mapping verified.
+[VM] Physical address: 0x0000000000104000
+[VM] Page size: 4 KiB
+[VM] Writable: false
+[VM] User accessible: false
+[VM] Executable: false
+[VM] RO/NX permission bits verified.
+[VM] Testing supervisor write protection...
+[PF TEST] Expected write-protection fault captured.
+[PF TEST] CR2: 0xffff900000000000
+[PF TEST] Error code: 0x0000000000000003
+[PF TEST] Resuming after faulting instruction.
+[VM] CPU rejected the supervisor write.
+[VM] Page-fault error code verified: present + write.
+[VM] Protected page contents unchanged.
+[VM] Hardware write protection verified.
+[VM] Testing NX instruction-fetch protection...
+[PF TEST] Expected write-protection fault captured.
+[PF TEST] CR2: 0xffff900000000000
+[PF TEST] Error code: 0x0000000000000011
+[PF TEST] Resuming after faulting instruction.
+[VM] CPU rejected instruction fetch from NX page.
+[VM] NX page-fault error code verified: 0x11.
+[VM] NX fault recovery verified.
+[VM] Read-only and NX hardware enforcement verified.
+[VM] Testing 4 KiB unmapping...
+[VM] Mapping removed; physical frame retained at 0x0000000000104000.
+[PF TEST] Expected write-protection fault captured.
+[PF TEST] CR2: 0xffff900000000000
+[PF TEST] Error code: 0x0000000000000002
+[PF TEST] Resuming after faulting instruction.
+[VM] CPU rejected access to the unmapped virtual page.
+[VM] Non-present write fault verified: 0x2.
+[VM] Physical frame remains allocated and unchanged.
+[VM] 4 KiB unmapping verified.
+[VM] Protection configuration verified.
+
+========== AERA ADDRESS SPACE TEST ==========
+[ASPACE] New PML4: 0x0000000000108000
+[ASPACE] Kernel text mapping verified.
+[ASPACE] HHDM text alias verified (RO/NX).
+[ASPACE] W^X policy enforced; no frames allocated.
+[ASPACE] Private user page mapped at 0x400000.
+[ASPACE] User frame: 0x000000000010c000
+[ASPACE] User permissions verified: RW/NX.
+[ASPACE] Permission matrix passed: RO/NX, RW/NX, RO/X.
+[ASPACE] W+X rejected.
+[ASPACE] User unmap verified; physical frame retained.
+[ASPACE] User frame released and reused by PMM.
+[ASPACE] Populated PD and PDPT retention verified.
+[ASPACE] Populated PDPT retention verified.
+[ASPACE] Empty page-table hierarchy reclaimed (PT/PD/PDPT).
+[ASPACE] Original root remains isolated.
+[ASPACE] Address-space-owned frames: 7
+[ASPACE] Lower-half isolation and ownership checks complete.
+[ASPACE] PASS: Independent PML4 created and verified.
+
+========== AERA CR3 SWITCH TEST ==========
+[ASPACE] Space A CR3 activation and private read passed.
+[ASPACE] Space B CR3 activation and private read passed.
+[ASPACE] Independent same-VA mappings verified.
+[ASPACE] Kernel root restored after every switch.
+[ASPACE] PASS: CR3 address-space switching verified.
+[ASPACE] Active-space destruction safely rejected.
+[ASPACE] Space A destroyed; root and data frame reuse verified.
+[ASPACE] Space B destroyed; root and data frame reuse verified.
+[ASPACE] PASS: Address-space destruction verified.
+[ASPACE] Mapped and retained-unmapped frames reclaimed.
+[ASPACE] Repeated destruction safely rejected.
+[ASPACE] PASS: Complete address-space reclamation verified.
+[THELEVEL] PASS: Buffer ownership transitions and failure recovery verified.
+[COPPERLIST] PASS: Command validation, capacity, batching and completion verified.
+[THELEVEL] PASS: Page-backed resource lifecycle, ownership, bounds and stale-handle checks verified.
+[ELF] PASS: Header, truncation and W^X validation tests passed.
+[GPT] PASS: EFI partition found: LBA 2048..131038 (128991 sectors).
+[PCI-DEBUG] 00:02.0 vendor/device dword=0x10d38086
+[PCI] VirtIO-GPU 1af4:1050 at 00:03.0
+[VIRTIO-PCI-DEBUG] cap=0x70 type=2 BAR4 low=0x0000000c high=0x000000c0
+[VIRTIO-PCI-DEBUG] BAR4 decoded: base=0xc000000000 64-bit=true prefetchable=true
+[VIRTIO-PCI-DEBUG] cap=0x60 type=4 BAR4 low=0x0000000c high=0x000000c0
+[VIRTIO-PCI-DEBUG] BAR4 decoded: base=0xc000000000 64-bit=true prefetchable=true
+[VIRTIO-PCI-DEBUG] cap=0x50 type=3 BAR4 low=0x0000000c high=0x000000c0
+[VIRTIO-PCI-DEBUG] BAR4 decoded: base=0xc000000000 64-bit=true prefetchable=true
+[VIRTIO-PCI-DEBUG] cap=0x40 type=1 BAR4 low=0x0000000c high=0x000000c0
+[VIRTIO-PCI-DEBUG] BAR4 decoded: base=0xc000000000 64-bit=true prefetchable=true
+[VIRTIO] PCI capabilities discovered.
+[VIRTIO] PCI memory decoding enabled.
+[VIRTIO-MMIO] BAR4 physical=0x000000c000000000 virtual=0xffffa00000000000 length=0x1000
+[VIRTIO-MMIO] BAR4 physical=0x000000c000003000 virtual=0xffffa00002000000 length=0x1000
+[VIRTIO-MMIO] BAR4 physical=0x000000c000001000 virtual=0xffffa00004000000 length=0x1000
+[VIRTIO-MMIO] BAR4 physical=0x000000c000002000 virtual=0xffffa00006000000 length=0x1000
+[VIRTIO-NEGOTIATE] reset request issued
+[VIRTIO-NEGOTIATE] reset status reached zero
+[VIRTIO-NEGOTIATE] feature registers read
+[VIRTIO] Offered features after reset: 0x0000010130000002
+[VIRTIO] VERSION_1 accepted; status=0x0b
+[VIRTIO-QUEUE] Queue 0 maximum size=64 notify_off=0 notify_bytes=0x0
+[VIRTIO-QUEUE] Queue 1 maximum size=16 notify_off=1 notify_bytes=0x4
+[VIRTIO-DMA] Queue 0 descriptor PA=0x000000000010e000 available PA=0x000000000010f000 used PA=0x0000000000113000
+[VIRTIO-DMA] Queue 1 descriptor PA=0x0000000000112000 available PA=0x0000000000111000 used PA=0x0000000000118000
+[VIRTIO] Negotiated features: 0x0000000100000000
+[VIRTIO] Queue count: 2
+[VIRTIO] Notify multiplier: 0x4
+[VIRTIO] Control queue: size=64 notify_off=0
+[VIRTIO] Cursor queue: size=16 notify_off=1
+[VIRTIO] PASS: Queue DMA memory allocated, zeroed and address registers verified.
+[VIRTIO-TEST] PASS: Malformed descriptor IDs, lengths, and response types rejected.
+[GPU-RESOURCES] PASS: Surface pitch, byte length, page rounding and 254-page DMA request boundary verified.
+[GPU-RESOURCES] PASS: Generation handles, owner isolation, dimensions and stale-handle rejection verified.
+[VIRTIO] PCI bus mastering enabled after all DMA pages were prepared.
+[VIRTIO] Control completion: avail_idx=1 used_idx=1 descriptor=0 length=408 response=0x1101
+[VIRTIO] Scanout 0: 640x480 at (0, 0)
+[VIRTIO] GET_DISPLAY_INFO complete: 1 enabled scanout(s), primary=640x480
+[VIRTIO] PASS: Initial GET_DISPLAY_INFO transaction completed.
+[VIRTIO] ERROR: control command 0x100 timed out.
+[VIRTIO-RECOVERY] begin: queue state marked unavailable
+[VIRTIO-RECOVERY] phase=quarantine-resources begin
+[VIRTIO-RECOVERY] phase=quarantine-resources complete
+[VIRTIO-RECOVERY] phase=device-reset begin
+[VIRTIO-RECOVERY] phase=device-reset complete
+[VIRTIO-RECOVERY] phase=pci-bus-master-clear begin
+[VIRTIO-RECOVERY] phase=pci-bus-master-clear complete
+[VIRTIO-RECOVERY] phase=zero-queue-memory begin
+[VIRTIO-RECOVERY] zero queue 0 descriptor page
+[VIRTIO-RECOVERY] zero queue 0 available page
+[VIRTIO-RECOVERY] zero queue 0 used page
+[VIRTIO-RECOVERY] zero queue 1 descriptor page
+[VIRTIO-RECOVERY] zero queue 1 available page
+[VIRTIO-RECOVERY] zero queue 1 used page
+[VIRTIO-RECOVERY] zero request DMA page
+[VIRTIO-RECOVERY] zero response DMA page
+[VIRTIO-RECOVERY] phase=zero-queue-memory complete
+[VIRTIO-RECOVERY] phase=feature-renegotiation begin
+[VIRTIO-NEGOTIATE] reset request issued
+[VIRTIO-NEGOTIATE] reset status reached zero
+[VIRTIO-NEGOTIATE] feature registers read
+[VIRTIO] Offered features after reset: 0x0000010130000002
+[VIRTIO] VERSION_1 accepted; status=0x0b
+[VIRTIO-RECOVERY] phase=feature-renegotiation complete
+[VIRTIO-DMA] Queue 0 descriptor PA=0x000000000010e000 available PA=0x000000000010f000 used PA=0x0000000000113000
+[VIRTIO-DMA] Queue 1 descriptor PA=0x0000000000112000 available PA=0x0000000000111000 used PA=0x0000000000118000
+[VIRTIO] PASS: Device reset, bus-master clear request issued, and control-queue recovery completed.
+[VIRTIO] PASS: Timeout recovery retained DMA pages and reinitialized queue 0.
+[VIRTIO-TEST] PASS: Forced timeout reset and queue reinitialization verified.
+[VIRTIO] ERROR: control completion rejected: unexpected GPU response type (id=0, len=24, response=0x1200)
+[VIRTIO-RECOVERY] begin: queue state marked unavailable
+[VIRTIO-RECOVERY] phase=quarantine-resources begin
+[VIRTIO-RECOVERY] phase=quarantine-resources complete
+[VIRTIO-RECOVERY] phase=device-reset begin
+[VIRTIO-RECOVERY] phase=device-reset complete
+[VIRTIO-RECOVERY] phase=pci-bus-master-clear begin
+[VIRTIO-RECOVERY] phase=pci-bus-master-clear complete
+[VIRTIO-RECOVERY] phase=zero-queue-memory begin
+[VIRTIO-RECOVERY] zero queue 0 descriptor page
+[VIRTIO-RECOVERY] zero queue 0 available page
+[VIRTIO-RECOVERY] zero queue 0 used page
+[VIRTIO-RECOVERY] zero queue 1 descriptor page
+[VIRTIO-RECOVERY] zero queue 1 available page
+[VIRTIO-RECOVERY] zero queue 1 used page
+[VIRTIO-RECOVERY] zero request DMA page
+[VIRTIO-RECOVERY] zero response DMA page
+[VIRTIO-RECOVERY] phase=zero-queue-memory complete
+[VIRTIO-RECOVERY] phase=feature-renegotiation begin
+[VIRTIO-NEGOTIATE] reset request issued
+[VIRTIO-NEGOTIATE] reset status reached zero
+[VIRTIO-NEGOTIATE] feature registers read
+[VIRTIO] Offered features after reset: 0x0000010130000002
+[VIRTIO] VERSION_1 accepted; status=0x0b
+[VIRTIO-RECOVERY] phase=feature-renegotiation complete
+[VIRTIO-DMA] Queue 0 descriptor PA=0x000000000010e000 available PA=0x000000000010f000 used PA=0x0000000000113000
+[VIRTIO-DMA] Queue 1 descriptor PA=0x0000000000112000 available PA=0x0000000000111000 used PA=0x0000000000118000
+[VIRTIO] PASS: Device reset, bus-master clear request issued, and control-queue recovery completed.
+[VIRTIO] PASS: Invalid completion rejected; device reset and queue recovered.
+[VIRTIO-TEST] PASS: Unexpected device response rejected and reset recovery verified.
+[VIRTIO] Control completion: avail_idx=1 used_idx=1 descriptor=0 length=408 response=0x1101
+[VIRTIO] Scanout 0: 640x480 at (0, 0)
+[VIRTIO] GET_DISPLAY_INFO complete: 1 enabled scanout(s), primary=640x480
+[VIRTIO] Control completion: avail_idx=2 used_idx=2 descriptor=0 length=408 response=0x1101
+[VIRTIO] Scanout 0: 640x480 at (0, 0)
+[VIRTIO] GET_DISPLAY_INFO complete: 1 enabled scanout(s), primary=640x480
+[VIRTIO] Control completion: avail_idx=3 used_idx=3 descriptor=0 length=408 response=0x1101
+[VIRTIO] Scanout 0: 640x480 at (0, 0)
+[VIRTIO] GET_DISPLAY_INFO complete: 1 enabled scanout(s), primary=640x480
+[VIRTIO] Control completion: avail_idx=4 used_idx=4 descriptor=0 length=408 response=0x1101
+[VIRTIO] Scanout 0: 640x480 at (0, 0)
+[VIRTIO] GET_DISPLAY_INFO complete: 1 enabled scanout(s), primary=640x480
+[VIRTIO-TEST] PASS: Four repeated submissions completed without stale used entries or premature descriptor reuse.
+[VIRTIO-TEST] PASS: TRANSFER_TO_HOST_2D and RESOURCE_FLUSH wire layouts verified.
+[VIRTIO] Control completion: avail_idx=5 used_idx=5 descriptor=0 length=24 response=0x1100
+[VIRTIO] PASS: 640x400 2D resource created.
+[VIRTIO] Control completion: avail_idx=6 used_idx=6 descriptor=0 length=24 response=0x1100
+[VIRTIO] PASS: 250 TheLevel backing pages attached to GPU resource.
+[GPU-RESOURCES] Primary surface: 640x400, pitch=2560 bytes, backing=1024000 bytes, pages=250
+[VIRTIO] Control completion: avail_idx=7 used_idx=7 descriptor=0 length=24 response=0x1100
+[VIRTIO] PASS: GPU resource bound to scanout 0.
+[VIRTIO] Control completion: avail_idx=8 used_idx=8 descriptor=0 length=24 response=0x1100
+[VIRTIO] PASS: TheLevel pixel backing transferred to host resource.
+[VIRTIO] Control completion: avail_idx=9 used_idx=9 descriptor=0 length=24 response=0x1100
+[GPU-RESOURCES] PASS: Primary scanout registered with generation-safe kernel handle.
+[DISPLAY-TEST] PASS: 640x400 AERA title, white frame, and eight high-contrast colour blocks submitted to scanout 0.
+[THELEVEL] PASS: GPU backing remains pinned; free/reap cannot reclaim attached pages.
+[VIRTIO] Control completion: avail_idx=10 used_idx=10 descriptor=0 length=24 response=0x1100
+[VIRTIO] Control completion: avail_idx=11 used_idx=11 descriptor=0 length=24 response=0x1100
+[VIRTIO] Control completion: avail_idx=12 used_idx=12 descriptor=0 length=24 response=0x1100
+[COPPERLIST] PASS: Present command reached VirtIO-GPU and completed transfer/flush.
+[VIRTIO-TEST] PASS: RESOURCE_DETACH_BACKING and RESOURCE_UNREF layouts verified.
+[VIRTIO] Control completion: avail_idx=13 used_idx=13 descriptor=0 length=24 response=0x1100
+[VIRTIO] Control completion: avail_idx=14 used_idx=14 descriptor=0 length=24 response=0x1100
+[GPU-RESOURCES] Created process surface id=2 64x64 owner=18446744073709497823
+[VIRTIO] Control completion: avail_idx=15 used_idx=15 descriptor=0 length=24 response=0x1100
+[VIRTIO] Control completion: avail_idx=16 used_idx=16 descriptor=0 length=24 response=0x1100
+[VIRTIO] Control completion: avail_idx=17 used_idx=17 descriptor=0 length=24 response=0x1100
+[VIRTIO] Control completion: avail_idx=18 used_idx=18 descriptor=0 length=24 response=0x1100
+[VIRTIO] Control completion: avail_idx=19 used_idx=19 descriptor=0 length=24 response=0x1100
+[VIRTIO] Control completion: avail_idx=20 used_idx=20 descriptor=0 length=24 response=0x1100
+[VIRTIO] Control completion: avail_idx=21 used_idx=21 descriptor=0 length=24 response=0x1100
+[GPU-RESOURCES] Restored the persistent primary surface after process surface teardown.
+[VIRTIO] Control completion: avail_idx=22 used_idx=22 descriptor=0 length=24 response=0x1100
+[VIRTIO] Control completion: avail_idx=23 used_idx=23 descriptor=0 length=24 response=0x1100
+[GPU-RESOURCES] Destroyed surface id=2 owner=18446744073709497823
+[VIRTIO] Control completion: avail_idx=24 used_idx=24 descriptor=0 length=24 response=0x1100
+[VIRTIO] Control completion: avail_idx=25 used_idx=25 descriptor=0 length=24 response=0x1100
+[GPU-RESOURCES] Created process surface id=3 32x32 owner=18446744073709497823
+[VIRTIO] Control completion: avail_idx=26 used_idx=26 descriptor=0 length=24 response=0x1100
+[VIRTIO] Control completion: avail_idx=27 used_idx=27 descriptor=0 length=24 response=0x1100
+[GPU-RESOURCES] Destroyed surface id=3 owner=18446744073709497823
+[GPU-RESOURCES] PASS: Dynamic surface creation, backing pin, detach/unref, owner checks and reclamation verified.
+[VIRTIO] PASS: Control queue, GPU resource presentation, and CopperList Present completed.
+[VIRTIO] Common: BAR4 base=0xc000000000 offset=0x0 length=0x1000
+[VIRTIO] Notify: BAR4 base=0xc000000000 offset=0x3000 length=0x1000 multiplier=0x4
+[VIRTIO] ISR: BAR4 base=0xc000000000 offset=0x1000 length=0x1000
+[VIRTIO] Device: BAR4 base=0xc000000000 offset=0x2000 length=0x1000
+[VIRTIO] PASS: VirtIO-GPU capability discovery verified.
+[PCI] AHCI controller 8086:2922 at 00:1f.2 BAR5=0x81084000
+[AHCI] SATA disk on port 0: 1048576 sectors (512 MiB).
+[AHCI] PASS: Native SATA disk initialized.
+[GPT] PASS: Real disk EFI partition LBA 2048..1046527 (1044480 sectors).
+[UDF] SKIP: No Aera data partition found.
+[FAT32] PASS: Mounted volume; root cluster=2, clusters=130301, sectors=1044480.
+[FAT32] PASS: Read AERA.TXT; 24 bytes verified.
+[FAT32] PASS: Long filename read; 27 bytes verified.
+[FAT32] PASS: Directory listing returned the full long filename.
+[LINUX-VFS] PASS: Persistent FAT32 root mounted; filesystem ownership retained beyond boot probe.
+[PROCESS] PASS: Permanent process storage validated (20 pages).
+[VM] Demoted HHDM 1 GiB leaf at PA=0x00000000c0000000 into 512 equivalent 2 MiB leaves.
+[APIC] xAPIC enabled: LAPIC ID=0, IOAPIC version=0x170020, redirections=24
+[APIC] PIT IRQ0 routed: GSI 2 -> vector 0x20, destination LAPIC 0.
+[APIC] PASS: PIT IRQ0 routed through IOAPIC; LAPIC EOI active.
+[APIC-DIAG] After BSP init: ACTIVE=true, LAPIC_BASE=0xffffa10000000000
+[SMP-D24B-TRACE] AP entry point published: logical_id=1 APIC ID=1 entry=0xffffffff800013cc; waiting for lifecycle transition.
+[SMP-D24B-TRACE] AP wait poll=0 lifecycle=Some(Initializing) online_count=1 nx_committed=false extras_released=false extra_stages=[0, 3, 0, 0, 0, 0, 0, 0]
+[SMP-D25-TRACE] Early AP handoff published: logical_id=2 APIC ID=2 entry=0xffffffff800013cc; awaiting AERA stack before HHDM NX.
+[SMP-D25-TRACE] AP pre-bootstrapped: logical_id=2 APIC ID=2 stage=10 lifecycle=Initializing
+[SMP-D25-TRACE] Early AP handoff published: logical_id=3 APIC ID=3 entry=0xffffffff800013cc; awaiting AERA stack before HHDM NX.
+[SMP-D25-TRACE] AP pre-bootstrapped: logical_id=3 APIC ID=3 stage=10 lifecycle=Initializing
+[VM] .data HHDM alias verified writable and NX.
+[VM] .bss HHDM alias verified writable and NX.
+[VM-D24B] PASS: Global HHDM NX committed and BSP translations flushed.
+[SMP-D24B] HHDM NX commit complete; AP released for local TLB flush.
+[SMP-D24B] Confirmed online: logical_id=1 APIC ID=1 private idle stack active
+[SMP-D24B] PASS: exactly one AP admitted Online; additional APs are pre-bootstrapped on private guarded AERA stacks but remain Initializing; scheduler remains BSP-only.
+[APIC-DIAG] After SMP start: ACTIVE=true, LAPIC_BASE=0xffffa10000000000
+[SMP-D24B] PASS: BSP/AP lifecycle, distinct identities, private GDT/TSS/IDT and idle-stack audits, and online count verified.
+[APIC-DIAG] After SMP self-test: ACTIVE=true, LAPIC_BASE=0xffffa10000000000
+[PS2-KBD] PASS: 8042 configured, Set-1 translation enabled, MADT IRQ1 route installed at IDT vector 0x21; awaiting actual key-event verification.
+[PS2-MOUSE] PASS: auxiliary device configured, 3-byte packet mode enabled, MADT IRQ12 routed at IDT vector 0x2c.
+[TIMER] PIT configured at 100 Hz; IRQ0 delivered through IOAPIC vector 0x20.
+[SCHED] Ring-3 timer preemption enabled; kernel-worker CPL0 preemption enabled with guarded five-tick quantum.
+[BOOT] Exception and hardware IRQ handling are installed.
+[BOOT] Memory map discovery completed.
+[BOOT] Kernel foundation ready.
+[PCB-TRACE] CREATE slot=0 pid=1 pcb=0xffffffff80182d80 stack=0xffffffff80228cf0..0xffffffff80238cf0 manager=0xffffffff80182d80
+[PCB-TRACE] REAP begin slot=0 pid=1 pcb=0xffffffff80182d80 count=1
+[PCB-TRACE] REAP cleared slot=0 pid=1 count=0
+[PCB-TRACE] CREATE slot=0 pid=2 pcb=0xffffffff80182d80 stack=0xffffffff80228cf0..0xffffffff80238cf0 manager=0xffffffff80182d80
+[PCB-TRACE] CREATE slot=1 pid=3 pcb=0xffffffff801852c0 stack=0xffffffff80238cf0..0xffffffff80248cf0 manager=0xffffffff80182d80
+[PCB-TRACE] CREATE slot=2 pid=4 pcb=0xffffffff80187800 stack=0xffffffff80248cf0..0xffffffff80258cf0 manager=0xffffffff80182d80
+[PCB-TRACE] CREATE slot=3 pid=5 pcb=0xffffffff80189d40 stack=0xffffffff80258cf0..0xffffffff80268cf0 manager=0xffffffff80182d80
+[PCB-TRACE] CREATE slot=4 pid=6 pcb=0xffffffff8018c280 stack=0xffffffff80268cf0..0xffffffff80278cf0 manager=0xffffffff80182d80
+[PCB-TRACE] CREATE slot=5 pid=7 pcb=0xffffffff8018e7c0 stack=0xffffffff80278cf0..0xffffffff80288cf0 manager=0xffffffff80182d80
+[PCB-TRACE] CREATE slot=6 pid=8 pcb=0xffffffff80190d00 stack=0xffffffff80288cf0..0xffffffff80298cf0 manager=0xffffffff80182d80
+[PCB-TRACE] CREATE slot=7 pid=9 pcb=0xffffffff80193240 stack=0xffffffff80298cf0..0xffffffff802a8cf0 manager=0xffffffff80182d80
+[PCB-TRACE] REAP begin slot=0 pid=2 pcb=0xffffffff80182d80 count=8
+[PCB-TRACE] REAP cleared slot=0 pid=2 count=7
+[PCB-TRACE] CREATE slot=0 pid=10 pcb=0xffffffff80182d80 stack=0xffffffff80228cf0..0xffffffff80238cf0 manager=0xffffffff80182d80
+[PCB-TRACE] REAP begin slot=1 pid=3 pcb=0xffffffff801852c0 count=8
+[PCB-TRACE] REAP cleared slot=1 pid=3 count=7
+[PCB-TRACE] REAP begin slot=2 pid=4 pcb=0xffffffff80187800 count=7
+[PCB-TRACE] REAP cleared slot=2 pid=4 count=6
+[PCB-TRACE] REAP begin slot=3 pid=5 pcb=0xffffffff80189d40 count=6
+[PCB-TRACE] REAP cleared slot=3 pid=5 count=5
+[PCB-TRACE] REAP begin slot=4 pid=6 pcb=0xffffffff8018c280 count=5
+[PCB-TRACE] REAP cleared slot=4 pid=6 count=4
+[PCB-TRACE] REAP begin slot=5 pid=7 pcb=0xffffffff8018e7c0 count=4
+[PCB-TRACE] REAP cleared slot=5 pid=7 count=3
+[PCB-TRACE] REAP begin slot=6 pid=8 pcb=0xffffffff80190d00 count=3
+[PCB-TRACE] REAP cleared slot=6 pid=8 count=2
+[PCB-TRACE] REAP begin slot=7 pid=9 pcb=0xffffffff80193240 count=2
+[PCB-TRACE] REAP cleared slot=7 pid=9 count=1
+[PCB-TRACE] REAP begin slot=0 pid=10 pcb=0xffffffff80182d80 count=1
+[PCB-TRACE] REAP cleared slot=0 pid=10 count=0
+[PROCESS] PASS: All 8 PCB slots filled and ninth process rejected.
+[PROCESS] PASS: Blocked/terminated scheduling and repeated cleanup rejected.
+[PROCESS] PASS: PCB slot 0 reused with a new PID.
+[PROCESS] PASS: All stress-test address spaces destroyed and PCBs reaped.
+[PROCESS] PASS: First process created, validated, terminated and reaped.
+[SCHED] Idle sleep entries: 2, IRQ wakeups: 1
+[SCHED] PASS: Permanent no-runnable-process idle context and IRQ wakeup verified.
+[TIMER] PASS: Interrupt route delivered 3 PIT ticks during the Ring-0 probe.
+[SMP-D24D] PASS: 64 ordered BSP->AP requests and AP->BSP echo IPIs acknowledged exactly once per CPU; no unexpected deliveries; scheduler remains BSP-only.
+[SMP-D24E] PASS: AP stale translation was invalidated by the targeted BSP->AP TLB IPI; replacement frame observed; BSP-only scheduler retained.
+[SMP-D24F] PASS: 64 forced BSP/AP cross-core lock-contention rounds serialized; AP acquired the shared IRQ-save lock only after BSP release; exact protected updates and acknowledgements; BSP-only scheduler retained.
+[SMP-D24H] PASS: 64 forced BSP/AP ownership-pool contention rounds serialized; AP record allocation, frame readback and release completed exactly once; free-list count restored; BSP-only scheduler retained.
+[SMP-D24I] PASS: 64 forced BSP/AP physical-frame allocator contention rounds serialized; two-frame allocation, atomic batch release, exact LIFO reuse and available-frame count restoration verified; BSP-only scheduler retained.
+[SMP-D24J] PASS: 64 forced BSP/AP address-space lock-contention rounds serialized; AP inspected the real private user PTE only after BSP release; exact acknowledgements; BSP-only scheduler retained.
+[SMP-D24K] PASS: 64 AP-resident user-translation rounds; stale translation observed before targeted remote INVLPG; replacement observed before old-frame reclamation; exact PMM reuse; AP restored kernel CR3; BSP-only scheduler retained.
+[SMP-D24N] PASS: 64 asynchronous BSP->AP fixed IPIs arrived during callback execution with IF enabled; complete XSTATE matched byte-for-byte before/after interrupt; CPU-local scratch/restore selector, nesting depth, exact acknowledgements and BSP-only scheduling verified.
+[SMP-D24M] PASS: 64 consecutive AP Rust callbacks deliberately clobbered x87/SSE/MXCSR/policy-enabled AVX and the boundary restored/matched the complete 4096-byte entry XSTATE image; before/inside/after RSP, both idle-stack guards and exact wakeup/execution/completion counts verified; BSP-only scheduler retained.
+[SMP-D25-TRACE] Admit pre-bootstrapped APs: topology=4 BSP APIC ID=0 online_count=2
+[SMP-D25-TRACE] AP pre-bootstrapped: logical_id=2 APIC ID=2 stage=11 lifecycle=Initializing
+[SMP-D25-TRACE] AP pre-bootstrapped: logical_id=3 APIC ID=3 stage=11 lifecycle=Initializing
+[SMP-D25-TRACE] Online admission released for logical CPUs 2..3
+[SMP-D25-TRACE] AP online: logical_id=2 APIC ID=2 stage=12 online_count=4
+[SMP-D25-TRACE] AP online: logical_id=3 APIC ID=3 stage=12 online_count=4
+[SMP-D25-TRACE] All APs online; sending vector 0xFA to logical CPUs 1..3
+[SMP-D25-TRACE] Wake IPI sent: logical_id=1 APIC ID=1 vector=0xFA
+[SMP-D25-TRACE] Wake IPI sent: logical_id=2 APIC ID=2 vector=0xFA
+[SMP-D25-TRACE] Wake IPI sent: logical_id=3 APIC ID=3 vector=0xFA
+[SMP-D25-TRACE] All APs READY; releasing simultaneous workload barrier
+[SMP-D25] PASS: 3 APs received exactly one targeted wakeup IPI, reached private guarded idle stacks, rendezvoused before a shared release, and completed independent CPU-indexed arithmetic workloads with verified APIC identities, stack bounds, guard integrity and exact results; BSP-only scheduler retained.
+[SMP-NMI] PASS: targeted AP and BSP vector-2 NMIs entered on guarded IST2 stacks; AP resumed through IRETQ and acknowledged a subsequent fixed IPI; per-CPU entry counts and NMI stack canaries verified.
+[CPU] PASS: Per-CPU PIT tick mirror and bounded scheduler quantum accounting verified.
+[KTHREAD] PASS: Two independent 16 KiB stacks, saved callee context, cooperative yield/resume, thread return and safe reaping verified (4 bootstrap yields, 12 total switches).
+[KTHREAD] PASS: CPL0 timer preemption, deferred PreemptGuard handling, and per-thread x87/SSE/AVX preservation verified (14 timer switches, 4 deferred ticks).
+[KTHREAD] PASS: Sequence wait queues, lost/duplicate-wakeup protection, blocked-thread teardown rejection, and PIT deadline sleep/wakeup verified.
+[KSYNC] PASS: Sleeping mutex ownership, recursive-acquire rejection, contention handoff, semaphore blocking/wakeup, and bounded permit accounting verified.
+[KSYNC] PASS: Condition-variable sequence handoff, multiple waiters, notify-one/all, PIT timeout, notification-before-deadline, and mutex reacquisition verified.
+[KTHREAD] JOIN DIAG: worker 23 could not join target 21: Kernel thread already has a joiner
+[KTHREAD] PASS: Completion wait, single-joiner ownership, self-join rejection, stale-ID rejection, and post-join safe reaping verified.
+[SCHED-D26] BEGIN: entering per-CPU scheduler acceptance probe
+[SCHED-D26] PREFLIGHT-PASS: BSP and AP1-AP3 are Online
+[SCHED-D26] QUEUED: task 1 on CPU1
+[SCHED-D26] QUEUED: task 2 on CPU2
+[SCHED-D26] QUEUED: migratable task 3 initially on CPU2
+[SCHED-D26] MIGRATED: task 3 CPU2 -> CPU3
+[SCHED-D26] QUEUED: task 4 on CPU3
+[SCHED-D26] ACTIVE: queues published; issuing one scheduler IPI per AP
+[SCHED-D26] IPI-SENT: CPU1 ack pending
+[SCHED-D26] IPI-SENT: CPU2 ack pending
+[SCHED-D26] IPI-SENT: CPU3 ack pending
+[SCHED-D26] ACKED: all three AP scheduler IPIs acknowledged exactly once
+[SCHED-D26] PASS: three independent AP run queues drained; four callbacks executed on their CPU-owned guarded idle stacks; CPU affinity enforced; one queued task migrated from CPU2 to CPU3; pinned migration rejected; scheduler IPI acknowledgements exact; Ring-3 and legacy kernel-thread schedulers remain BSP-only.
+[SCHED-D27] BEGIN: multi-AP queue, migration and capacity stress
+[SCHED-D27] PASS: 16 balanced multi-AP waves; 417 callbacks completed; 48 cyclic queued migrations; three-AP concurrent rendezvous passed; exact per-AP wakeups and dispatch accounting; 32-entry AP queue and global table saturation rejected; queue drained and slot reuse recovered; CPU affinity, interrupt state, private idle stacks and guards verified.
+[COPPERLIST] PASS: Ring-3 graphics bytecode geometry and managed-surface ABI contract verified.
+[SYSCALL] PASS: User pointer range overflow, page-boundary and zero-length checks verified.
+
+========== AERA PREEMPTIVE SCHEDULER TEST ==========
+[RING3] Initial kernel stack: 0xffffffff80142c90
+[SCHED] Kernel IF is clear during setup; Ring-3 IRET enables IRQ preemption.
+[SCHED] Cooperative Yield, timer preemption, and dedicated idle dispatch enabled.
+[SCHED] Creating two independent Ring-3 processes.
+[PCB-TRACE] CREATE slot=0 pid=11 pcb=0xffffffff80182d80 stack=0xffffffff80228cf0..0xffffffff80238cf0 manager=0xffffffff80182d80
+[ELF] PASS: ELF64 loaded: 2 PT_LOAD segments, entry=0x400000, stack=0x801fd0.
+[ELF] PASS: Process PID 11 created from ELF image.
+[PCB-TRACE] CREATE slot=1 pid=12 pcb=0xffffffff801852c0 stack=0xffffffff80238cf0..0xffffffff80248cf0 manager=0xffffffff80182d80
+[LINUX-ABI] PASS: static ELF64 process PID 12 loaded for SYSCALL smoke test.
+[PCB-TRACE] CREATE slot=2 pid=13 pcb=0xffffffff80187800 stack=0xffffffff80248cf0..0xffffffff80258cf0 manager=0xffffffff80182d80
+[LINUX-ABI] PASS: L2-B execve parent PID 13 loaded.
+[PCB-TRACE] CREATE slot=3 pid=14 pcb=0xffffffff80189d40 stack=0xffffffff80258cf0..0xffffffff80268cf0 manager=0xffffffff80182d80
+[LINUX-ABI] PASS: L3-C persistent-VFS metadata process PID 14 loaded.
+[SCHED] Added no-peer yield and idle-sleep test to second process.
+[PCB-TRACE] CREATE slot=4 pid=15 pcb=0xffffffff8018c280 stack=0xffffffff80268cf0..0xffffffff80278cf0 manager=0xffffffff80182d80
+[PCB-TRACE] CREATE slot=5 pid=16 pcb=0xffffffff8018e7c0 stack=0xffffffff80278cf0..0xffffffff80288cf0 manager=0xffffffff80182d80
+[INPUT-BROKER] Created Ring-3 broker PID 16 with READ-only input capability.
+[PCB-TRACE] CREATE slot=6 pid=17 pcb=0xffffffff80190d00 stack=0xffffffff80288cf0..0xffffffff80298cf0 manager=0xffffffff80182d80
+[INPUT-CLIENT] Created Ring-3 input client PID 17 with no device capability.
+[PCB-TRACE] CREATE slot=7 pid=18 pcb=0xffffffff80193240 stack=0xffffffff80298cf0..0xffffffff802a8cf0 manager=0xffffffff80182d80
+[INPUT-CLIENT] Created Ring-3 input client PID 18 with no device capability.
+[INPUT-BROKER] D37-B2 subscriptions active: client PIDs 17 and 18; independent READ-only queues.
+[LINUX-ABI] L2-B execve test process PID 13 scheduled.
+[LINUX-ABI] L3-C persistent-VFS test process PID 14 scheduled.
+[PROCESS] Created PID 11, PID 15, input broker PID 16, and input client PIDs 17 and 18.
+[PROCESS] Each process has its own address space and kernel stack.
+[LINUX-ABI] L1 static Linux x86-64 test process PID 12 queued behind the native ABI regression process.
+[SYSCALL] Ring-3 ABI, timed sleep/idle wakeup, TheLevel, and CopperList checks enabled.
+[THELEVEL] Ring-3 resource baseline: 1 active kernel/system resource(s).
+[PROCESS] Entering PID 11 at 0x0000000000400000
+AERA Linux ABI L2-A: mmap/munmap/mprotect/brk/TLS PASS
+[LINUX-ABI] PASS: PID 12 invoked Linux exit; transferring to managed process cleanup.
+[SCHED-D51-TRACE] exit trampoline: pid=Some(12) rsp=0xffffffff80228aa0 rbp=0x0000000000000000 stack_top=0xffffffff80228ce0
+[SCHED] PID 12 accounting: ticks=0, dispatches=1, timer_preemptions=0
+[SCHED] PID 12 is a short-lived service process; scheduler benchmark acceptance is not required.
+[PCB-TRACE] REAP begin slot=1 pid=12 pcb=0xffffffff801852c0 count=8
+[PCB-TRACE] REAP cleared slot=1 pid=12 count=7
+[SCHED-D51-TRACE] process exit handoff: reaped_pid=12 next_pid=Some(13) frame=0xffffffff80258c40 user_rip=0x0000000000400000 cs=0x23 user_rsp=0x0000000000801fd0 rflags=0x202 kernel_stack_top=0xffffffff80258cf0
+[PROCESS] PID 12 exited and was reaped; scheduling next runnable context.
+[LINUX-ABI] FAIL: execve could not load /bin/no-such-aera-test: VFS executable path was not found.
+[LINUX-ABI] PASS: execve loaded 6144 bytes from persistent VFS path /L2BCHLD.ELF.
+[LINUX-ABI] PASS: execve replaced image for PID 13.
+AERA Linux ABI L2-B: failed-execve-preserved + image-replacement PASS
+[LINUX-ABI] PASS: D49 validated bounded DT_GNU_HASH bloom, bucket and chain metadata against DT_HASH symbols.
+[LINUX-ABI] PASS: D53 main-object lifecycle metadata validated (init=false, init_array=0, fini=false, fini_array=0); Ring-3 interpreter owns execution.
+[LINUX-ABI] PASS: D49 validated bounded DT_GNU_HASH bloom, bucket and chain metadata against DT_HASH symbols.
+[LINUX-ABI] PASS: D50 derived and validated bounded GNU-hash-only dynamic symbol count, bloom, buckets and chains.
+[LINUX-ABI] PASS: D53 dependency lifecycle order contains 2 unique object(s); Ring-3 constructor and finalizer dispatch are interpreter-owned.
+[LINUX-ABI] PASS: D53 dependency lifecycle metadata validated at 0x50000000 (init=false, init_array=0, fini=false, fini_array=0); execution remains in Ring-3 interpreter.
+[LINUX-ABI] PASS: D49 validated bounded DT_GNU_HASH bloom, bucket and chain metadata against DT_HASH symbols.
+[LINUX-ABI] PASS: D47 loaded dependency /AERALIB.SO at 0x50000000 (1 PT_LOAD segment(s)); graph node 1/2.
+[LINUX-ABI] PASS: D53 dependency lifecycle metadata validated at 0x51000000 (init=false, init_array=0, fini=false, fini_array=0); execution remains in Ring-3 interpreter.
+[LINUX-ABI] PASS: D50 derived and validated bounded GNU-hash-only dynamic symbol count, bloom, buckets and chains.
+[LINUX-ABI] PASS: D47 loaded dependency /AERASEC.SO at 0x51000000 (2 PT_LOAD segment(s)); graph node 2/2.
+[LINUX-ABI] PASS: D48 dependency graph resolved 2 unique object(s), 2 exported function(s); duplicate references coalesced and cycles rejected.
+[LINUX-ABI] PASS: D49 validated bounded DT_GNU_HASH bloom, bucket and chain metadata against DT_HASH symbols.
+[LINUX-ABI] PASS: D50 derived and validated bounded GNU-hash-only dynamic symbol count, bloom, buckets and chains.
+[LINUX-ABI] PASS: D48 applied 1 R_X86_64_RELATIVE and 2 GLOB_DAT/JUMP_SLOT relocation(s) inside dependency objects.
+[LINUX-ABI] PASS: D49 validated bounded DT_GNU_HASH bloom, bucket and chain metadata against DT_HASH symbols.
+[LINUX-ABI] PASS: D48 resolved 3 main-image symbol relocation(s) (GLOB_DAT/JUMP_SLOT) across the dependency graph.
+[LINUX-ABI] PASS: D53 runtime manifest published read-only at 0x7fffffffd000; dependency post-order objects=3, main appended=true; interpreter auxv tag=0x6fff0001.
+[LINUX-ABI] PASS: D53 interpreter lifecycle metadata validated (init=false, init_array=0, fini=false, fini_array=0).
+[LINUX-ABI] PASS: PT_DYNAMIC parsed; 1 R_X86_64_RELATIVE relocation(s) applied at bias 0x40000000.
+[LINUX-ABI] PASS: PT_INTERP /AERALD.SO loaded at 0x40000000; AT_ENTRY=0x401000 placed on initial stack.
+[LINUX-ABI] PASS: execve replaced image for PID 13.
+AERA D53 lifecycle manifest handoff PASS
+AERA D53 Ring-3 constructor dispatch PASS
+[D47] dependency function executed
+[D47] dependency function executed
+[D47] dependency function executed
+AERA Linux ABI L3-D50: GNU-hash-only dependency + D49 dual-hash regression + RELA PASS
+[LINUX-ABI] PASS: D53 main-object lifecycle metadata validated (init=false, init_array=1, fini=false, fini_array=0); Ring-3 interpreter owns execution.
+[LINUX-ABI] PASS: D53 dependency lifecycle order contains 1 unique object(s); Ring-3 constructor and finalizer dispatch are interpreter-owned.
+[LINUX-ABI] PASS: D53 dependency lifecycle metadata validated at 0x50000000 (init=true, init_array=1, fini=true, fini_array=1); execution remains in Ring-3 interpreter.
+[LINUX-ABI] PASS: D47 loaded dependency /AERAVERS.SO at 0x50000000 (2 PT_LOAD segment(s)); graph node 1/1.
+[LINUX-ABI] PASS: D48 dependency graph resolved 1 unique object(s), 2 exported function(s); duplicate references coalesced and cycles rejected.
+[LINUX-ABI] PASS: D48 applied 2 R_X86_64_RELATIVE and 0 GLOB_DAT/JUMP_SLOT relocation(s) inside dependency objects.
+[LINUX-ABI] PASS: D48 resolved 2 main-image symbol relocation(s) (GLOB_DAT/JUMP_SLOT) across the dependency graph.
+[LINUX-ABI] PASS: D53 runtime manifest published read-only at 0x7fffffffd000; dependency post-order objects=2, main appended=true; interpreter auxv tag=0x6fff0001.
+[LINUX-ABI] PASS: D53 interpreter lifecycle metadata validated (init=false, init_array=0, fini=false, fini_array=0).
+[LINUX-ABI] PASS: PT_DYNAMIC parsed; 1 R_X86_64_RELATIVE relocation(s) applied at bias 0x40000000.
+[LINUX-ABI] PASS: PT_INTERP /AERALD.SO loaded at 0x40000000; AT_ENTRY=0x401000 placed on initial stack.
+[LINUX-ABI] PASS: execve replaced image for PID 13.
+AERA D53 lifecycle manifest handoff PASS
+AERA D53 Ring-3 constructor dispatch PASS
+AERA D53 constructor order dependency->main PASS
+AERA Linux ABI D52: exact VER_1 + default VER_2 guest relocations PASS
+[LINUX-ABI] PASS: D53 main-object lifecycle metadata validated (init=false, init_array=0, fini=false, fini_array=0); Ring-3 interpreter owns execution.
+[LINUX-ABI] PASS: D53 dependency lifecycle order contains 1 unique object(s); Ring-3 constructor and finalizer dispatch are interpreter-owned.
+[LINUX-ABI] PASS: D53 dependency lifecycle metadata validated at 0x50000000 (init=true, init_array=1, fini=true, fini_array=1); execution remains in Ring-3 interpreter.
+[LINUX-ABI] PASS: D47 loaded dependency /AERAVERS.SO at 0x50000000 (2 PT_LOAD segment(s)); graph node 1/1.
+[LINUX-ABI] PASS: D48 dependency graph resolved 1 unique object(s), 2 exported function(s); duplicate references coalesced and cycles rejected.
+[LINUX-ABI] PASS: D48 applied 2 R_X86_64_RELATIVE and 0 GLOB_DAT/JUMP_SLOT relocation(s) inside dependency objects.
+[LINUX-ABI] PASS: D52 VER_MISSING exact-version relocation rejected; in-progress address space destroyed before execve returned.
+[LINUX-ABI] FAIL: execve could not load /D52BAD.ELF: D52 no dependency export satisfies the exact GNU symbol version.
+AERA Linux ABI L3-A: openat/read/close PASS
+AERA Linux ABI L3-B: write/fsync/lseek/dup PASS
+AERA Linux ABI L3-C: newfstatat/readlink PASS
+[LINUX-ABI] PASS: PID 14 invoked Linux exit; transferring to managed process cleanup.
+[SCHED-D51-TRACE] exit trampoline: pid=Some(14) rsp=0xffffffff80228aa0 rbp=0x0000000000000000 stack_top=0xffffffff80228ce0
+[SCHED] PID 14 accounting: ticks=2, dispatches=1, timer_preemptions=0
+[SCHED] PID 14 is a short-lived service process; scheduler benchmark acceptance is not required.
+[PCB-TRACE] REAP begin slot=3 pid=14 pcb=0xffffffff80189d40 count=7
+[PCB-TRACE] REAP cleared slot=3 pid=14 count=6
+[SCHED-D51-TRACE] process exit handoff: reaped_pid=14 next_pid=Some(15) frame=0xffffffff80278c40 user_rip=0x0000000000400000 cs=0x23 user_rsp=0x0000000000802000 rflags=0x202 kernel_stack_top=0xffffffff80278cf0
+[PROCESS] PID 14 exited and was reaped; scheduling next runnable context.
+AERA INPUT READY
+[SCHED-D51-TRACE] exit trampoline: pid=Some(16) rsp=0xffffffff80228aa0 rbp=0x0000000000000000 stack_top=0xffffffff80228ce0
+[SCHED] PID 16 accounting: ticks=0, dispatches=1, timer_preemptions=0
+[SCHED] PID 16 is a short-lived service process; scheduler benchmark acceptance is not required.
+[INPUT-LIFECYCLE] PID 16 teardown: client_subscriptions_removed=0, broker_subscriptions_removed=2
+[PCB-TRACE] REAP begin slot=5 pid=16 pcb=0xffffffff8018e7c0 count=6
+[PCB-TRACE] REAP cleared slot=5 pid=16 count=5
+[INPUT-LIFECYCLE] D51 initial broker PID 16 retired after its bounded first input poll; creating replacement generation.
+[PCB-TRACE] CREATE slot=1 pid=19 pcb=0xffffffff801852c0 stack=0xffffffff80238cf0..0xffffffff80248cf0 manager=0xffffffff80182d80
+[INPUT-BROKER] Created Ring-3 broker PID 19 with READ-only input capability.
+[INPUT-LIFECYCLE] Rebound client PID 17 to replacement broker 19 with READ-only authority.
+[INPUT-LIFECYCLE] Rebound client PID 18 to replacement broker 19 with READ-only authority.
+[INPUT-LIFECYCLE] PASS: Ring-3 broker replaced 16 -> 19; live clients rebound=2.
+[INPUT-LIFECYCLE] D51 rechecking shutdown gate after replacement broker publication.
+[INPUT-LIFECYCLE-TRACE] D51 shutdown gate: broker_pid=19 restarts=1 clients=2 process_count=6 current_pid=Some(17) first_ready=Some(11) services_only=false
+[SCHED-D51-TRACE] process exit handoff: reaped_pid=16 next_pid=Some(17) frame=0xffffffff80298c40 user_rip=0x0000000000400900 cs=0x23 user_rsp=0x0000000000802000 rflags=0x202 kernel_stack_top=0xffffffff80298cf0
+[PROCESS] PID 16 exited and was reaped; scheduling next runnable context.
+AERA INPUT READY
+AERA Linux ABI D52: VER_MISSING rejected; original Ring-3 image preserved PASS
+[LINUX-ABI] PASS: D53 main-object lifecycle metadata validated (init=false, init_array=1, fini=true, fini_array=1); Ring-3 interpreter owns execution.
+[LINUX-ABI] PASS: D53 dependency lifecycle order contains 1 unique object(s); Ring-3 constructor and finalizer dispatch are interpreter-owned.
+[LINUX-ABI] PASS: D53 dependency lifecycle metadata validated at 0x50000000 (init=true, init_array=1, fini=true, fini_array=1); execution remains in Ring-3 interpreter.
+[LINUX-ABI] PASS: D47 loaded dependency /AERAVERS.SO at 0x50000000 (2 PT_LOAD segment(s)); graph node 1/1.
+[LINUX-ABI] PASS: D48 dependency graph resolved 1 unique object(s), 2 exported function(s); duplicate references coalesced and cycles rejected.
+[LINUX-ABI] PASS: D48 applied 2 R_X86_64_RELATIVE and 0 GLOB_DAT/JUMP_SLOT relocation(s) inside dependency objects.
+[LINUX-ABI] PASS: D53 runtime manifest published read-only at 0x7fffffffd000; dependency post-order objects=2, main appended=true; interpreter auxv tag=0x6fff0001.
+[LINUX-ABI] PASS: D53 interpreter lifecycle metadata validated (init=false, init_array=0, fini=false, fini_array=0).
+[LINUX-ABI] PASS: PT_DYNAMIC parsed; 1 R_X86_64_RELATIVE relocation(s) applied at bias 0x40000000.
+[LINUX-ABI] PASS: PT_INTERP /AERALD.SO loaded at 0x40000000; AT_ENTRY=0x401000 placed on initial stack.
+[LINUX-ABI] PASS: execve replaced image for PID 13.
+AERA D53 lifecycle manifest handoff PASS
+AERA D53 Ring-3 constructor dispatch PASS
+AERA D53 constructor order dependency->main PASS
+AERA D53 finalizer fixture PT_DYNAMIC + PT_INTERP handoff PASS
+AERA D53 finalizer fixture main entry PASS
+[LINUX-ABI] D53 PID 13 exit redirected to Ring-3 finalizers (manifest=0x7fffffffd000, entry=0x40001400).
+AERA D53 finalizer order main->dependency PASS
+AERA D53 Ring-3 finalizer dispatch PASS
+[LINUX-ABI] PASS: PID 13 invoked Linux exit; transferring to managed process cleanup.
+[SCHED-D51-TRACE] exit trampoline: pid=Some(13) rsp=0xffffffff80228aa0 rbp=0x0000000000000000 stack_top=0xffffffff80228ce0
+[SCHED] PID 13 accounting: ticks=6, dispatches=2, timer_preemptions=1
+[SCHED] PID 13 is a short-lived service process; scheduler benchmark acceptance is not required.
+[PCB-TRACE] REAP begin slot=2 pid=13 pcb=0xffffffff80187800 count=6
+[PCB-TRACE] REAP cleared slot=2 pid=13 count=5
+[INPUT-LIFECYCLE-TRACE] D51 shutdown gate: broker_pid=19 restarts=1 clients=2 process_count=5 current_pid=Some(11) first_ready=Some(19) services_only=false
+[SCHED-D51-TRACE] process exit handoff: reaped_pid=13 next_pid=Some(11) frame=0xffffffff80238c40 user_rip=0x0000000000400016 cs=0x23 user_rsp=0x0000000000801fd0 rflags=0x10212 kernel_stack_top=0xffffffff80238cf0
+[PROCESS] PID 13 exited and was reaped; scheduling next runnable context.
+AERA INPUT CLIENT EVENT
+AERA INPUT CLIENT B EVT
+AERA INPUT CLIENT EVENT
+AERA INPUT CLIENT B EVT
+AERA INPUT CLIENT EVENT
+[SCHED-D51-TRACE] exit trampoline: pid=Some(17) rsp=0xffffffff80228aa0 rbp=0x0000000000000000 stack_top=0xffffffff80228ce0
+[SCHED] PID 17 accounting: ticks=1, dispatches=4, timer_preemptions=0
+[SCHED] PID 17 is a short-lived service process; scheduler benchmark acceptance is not required.
+[INPUT-LIFECYCLE] PID 17 teardown: client_subscriptions_removed=1, broker_subscriptions_removed=0
+[PCB-TRACE] REAP begin slot=6 pid=17 pcb=0xffffffff80190d00 count=5
+[PCB-TRACE] REAP cleared slot=6 pid=17 count=4
+[INPUT-LIFECYCLE] Client PID 17 retired from broker supervisor slot 0.
+[INPUT-LIFECYCLE-TRACE] D51 shutdown gate: broker_pid=19 restarts=1 clients=1 process_count=4 current_pid=Some(18) first_ready=Some(11) services_only=false
+[SCHED-D51-TRACE] process exit handoff: reaped_pid=17 next_pid=Some(18) frame=0xffffffff802a8c40 user_rip=0x000000000040091f cs=0x23 user_rsp=0x0000000000802000 rflags=0x246 kernel_stack_top=0xffffffff802a8cf0
+[PROCESS] PID 17 exited and was reaped; scheduling next runnable context.
+AERA INPUT CLIENT B EVT
+AERA INPUT CLIENT B EVT
+AERA INPUT CLIENT B EVT
+AERA INPUT CLIENT B EVT
+[SCHED-D51-TRACE] exit trampoline: pid=Some(18) rsp=0xffffffff80228aa0 rbp=0x0000000000000000 stack_top=0xffffffff80228ce0
+[SCHED] PID 18 accounting: ticks=0, dispatches=6, timer_preemptions=0
+[SCHED] PID 18 is a short-lived service process; scheduler benchmark acceptance is not required.
+[INPUT-LIFECYCLE] PID 18 teardown: client_subscriptions_removed=1, broker_subscriptions_removed=0
+[PCB-TRACE] REAP begin slot=7 pid=18 pcb=0xffffffff80193240 count=4
+[PCB-TRACE] REAP cleared slot=7 pid=18 count=3
+[INPUT-LIFECYCLE] Client PID 18 retired from broker supervisor slot 1.
+[INPUT-LIFECYCLE-TRACE] D51 shutdown gate: broker_pid=19 restarts=1 clients=0 process_count=3 current_pid=Some(11) first_ready=Some(19) services_only=false
+[INPUT-LIFECYCLE] D51 clients retired: both Ring-3 input client processes have been reaped.
+[INPUT-LIFECYCLE] D51 requested replacement-broker shutdown after the final client was reaped.
+[SCHED-D51-TRACE] process exit handoff: reaped_pid=18 next_pid=Some(11) frame=0xffffffff80238c40 user_rip=0x0000000000400016 cs=0x23 user_rsp=0x0000000000801fd0 rflags=0x10212 kernel_stack_top=0xffffffff80238cf0
+[PROCESS] PID 18 exited and was reaped; scheduling next runnable context.
+[SCHED-D51-TRACE] exit trampoline: pid=Some(19) rsp=0xffffffff80228aa0 rbp=0x0000000000000000 stack_top=0xffffffff80228ce0
+[SCHED] PID 19 accounting: ticks=0, dispatches=624, timer_preemptions=0
+[SCHED] PID 19 is a short-lived service process; scheduler benchmark acceptance is not required.
+[PCB-TRACE] REAP begin slot=1 pid=19 pcb=0xffffffff801852c0 count=3
+[PCB-TRACE] REAP cleared slot=1 pid=19 count=2
+[INPUT-LIFECYCLE-TRACE] D51 shutdown gate: broker_pid=19 restarts=1 clients=0 process_count=2 current_pid=Some(15) first_ready=Some(11) services_only=false
+[INPUT-LIFECYCLE] D51 PASS: replacement broker PID 19 observed shutdown after both clients retired; no service restart remains.
+[SCHED-D51-TRACE] process exit handoff: reaped_pid=19 next_pid=Some(15) frame=0xffffffff80278c40 user_rip=0x0000000000400029 cs=0x23 user_rsp=0x0000000000802000 rflags=0x10206 kernel_stack_top=0xffffffff80278cf0
+[PROCESS] PID 19 exited and was reaped; scheduling next runnable context.
+AERA ABI write OK
+CPU extended-state PASS
+[SCHED-D51-TRACE] exit trampoline: pid=Some(11) rsp=0xffffffff80228aa0 rbp=0x0000000000000000 stack_top=0xffffffff80228ce0
+[SCHED] PID 11 accounting: ticks=3344, dispatches=670, timer_preemptions=668
+[PCB-TRACE] REAP begin slot=0 pid=11 pcb=0xffffffff80182d80 count=2
+[PCB-TRACE] REAP cleared slot=0 pid=11 count=1
+[SCHED-D51-TRACE] process exit handoff: reaped_pid=11 next_pid=Some(15) frame=0xffffffff80278c40 user_rip=0x0000000000400029 cs=0x23 user_rsp=0x0000000000802000 rflags=0x10202 kernel_stack_top=0xffffffff80278cf0
+[PROCESS] PID 11 exited and was reaped; scheduling next runnable context.
+AERA ABI write OK
+CPU extended-state PASS
+[SCHED] PID 15 yielded with no other Ready process; continuing.
+[VIRTIO] Control completion: avail_idx=28 used_idx=28 descriptor=0 length=24 response=0x1100
+[VIRTIO] Control completion: avail_idx=29 used_idx=29 descriptor=0 length=24 response=0x1100
+[VIRTIO] Control completion: avail_idx=30 used_idx=30 descriptor=0 length=24 response=0x1100
+[VIRTIO] Control completion: avail_idx=31 used_idx=31 descriptor=0 length=24 response=0x1100
+[VIRTIO] Control completion: avail_idx=32 used_idx=32 descriptor=0 length=24 response=0x1100
+[VIRTIO] Control completion: avail_idx=33 used_idx=33 descriptor=0 length=24 response=0x1100
+[VIRTIO] Control completion: avail_idx=34 used_idx=34 descriptor=0 length=24 response=0x1100
+[VIRTIO] Control completion: avail_idx=35 used_idx=35 descriptor=0 length=24 response=0x1100
+[GPU-RESOURCES] Created process surface id=4 64x64 owner=15
+[GPU-SYSCALL] PASS: Ring-3 PID 15 created managed surface 12884901890 with backing 4294967300 (64x64).
+[VIRTIO] Control completion: avail_idx=36 used_idx=36 descriptor=0 length=24 response=0x1100
+[VIRTIO] Control completion: avail_idx=37 used_idx=37 descriptor=0 length=24 response=0x1100
+[VIRTIO] Control completion: avail_idx=38 used_idx=38 descriptor=0 length=24 response=0x1100
+[COPPERLIST] PASS: Ring-3 PresentSurface reached VirtIO-GPU and completed synchronously (PID 15, fence 6).
+[VIRTIO] Control completion: avail_idx=39 used_idx=39 descriptor=0 length=24 response=0x1100
+[VIRTIO] Control completion: avail_idx=40 used_idx=40 descriptor=0 length=24 response=0x1100
+[VIRTIO] Control completion: avail_idx=41 used_idx=41 descriptor=0 length=24 response=0x1100
+[VIRTIO] Control completion: avail_idx=42 used_idx=42 descriptor=0 length=24 response=0x1100
+[GPU-RESOURCES] Restored the persistent primary surface after process surface teardown.
+[VIRTIO] Control completion: avail_idx=43 used_idx=43 descriptor=0 length=24 response=0x1100
+[VIRTIO] Control completion: avail_idx=44 used_idx=44 descriptor=0 length=24 response=0x1100
+[GPU-RESOURCES] Destroyed surface id=4 owner=15
+[GPU-SYSCALL] PASS: Ring-3 PID 15 destroyed its managed GPU surface.
+[SCHED-D51-TRACE] exit trampoline: pid=Some(15) rsp=0xffffffff80228aa0 rbp=0x0000000000000000 stack_top=0xffffffff80228ce0
+[SCHED] PID 15 accounting: ticks=3359, dispatches=671, timer_preemptions=667
+[PCB-TRACE] REAP begin slot=4 pid=15 pcb=0xffffffff8018c280 count=1
+[PCB-TRACE] REAP cleared slot=4 pid=15 count=0
+[PROCESS] PASS: PID 15 address space destroyed and PCB reaped.
+[SCHED-D51] Drain snapshot: process_slots=0, current_pid=None, ready_process=false, broker_pid=0, registered_clients=0, broker_restarts=1, shutdown_requested=true
+[INPUT-LIFECYCLE] D51 PASS: broker and both clients exited and were reaped; all input subscriptions and broker generations are retired.
+[SCHED-D51] PASS: process table empty, no current or Ready process, input services drained; BSP may enter permanent idle.
+[THELEVEL] Ring-3 results: alloc=3, release=2, stale-reject=1, process_remaining=0, global_active=1, baseline=1
+[COPPERLIST] Ring-3 results: sync=1, submit=4, rejected=2
+[INPUT-IPC] Ring-3 delivery totals: delivered=14, dropped=0
+[SCHED] Timed sleep calls: 625, deadline wakeups: 625
+[SCHED] Idle sleep entries: 108, IRQ wakeups: 108
+[IPC-WAIT] Blocking receive parks: 9, endpoint wakeups: 9
+[IPC-WAIT] PASS: Ring-3 receiver parked on an empty endpoint, timer sender woke it, and syscall retry delivered the validated message.
+[TIMER] Delivered PIT ticks: 6814
+[SCHED] Timer-driven process switches: 1336
+[SCHED] Timer preemption failures: 0
+[CPU] Scheduler accounting: logical_id=0, ticks=6814, quantum_progress=0/5, preemptions=1336, failures=0
+[SCHED] Processes with timer service: 2 / 2
+[CPU] PASS: Per-CPU scheduler ticks, quantum state and preemption counters match the BSP scheduler totals.
+[THELEVEL] PASS: Ring-3 allocation, release, stale-handle rejection and process-exit cleanup verified.
+[SYSCALL] PASS: Two processes completed all syscall tests: (1317, 13, 2, 2, 2, 3, 2, 1)
+[IPC-SYSCALL] PASS: Ring-3 SendIpc/RecvIpc, kernel-stamped sender/receiver identity, empty-queue WouldBlock, and fault-safe copy-out verified.
+[COPPERLIST] PASS: Ring-3 staging-buffer ownership, malformed/foreign-owner rejection, Fill, overlapping Copy, Present, managed-surface create/PresentSurface/destroy, and synchronous fences verified.
+[SCHED] PASS: Timer-driven Ring-3 preemption and round-robin scheduling verified.
+[SCHED] PASS: Deadline-based Ring-3 sleep and timer wakeup verified.
+[SCHED] Idle accounting before permanent idle: entries=108, IRQ wakeups=108
+[SCHED] Entering permanent kernel idle context.
+[SCHED-D51] PASS: final BSP idle context received a hardware IRQ and resumed safely.

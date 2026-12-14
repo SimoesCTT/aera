@@ -1,0 +1,74 @@
+AERA OS Source-Available Licence 1.0
+
+Copyright (c) 2026 Americo Simoes
+
+This is a source-available licence. It is not an open-source licence
+because it contains the Linux-distribution restriction in section 3.
+
+1. Definitions
+
+"Software" means AERA OS, including the AERA kernel, FerriFirm firmware,
+Galvin package-management components, the Quantum/Retrocausal Engine, and
+associated source code and documentation distributed under this licence.
+
+"Linux Distribution" means an operating-system distribution based on the
+Linux kernel, including its official and community repositories, package
+archives, package managers, application stores, installation media, system
+images, spins, editions, derivatives, and projects acting on its behalf.
+Examples include Fedora, Debian, Ubuntu, Arch Linux, openSUSE, Gentoo, NixOS,
+Alpine Linux, and every other Linux distribution.
+
+2. Permission
+
+Subject to section 3, permission is granted, free of charge, to any person
+obtaining a copy of the Software to use, copy, modify, merge, publish,
+distribute, sublicense, and/or sell copies of the Software, provided that the
+copyright notice above and this licence are included in all copies or
+substantial portions of the Software.
+
+3. Linux-distribution restriction
+
+No permission is granted to include, package, bundle, distribute, offer, or
+otherwise make the Software, or a derivative work based on the Software,
+available as part of, through, or for a Linux Distribution without the prior
+written permission of the copyright holder.
+
+This restriction applies whether the Software is supplied in source or binary
+form and whether it is offered without charge or for payment.
+
+For clarity, this licence does not prohibit an individual from downloading,
+building, or using the Software on a Linux system for their own purposes. It
+also does not prohibit running third-party programs, including programs built
+for a Linux userspace ABI, on AERA OS. It prohibits Linux Distributions from
+packaging or redistributing AERA OS or derivative works based on it.
+
+4. Programs and generated output
+
+This licence applies to AERA OS itself. It does not impose restrictions on
+independent programs merely because they run on AERA OS, are packaged with
+Galvin, or were produced using AERA OS tools. Such programs remain subject to
+their own licences.
+
+5. Third-party components
+
+This licence does not change the licence of any third-party component
+included with or used by the Software. Third-party components, including
+bootloader and firmware binaries supplied for development or testing, remain
+subject to their respective licences and notices.
+
+6. Termination
+
+Permission under this licence terminates automatically if the recipient
+violates section 3. Termination does not affect rights already granted to
+persons who received the Software from that recipient in compliance with this
+licence.
+
+7. Disclaimer
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
