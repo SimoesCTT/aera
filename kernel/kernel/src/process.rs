@@ -145,8 +145,24 @@ fn reset_process_kernel_stack(slot: usize) {
 }
 
 const LINUX_FD_CAPACITY: usize = 16;
-const LINUX_FD_PATH_MAX: usize = 256;
+const LINUX_FD_PATH_MAX: usize = 512;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LinuxFdKind {
+    /// Implicit console descriptor (fds 0/1/2 at process creation, and
+    /// duplicates of them). No capability: console authority is not a
+    /// delegable file object in this slice.
+    Stdio,
+    File,
+    Directory,
+}
+
+/// One process descriptor-table entry. Entries created by dup/dup2/dup3/
+/// F_DUPFD share `object_id` with their source: that identity is the open
+/// file description, so offset, O_APPEND and O_NONBLOCK updates are applied
+/// to every entry with the same object_id. `cloexec` is per-descriptor and
+/// is never shared. Independent opens receive distinct object_ids and do
+/// not share offsets.
 #[derive(Clone, Copy)]
 struct LinuxFileDescriptor {
     path: [u8; LINUX_FD_PATH_MAX],
@@ -154,8 +170,14 @@ struct LinuxFileDescriptor {
     offset: u64,
     object_id: u64,
     capability: u64,
+    kind: LinuxFdKind,
+    access_mode: u64,
     readable: bool,
     writable: bool,
+    append: bool,
+    cloexec: bool,
+    nonblock: bool,
+    largefile: bool,
 }
 
 impl LinuxFileDescriptor {
@@ -166,14 +188,109 @@ impl LinuxFileDescriptor {
             offset: 0,
             object_id: 0,
             capability: 0,
+            kind: LinuxFdKind::Stdio,
+            access_mode: 0,
             readable: false,
             writable: false,
+            append: false,
+            cloexec: false,
+            nonblock: false,
+            largefile: false,
         }
     }
 
     fn path(&self) -> Result<&str, i64> {
         core::str::from_utf8(&self.path[..self.path_len as usize]).map_err(|_| -5)
     }
+
+    fn rights(&self) -> abi::CapRights {
+        let mut rights = abi::CapRights::empty();
+        if self.readable {
+            rights |= abi::CapRights::READ;
+        }
+        if self.writable {
+            rights |= abi::CapRights::WRITE;
+        }
+        rights
+    }
+
+    /// F_GETFL status flags for this open file description.
+    fn status_flags(&self) -> u64 {
+        let mut flags = self.access_mode;
+        if self.append {
+            flags |= aera_linux_abi::LINUX_O_APPEND;
+        }
+        if self.nonblock {
+            flags |= aera_linux_abi::LINUX_O_NONBLOCK;
+        }
+        if self.largefile {
+            flags |= aera_linux_abi::LINUX_O_LARGEFILE;
+        }
+        flags
+    }
+}
+
+fn next_linux_object_id() -> Option<u64> {
+    NEXT_LINUX_FILE_OBJECT_ID
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+            value.checked_add(1)
+        })
+        .ok()
+}
+
+/// Lowest free descriptor slot at or above `minimum`.
+fn linux_lowest_free_fd(
+    fds: &[Option<LinuxFileDescriptor>; LINUX_FD_CAPACITY],
+    minimum: usize,
+) -> Option<usize> {
+    (minimum..LINUX_FD_CAPACITY).find(|&index| fds[index].is_none())
+}
+
+/// Apply F_SETFL mutable status flags to every descriptor sharing the open
+/// file description (`object_id`); independent opens are untouched.
+fn linux_apply_status_flags(
+    fds: &mut [Option<LinuxFileDescriptor>; LINUX_FD_CAPACITY],
+    object_id: u64,
+    append: bool,
+    nonblock: bool,
+) {
+    for entry in fds.iter_mut().flatten() {
+        if entry.object_id == object_id {
+            entry.append = append;
+            entry.nonblock = nonblock;
+        }
+    }
+}
+
+/// Advance the shared offset of an open file description.
+fn linux_set_shared_offset(
+    fds: &mut [Option<LinuxFileDescriptor>; LINUX_FD_CAPACITY],
+    object_id: u64,
+    offset: u64,
+) {
+    for entry in fds.iter_mut().flatten() {
+        if entry.object_id == object_id {
+            entry.offset = offset;
+        }
+    }
+}
+
+/// Close every O_CLOEXEC descriptor for execve, returning the capability
+/// handles the caller must release. Non-CLOEXEC entries are preserved
+/// exactly, including offsets.
+fn linux_take_cloexec_capabilities(
+    fds: &mut [Option<LinuxFileDescriptor>; LINUX_FD_CAPACITY],
+) -> [Option<u64>; LINUX_FD_CAPACITY] {
+    let mut capabilities = [None; LINUX_FD_CAPACITY];
+    for (index, entry) in fds.iter_mut().enumerate() {
+        if entry.is_some_and(|descriptor| descriptor.cloexec) {
+            let descriptor = entry.take().expect("checked above");
+            if descriptor.kind != LinuxFdKind::Stdio {
+                capabilities[index] = Some(descriptor.capability);
+            }
+        }
+    }
+    capabilities
 }
 
 pub struct ProcessControlBlock {
@@ -290,6 +407,23 @@ impl ProcessControlBlock {
         entry: u64,
         user_stack: u64,
     ) -> Self {
+        // Fds 0/1/2 start as implicit console descriptors so dup2/fcntl/
+        // close/exec-CLOEXEC semantics apply to them uniformly. Each is its
+        // own open file description.
+        let mut linux_fds = [None; LINUX_FD_CAPACITY];
+        for (index, access_mode, readable, writable) in [
+            (0usize, aera_linux_abi::LINUX_O_RDONLY, true, false),
+            (1, aera_linux_abi::LINUX_O_WRONLY, false, true),
+            (2, aera_linux_abi::LINUX_O_WRONLY, false, true),
+        ] {
+            let mut descriptor = LinuxFileDescriptor::empty();
+            descriptor.kind = LinuxFdKind::Stdio;
+            descriptor.object_id = next_linux_object_id().unwrap_or(0);
+            descriptor.access_mode = access_mode;
+            descriptor.readable = readable;
+            descriptor.writable = writable;
+            linux_fds[index] = Some(descriptor);
+        }
         Self {
             pid,
             state: ProcessState::Ready,
@@ -306,7 +440,7 @@ impl ProcessControlBlock {
             linux_mmap_cursor: 0x1000_0000,
             linux_brk: 0x3000_0000,
             linux_fs_base: 0,
-            linux_fds: [None; LINUX_FD_CAPACITY],
+            linux_fds,
             linux_lifecycle_exit: LinuxLifecycleExit::EMPTY,
             address_space,
             kernel_stack_slot,
@@ -360,6 +494,10 @@ impl ProcessControlBlock {
         // capabilities; delegated descendants are invalidated by revoke_owner.
         crate::ipc::close_owner(self.pid)
             .map_err(|_| "Process teardown could not close owned IPC endpoints")?;
+        // Descriptor capabilities are revoked by revoke_owner below; clear
+        // the table first so a reused PCB slot can never observe stale
+        // descriptors from the terminated image.
+        self.linux_fds = [None; LINUX_FD_CAPACITY];
         let revoked = crate::capability::revoke_owner(self.pid);
         if revoked == 0 {
             return Err("Process teardown found no capability records to revoke");
@@ -378,6 +516,7 @@ fn linux_fs_errno(error: crate::vfs::FsError) -> i64 {
         FsError::IsDirectory => -21,                         // EISDIR
         FsError::ReadOnly => -30,                            // EROFS
         FsError::OutOfSpace => -28,                          // ENOSPC
+        FsError::FileTooLarge => -27,                        // EFBIG
         FsError::CorruptFilesystem | FsError::IoError => -5, // EIO
         FsError::Unsupported => -38,                         // ENOSYS
     }
@@ -622,6 +761,24 @@ impl ProcessManager {
         process.linux_brk = 0x3000_0000;
         process.linux_fs_base = 0;
         process.linux_lifecycle_exit = lifecycle_exit;
+        // execve closes O_CLOEXEC descriptors and releases their file
+        // capabilities; every other descriptor (including stdio and shared
+        // offsets) survives the image replacement.
+        let cloexec_capabilities = linux_take_cloexec_capabilities(&mut process.linux_fds);
+        for capability in cloexec_capabilities.into_iter().flatten() {
+            if crate::capability::release(
+                pid,
+                capability,
+                crate::capability::ObjectType::File,
+            )
+            .is_err()
+            {
+                crate::kprintln!(
+                    "[LINUX-ABI] WARN: execve could not release a CLOEXEC file capability for PID {}.",
+                    pid
+                );
+            }
+        }
         write_fs_base_msr(0);
         Ok(())
     }
@@ -634,113 +791,65 @@ impl ProcessManager {
         Ok(process.linux_lifecycle_exit.claim())
     }
 
-    /// Open an existing regular file on the persistent AERA root VFS.
-    /// L3-B supports O_RDONLY/O_WRONLY/O_RDWR; create/truncate
-    /// and directory-relative opens remain deliberately unsupported.
-    pub(crate) fn linux_openat_current(
-        &mut self,
-        dirfd: i64,
-        path: &str,
-        flags: u64,
-    ) -> Result<u64, i64> {
-        const AT_FDCWD: i64 = -100;
-        const O_RDONLY: u64 = 0;
-        const O_WRONLY: u64 = 1;
-        const O_RDWR: u64 = 2;
-        if dirfd != AT_FDCWD || flags > O_RDWR {
-            return Err(-38); // ENOSYS: unsupported open flags/dirfd
+    fn linux_descriptor(&self, pid: u64, index: usize) -> Option<LinuxFileDescriptor> {
+        if index >= LINUX_FD_CAPACITY {
+            return None;
         }
-        if path.is_empty() || path.len() >= LINUX_FD_PATH_MAX || path.as_bytes().contains(&0) {
-            return Err(-22);
-        }
-        if !crate::vfs::root_is_installed() {
-            return Err(-2);
-        }
-        let mut metadata = crate::vfs::Metadata {
-            kind: crate::vfs::NodeKind::File,
-            size: 0,
-            read_only: true,
-            inode: 0,
-            blocks_512: 0,
-        };
-        crate::vfs::root_stat(path, &mut metadata).map_err(linux_fs_errno)?;
-        if metadata.kind == crate::vfs::NodeKind::Directory {
-            return Err(-21);
-        }
-        let mode = flags & 3;
-        let readable = mode == O_RDONLY || mode == O_RDWR;
-        let writable = mode == O_WRONLY || mode == O_RDWR;
-        if writable && metadata.read_only {
-            return Err(-30);
-        }
-        let pid = self.current_pid.ok_or(-3i64)?;
-        let slot = self
-            .get(pid)
-            .and_then(|p| (3..LINUX_FD_CAPACITY).find(|&i| p.linux_fds[i].is_none()))
-            .ok_or(-24)?;
-        let object_id = NEXT_LINUX_FILE_OBJECT_ID
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| v.checked_add(1))
-            .map_err(|_| -24i64)?;
-        let mut rights = abi::CapRights::empty();
-        if readable {
-            rights |= abi::CapRights::READ;
-        }
-        if writable {
-            rights |= abi::CapRights::WRITE;
-        }
-        let capability = crate::capability::grant_object(
-            pid,
-            crate::capability::ObjectType::File,
-            object_id,
-            rights,
-        )
-        .map_err(|_| -24i64)?;
-        let mut descriptor = LinuxFileDescriptor::empty();
-        descriptor.path[..path.len()].copy_from_slice(path.as_bytes());
-        descriptor.path_len = path.len() as u16;
-        descriptor.object_id = object_id;
-        descriptor.capability = capability;
-        descriptor.readable = readable;
-        descriptor.writable = writable;
-        descriptor.offset = 0;
-        self.get_mut(pid).ok_or(-3i64)?.linux_fds[slot] = Some(descriptor);
-        Ok(slot as u64)
+        self.get(pid).and_then(|process| process.linux_fds[index])
     }
 
-    /// Linux newfstatat for the persistent root. The current cwd is the VFS root;
-    /// directory descriptors and empty-path lookup are deliberately not implemented.
-    pub(crate) fn linux_newfstatat_current(
-        &mut self,
+    fn validate_linux_descriptor(
+        pid: u64,
+        descriptor: &LinuxFileDescriptor,
+        rights: abi::CapRights,
+    ) -> bool {
+        descriptor.kind == LinuxFdKind::Stdio
+            || crate::capability::validate(
+                pid,
+                descriptor.capability,
+                crate::capability::ObjectType::File,
+                descriptor.object_id,
+                rights,
+            )
+    }
+
+    /// Resolve `path` against `dirfd` into `out`. Absolute paths ignore the
+    /// dirfd entirely (even an invalid one), AT_FDCWD is the VFS root (the
+    /// only cwd in this slice), a directory descriptor supplies the base,
+    /// a file/stdio descriptor is ENOTDIR, and anything else is EBADF.
+    fn resolve_linux_path(
+        &self,
+        pid: u64,
         dirfd: i64,
         path: &str,
-        flags: u64,
+        out: &mut [u8; LINUX_FD_PATH_MAX],
+    ) -> Result<usize, i64> {
+        if path.starts_with('/') {
+            if path.len() > out.len() {
+                return Err(-36); // ENAMETOOLONG
+            }
+            out[..path.len()].copy_from_slice(path.as_bytes());
+            return Ok(path.len());
+        }
+        if dirfd == aera_linux_abi::LINUX_AT_FDCWD as i64 {
+            return aera_linux_abi::join_dir_path("/", path, out)
+                .map_err(|errno| -(errno as i64));
+        }
+        let index = usize::try_from(dirfd).map_err(|_| -9i64)?;
+        let descriptor = self.linux_descriptor(pid, index).ok_or(-9i64)?; // EBADF
+        if descriptor.kind != LinuxFdKind::Directory {
+            return Err(-20); // ENOTDIR
+        }
+        if !Self::validate_linux_descriptor(pid, &descriptor, abi::CapRights::READ) {
+            return Err(-9);
+        }
+        let base = descriptor.path()?;
+        aera_linux_abi::join_dir_path(base, path, out).map_err(|errno| -(errno as i64))
+    }
+
+    fn linux_stat_metadata(
+        metadata: &crate::vfs::Metadata,
     ) -> Result<aera_linux_abi::LinuxStat, i64> {
-        const AT_FDCWD: i64 = -100;
-        let pid = self.current_pid.ok_or(-3i64)?;
-        if dirfd != AT_FDCWD {
-            let descriptor_is_open = usize::try_from(dirfd).ok().is_some_and(|index| {
-                index < 3
-                    || index < LINUX_FD_CAPACITY
-                        && self
-                            .get(pid)
-                            .is_some_and(|process| process.linux_fds[index].is_some())
-            });
-            return Err(if descriptor_is_open { -20 } else { -9 }); // ENOTDIR / EBADF
-        }
-        if flags & !aera_linux_abi::LINUX_AT_SYMLINK_NOFOLLOW != 0 {
-            return Err(-22);
-        }
-        if path.is_empty() || path.len() >= LINUX_FD_PATH_MAX || path.as_bytes().contains(&0) {
-            return Err(-22);
-        }
-        let mut metadata = crate::vfs::Metadata {
-            kind: crate::vfs::NodeKind::File,
-            size: 0,
-            read_only: false,
-            inode: 0,
-            blocks_512: 0,
-        };
-        crate::vfs::root_stat(path, &mut metadata).map_err(linux_fs_errno)?;
         let (kind_bits, permissions, links) = match metadata.kind {
             crate::vfs::NodeKind::File => (
                 aera_linux_abi::LINUX_S_IFREG,
@@ -749,7 +858,6 @@ impl ProcessManager {
             ),
             crate::vfs::NodeKind::Directory => (aera_linux_abi::LINUX_S_IFDIR, 0o555, 2),
         };
-        let blocks = metadata.blocks_512;
         Ok(aera_linux_abi::LinuxStat {
             st_dev: 1,
             st_ino: metadata.inode,
@@ -761,7 +869,7 @@ impl ProcessManager {
             st_rdev: 0,
             st_size: i64::try_from(metadata.size).map_err(|_| -75i64)?,
             st_blksize: 512,
-            st_blocks: i64::try_from(blocks).map_err(|_| -75i64)?,
+            st_blocks: i64::try_from(metadata.blocks_512).map_err(|_| -75i64)?,
             st_atime: 0,
             st_atime_nsec: 0,
             st_mtime: 0,
@@ -772,11 +880,205 @@ impl ProcessManager {
         })
     }
 
+    fn linux_stat_path(path: &str) -> Result<aera_linux_abi::LinuxStat, i64> {
+        let mut metadata = crate::vfs::Metadata {
+            kind: crate::vfs::NodeKind::File,
+            size: 0,
+            read_only: false,
+            inode: 0,
+            blocks_512: 0,
+        };
+        crate::vfs::root_stat(path, &mut metadata).map_err(linux_fs_errno)?;
+        Self::linux_stat_metadata(&metadata)
+    }
+
+    /// Character-device stat for the implicit console descriptors.
+    fn linux_stdio_stat(descriptor: &LinuxFileDescriptor) -> aera_linux_abi::LinuxStat {
+        aera_linux_abi::LinuxStat {
+            st_dev: 1,
+            st_ino: descriptor.object_id,
+            st_nlink: 1,
+            st_mode: aera_linux_abi::LINUX_S_IFCHR | 0o666,
+            st_uid: 0,
+            st_gid: 0,
+            __pad0: 0,
+            // makedev(5, 1): /dev/console.
+            st_rdev: (5 << 8) | 1,
+            st_size: 0,
+            st_blksize: 4096,
+            st_blocks: 0,
+            st_atime: 0,
+            st_atime_nsec: 0,
+            st_mtime: 0,
+            st_mtime_nsec: 0,
+            st_ctime: 0,
+            st_ctime_nsec: 0,
+            __reserved: [0; 3],
+        }
+    }
+
+    /// Open an existing file or directory on the persistent AERA root VFS.
+    /// D57 supports access mode plus O_APPEND/O_CLOEXEC/O_NONBLOCK/
+    /// O_DIRECTORY/O_LARGEFILE and directory-relative lookup; creation,
+    /// truncation and other mutation flags are rejected with EINVAL (see
+    /// `aera_linux_abi::parse_open_flags`). Directories are read-only:
+    /// a writable access mode on a directory is EISDIR, O_DIRECTORY on a
+    /// regular file is ENOTDIR.
+    pub(crate) fn linux_openat_current(
+        &mut self,
+        dirfd: i64,
+        path: &str,
+        flags: u64,
+    ) -> Result<u64, i64> {
+        let flags =
+            aera_linux_abi::parse_open_flags(flags).map_err(|errno| -(errno as i64))?;
+        if path.is_empty() {
+            return Err(-2); // ENOENT
+        }
+        if path.len() > LINUX_FD_PATH_MAX {
+            return Err(-36); // ENAMETOOLONG
+        }
+        if path.as_bytes().contains(&0) {
+            return Err(-22);
+        }
+        let pid = self.current_pid.ok_or(-3i64)?;
+        let mut resolved = [0u8; LINUX_FD_PATH_MAX];
+        let resolved_len = self.resolve_linux_path(pid, dirfd, path, &mut resolved)?;
+        let resolved_path =
+            core::str::from_utf8(&resolved[..resolved_len]).map_err(|_| -22i64)?;
+        if !crate::vfs::root_is_installed() {
+            return Err(-2);
+        }
+        let mut metadata = crate::vfs::Metadata {
+            kind: crate::vfs::NodeKind::File,
+            size: 0,
+            read_only: true,
+            inode: 0,
+            blocks_512: 0,
+        };
+        crate::vfs::root_stat(resolved_path, &mut metadata).map_err(linux_fs_errno)?;
+        let kind = match metadata.kind {
+            crate::vfs::NodeKind::Directory => {
+                if flags.writable() {
+                    return Err(-21); // EISDIR
+                }
+                LinuxFdKind::Directory
+            }
+            crate::vfs::NodeKind::File => {
+                if flags.directory {
+                    return Err(-20); // ENOTDIR
+                }
+                LinuxFdKind::File
+            }
+        };
+        if flags.writable() && metadata.read_only {
+            return Err(-30); // EROFS
+        }
+        let slot = self
+            .get(pid)
+            .and_then(|process| linux_lowest_free_fd(&process.linux_fds, 0))
+            .ok_or(-24i64)?; // EMFILE
+        let object_id = next_linux_object_id().ok_or(-24i64)?;
+        let mut descriptor = LinuxFileDescriptor::empty();
+        descriptor.path[..resolved_len].copy_from_slice(&resolved[..resolved_len]);
+        descriptor.path_len = resolved_len as u16;
+        descriptor.object_id = object_id;
+        descriptor.kind = kind;
+        descriptor.access_mode = flags.access_mode;
+        descriptor.readable = flags.readable();
+        descriptor.writable = flags.writable();
+        descriptor.append = flags.append;
+        descriptor.cloexec = flags.cloexec;
+        descriptor.nonblock = flags.nonblock;
+        descriptor.largefile = flags.largefile;
+        descriptor.offset = 0;
+        descriptor.capability = crate::capability::grant_object(
+            pid,
+            crate::capability::ObjectType::File,
+            object_id,
+            descriptor.rights(),
+        )
+        .map_err(|_| -24i64)?;
+        self.get_mut(pid).ok_or(-3i64)?.linux_fds[slot] = Some(descriptor);
+        Ok(slot as u64)
+    }
+
+    /// Linux newfstatat for the persistent root. Relative paths resolve
+    /// against AT_FDCWD (the VFS root cwd) or a directory descriptor;
+    /// absolute paths ignore dirfd. AT_EMPTY_PATH stats the dirfd itself
+    /// (AT_FDCWD stats the root); an empty path without it is ENOENT.
+    /// FAT32 has no symlinks, so AT_SYMLINK_NOFOLLOW is accepted and has
+    /// no effect on the returned metadata.
+    pub(crate) fn linux_newfstatat_current(
+        &mut self,
+        dirfd: i64,
+        path: &str,
+        flags: u64,
+    ) -> Result<aera_linux_abi::LinuxStat, i64> {
+        let allowed =
+            aera_linux_abi::LINUX_AT_SYMLINK_NOFOLLOW | aera_linux_abi::LINUX_AT_EMPTY_PATH;
+        if flags & !allowed != 0 {
+            return Err(-22);
+        }
+        let pid = self.current_pid.ok_or(-3i64)?;
+        if path.is_empty() {
+            if flags & aera_linux_abi::LINUX_AT_EMPTY_PATH == 0 {
+                return Err(-2); // ENOENT
+            }
+            if dirfd == aera_linux_abi::LINUX_AT_FDCWD as i64 {
+                return Self::linux_stat_path("/");
+            }
+            let index = usize::try_from(dirfd).map_err(|_| -9i64)?;
+            let descriptor = self.linux_descriptor(pid, index).ok_or(-9i64)?;
+            if descriptor.kind == LinuxFdKind::Stdio {
+                return Ok(Self::linux_stdio_stat(&descriptor));
+            }
+            if !Self::validate_linux_descriptor(pid, &descriptor, descriptor.rights()) {
+                return Err(-9);
+            }
+            return Self::linux_stat_path(descriptor.path()?);
+        }
+        if path.len() > LINUX_FD_PATH_MAX {
+            return Err(-36);
+        }
+        if path.as_bytes().contains(&0) {
+            return Err(-22);
+        }
+        let mut resolved = [0u8; LINUX_FD_PATH_MAX];
+        let resolved_len = self.resolve_linux_path(pid, dirfd, path, &mut resolved)?;
+        let resolved_path =
+            core::str::from_utf8(&resolved[..resolved_len]).map_err(|_| -22i64)?;
+        Self::linux_stat_path(resolved_path)
+    }
+
+    /// Linux fstat for file, directory and console descriptors.
+    pub(crate) fn linux_fstat_current(
+        &mut self,
+        fd: u64,
+    ) -> Result<aera_linux_abi::LinuxStat, i64> {
+        let index = usize::try_from(fd).map_err(|_| -9i64)?;
+        let pid = self.current_pid.ok_or(-3i64)?;
+        let descriptor = self.linux_descriptor(pid, index).ok_or(-9i64)?;
+        if descriptor.kind == LinuxFdKind::Stdio {
+            return Ok(Self::linux_stdio_stat(&descriptor));
+        }
+        if !Self::validate_linux_descriptor(pid, &descriptor, descriptor.rights()) {
+            return Err(-9);
+        }
+        Self::linux_stat_path(descriptor.path()?)
+    }
+
     /// FAT32 has no native symlink object in this VFS slice. Resolve the path
     /// first so missing paths retain ENOENT; existing ordinary nodes return EINVAL.
     pub(crate) fn linux_readlink_current(&mut self, path: &str) -> Result<(), i64> {
         self.current_pid.ok_or(-3i64)?;
-        if path.is_empty() || path.len() >= LINUX_FD_PATH_MAX || path.as_bytes().contains(&0) {
+        if path.is_empty() {
+            return Err(-2); // ENOENT
+        }
+        if path.len() > LINUX_FD_PATH_MAX {
+            return Err(-36);
+        }
+        if path.as_bytes().contains(&0) {
             return Err(-22);
         }
         let mut metadata = crate::vfs::Metadata {
@@ -790,24 +1092,95 @@ impl ProcessManager {
         Err(-22) // EINVAL: existing FAT32 node is not a symbolic link
     }
 
-    pub(crate) fn linux_read_current(&mut self, fd: u64, buffer: &mut [u8]) -> Result<usize, i64> {
+    /// getdents64: fill `buffer` with linux_dirent64 records starting at
+    /// the descriptor's directory cookie (visible entry index). The shared
+    /// offset advances only past records actually returned (plus any
+    /// unrepresentable entries skipped). EINVAL when the first record
+    /// cannot fit; 0 at end of directory.
+    pub(crate) fn linux_getdents64_current(
+        &mut self,
+        fd: u64,
+        buffer: &mut [u8],
+    ) -> Result<usize, i64> {
         let index = usize::try_from(fd).map_err(|_| -9i64)?;
-        if index < 3 || index >= LINUX_FD_CAPACITY {
+        let pid = self.current_pid.ok_or(-3i64)?;
+        let descriptor = self.linux_descriptor(pid, index).ok_or(-9i64)?;
+        if descriptor.kind != LinuxFdKind::Directory {
+            return Err(-20); // ENOTDIR
+        }
+        if !descriptor.readable
+            || !Self::validate_linux_descriptor(pid, &descriptor, abi::CapRights::READ)
+        {
             return Err(-9);
         }
+        let mut entry_index = u32::try_from(descriptor.offset).map_err(|_| -22i64)?;
+        let path = descriptor.path()?;
+        let mut written = 0usize;
+        loop {
+            let mut entry = crate::vfs::DirectoryEntry::empty();
+            match crate::vfs::root_read_dir(path, entry_index, &mut entry) {
+                Ok(true) => {}
+                Ok(false) => break, // end of directory
+                Err(error) => {
+                    if written != 0 {
+                        break;
+                    }
+                    return Err(linux_fs_errno(error));
+                }
+            }
+            let name = entry.name();
+            if name.is_empty() || name.contains(&0) || name.contains(&b'/') {
+                // Unrepresentable name (e.g. non-ASCII short name): consume
+                // the cookie so iteration still makes progress.
+                entry_index = entry_index.checked_add(1).ok_or(-22i64)?;
+                continue;
+            }
+            let d_type = match entry.kind {
+                crate::vfs::NodeKind::Directory => aera_linux_abi::LINUX_DT_DIR,
+                crate::vfs::NodeKind::File => aera_linux_abi::LINUX_DT_REG,
+            };
+            let cookie = entry_index as i64 + 1;
+            match aera_linux_abi::encode_dirent64(
+                &mut buffer[written..],
+                entry.inode,
+                cookie,
+                d_type,
+                name,
+            ) {
+                Some(record_len) => {
+                    written += record_len;
+                    entry_index = entry_index.checked_add(1).ok_or(-22i64)?;
+                    if written >= buffer.len() {
+                        break;
+                    }
+                }
+                None => {
+                    if written == 0 {
+                        return Err(-22); // EINVAL: first record cannot fit
+                    }
+                    break;
+                }
+            }
+        }
+        let process = self.get_mut(pid).ok_or(-3i64)?;
+        linux_set_shared_offset(&mut process.linux_fds, descriptor.object_id, entry_index as u64);
+        Ok(written)
+    }
+
+    pub(crate) fn linux_read_current(&mut self, fd: u64, buffer: &mut [u8]) -> Result<usize, i64> {
+        let index = usize::try_from(fd).map_err(|_| -9i64)?;
         let pid = self.current_pid.ok_or(-3i64)?;
-        let descriptor = self
-            .get(pid)
-            .and_then(|p| p.linux_fds[index])
-            .ok_or(-9i64)?;
+        let descriptor = self.linux_descriptor(pid, index).ok_or(-9i64)?;
+        if descriptor.kind == LinuxFdKind::Directory {
+            return Err(-21); // EISDIR: use getdents64
+        }
+        if descriptor.kind == LinuxFdKind::Stdio {
+            // No stdin source exists yet; console reads stay EBADF as in
+            // D53-D55 rather than fabricating input or EOF.
+            return Err(-9);
+        }
         if !descriptor.readable
-            || !crate::capability::validate(
-                pid,
-                descriptor.capability,
-                crate::capability::ObjectType::File,
-                descriptor.object_id,
-                abi::CapRights::READ,
-            )
+            || !Self::validate_linux_descriptor(pid, &descriptor, abi::CapRights::READ)
         {
             return Err(-9);
         }
@@ -815,46 +1188,64 @@ impl ProcessManager {
             .map_err(linux_fs_errno)?;
         let next = descriptor.offset.checked_add(count as u64).ok_or(-5i64)?;
         let process = self.get_mut(pid).ok_or(-3i64)?;
-        for entry in process.linux_fds.iter_mut().flatten() {
-            if entry.object_id == descriptor.object_id {
-                entry.offset = next;
-            }
-        }
+        linux_set_shared_offset(&mut process.linux_fds, descriptor.object_id, next);
         Ok(count)
     }
 
     pub(crate) fn linux_write_current(&mut self, fd: u64, buffer: &[u8]) -> Result<usize, i64> {
         let index = usize::try_from(fd).map_err(|_| -9i64)?;
-        if index < 3 || index >= LINUX_FD_CAPACITY {
+        let pid = self.current_pid.ok_or(-3i64)?;
+        let descriptor = self.linux_descriptor(pid, index).ok_or(-9i64)?;
+        if descriptor.kind == LinuxFdKind::Directory {
+            return Err(-21); // EISDIR
+        }
+        if descriptor.kind == LinuxFdKind::Stdio {
+            // Writable console descriptors are intercepted by the syscall
+            // dispatcher (serial write); reaching here means stdin or a
+            // closed/replaced console slot.
             return Err(-9);
         }
-        let pid = self.current_pid.ok_or(-3i64)?;
-        let descriptor = self
-            .get(pid)
-            .and_then(|p| p.linux_fds[index])
-            .ok_or(-9i64)?;
         if !descriptor.writable
-            || !crate::capability::validate(
-                pid,
-                descriptor.capability,
-                crate::capability::ObjectType::File,
-                descriptor.object_id,
-                abi::CapRights::WRITE,
-            )
+            || !Self::validate_linux_descriptor(pid, &descriptor, abi::CapRights::WRITE)
         {
             return Err(-9);
         }
         let path = descriptor.path()?;
-        let offset = descriptor.offset;
+        // O_APPEND positions at the current EOF before every write; the
+        // D58 FAT32 writer allocates clusters and extends the file.
+        let offset = if descriptor.append {
+            let mut metadata = crate::vfs::Metadata {
+                kind: crate::vfs::NodeKind::File,
+                size: 0,
+                read_only: false,
+                inode: 0,
+                blocks_512: 0,
+            };
+            crate::vfs::root_stat(path, &mut metadata).map_err(linux_fs_errno)?;
+            metadata.size
+        } else {
+            descriptor.offset
+        };
         let count = crate::vfs::root_write(path, offset, buffer).map_err(linux_fs_errno)?;
         let next = offset.checked_add(count as u64).ok_or(-5i64)?;
         let process = self.get_mut(pid).ok_or(-3i64)?;
-        for entry in process.linux_fds.iter_mut().flatten() {
-            if entry.object_id == descriptor.object_id {
-                entry.offset = next;
-            }
-        }
+        linux_set_shared_offset(&mut process.linux_fds, descriptor.object_id, next);
         Ok(count)
+    }
+
+    /// True when `fd` is a writable console descriptor whose writes belong
+    /// on the serial console (including duplicates of stdout/stderr).
+    pub(crate) fn linux_fd_is_console_write_current(&mut self, fd: u64) -> bool {
+        let Ok(index) = usize::try_from(fd) else {
+            return false;
+        };
+        let Some(pid) = self.current_pid else {
+            return false;
+        };
+        self.linux_descriptor(pid, index)
+            .is_some_and(|descriptor| {
+                descriptor.kind == LinuxFdKind::Stdio && descriptor.writable
+            })
     }
 
     pub(crate) fn linux_lseek_current(
@@ -864,148 +1255,226 @@ impl ProcessManager {
         whence: u64,
     ) -> Result<u64, i64> {
         let index = usize::try_from(fd).map_err(|_| -9i64)?;
-        if index < 3 || index >= LINUX_FD_CAPACITY {
-            return Err(-9);
-        }
         let pid = self.current_pid.ok_or(-3i64)?;
-        let descriptor = self
-            .get(pid)
-            .and_then(|p| p.linux_fds[index])
-            .ok_or(-9i64)?;
-        if !crate::capability::validate(
-            pid,
-            descriptor.capability,
-            crate::capability::ObjectType::File,
-            descriptor.object_id,
-            {
-                let mut r = abi::CapRights::empty();
-                if descriptor.readable {
-                    r |= abi::CapRights::READ;
-                }
-                if descriptor.writable {
-                    r |= abi::CapRights::WRITE;
-                }
-                r
-            },
-        ) {
+        let descriptor = self.linux_descriptor(pid, index).ok_or(-9i64)?;
+        if descriptor.kind == LinuxFdKind::Stdio {
+            return Err(-29); // ESPIPE: console descriptors are not seekable
+        }
+        if !Self::validate_linux_descriptor(pid, &descriptor, descriptor.rights()) {
             return Err(-9);
         }
         let base = match whence {
-            0 => 0i128,
-            1 => descriptor.offset as i128,
-            2 => {
-                let mut m = crate::vfs::Metadata {
+            aera_linux_abi::LINUX_SEEK_SET => 0i128,
+            aera_linux_abi::LINUX_SEEK_CUR => descriptor.offset as i128,
+            aera_linux_abi::LINUX_SEEK_END => {
+                if descriptor.kind == LinuxFdKind::Directory {
+                    // Directory cookies are entry indexes; SEEK_END has no
+                    // defined cookie. Rewind with SEEK_SET 0 or position
+                    // with a d_off cookie via SEEK_SET.
+                    return Err(-22);
+                }
+                let mut metadata = crate::vfs::Metadata {
                     kind: crate::vfs::NodeKind::File,
                     size: 0,
                     read_only: false,
                     inode: 0,
                     blocks_512: 0,
                 };
-                crate::vfs::root_stat(descriptor.path()?, &mut m).map_err(linux_fs_errno)?;
-                m.size as i128
+                crate::vfs::root_stat(descriptor.path()?, &mut metadata)
+                    .map_err(linux_fs_errno)?;
+                metadata.size as i128
             }
             _ => return Err(-22),
         };
         let target = base + offset as i128;
-        if target < 0 || target > u64::MAX as i128 {
+        if target < 0 || target > i64::MAX as i128 {
             return Err(-22);
         }
         let target = target as u64;
         let process = self.get_mut(pid).ok_or(-3i64)?;
-        for entry in process.linux_fds.iter_mut().flatten() {
-            if entry.object_id == descriptor.object_id {
-                entry.offset = target;
-            }
-        }
+        linux_set_shared_offset(&mut process.linux_fds, descriptor.object_id, target);
         Ok(target)
     }
 
-    pub(crate) fn linux_dup_current(&mut self, fd: u64) -> Result<u64, i64> {
-        let index = usize::try_from(fd).map_err(|_| -9i64)?;
-        if index < 3 || index >= LINUX_FD_CAPACITY {
-            return Err(-9);
+    /// Install a duplicate of `descriptor` at `slot`, granting a fresh
+    /// capability for the same open file description. Any descriptor
+    /// previously at `slot` is closed (its capability released) only after
+    /// the new capability exists, so a grant failure leaves it intact.
+    fn linux_dup_into_slot(
+        &mut self,
+        pid: u64,
+        descriptor: LinuxFileDescriptor,
+        slot: usize,
+        cloexec: bool,
+    ) -> Result<u64, i64> {
+        let capability = if descriptor.kind == LinuxFdKind::Stdio {
+            0
+        } else {
+            crate::capability::grant_object(
+                pid,
+                crate::capability::ObjectType::File,
+                descriptor.object_id,
+                descriptor.rights(),
+            )
+            .map_err(|_| -24i64)?
+        };
+        let process = self.get_mut(pid).ok_or(-3i64)?;
+        if let Some(previous) = process.linux_fds[slot].take() {
+            if previous.kind != LinuxFdKind::Stdio {
+                let _ = crate::capability::release(
+                    pid,
+                    previous.capability,
+                    crate::capability::ObjectType::File,
+                );
+            }
         }
-        let pid = self.current_pid.ok_or(-3i64)?;
-        let descriptor = self
-            .get(pid)
-            .and_then(|p| p.linux_fds[index])
-            .ok_or(-9i64)?;
-        let mut rights = abi::CapRights::empty();
-        if descriptor.readable {
-            rights |= abi::CapRights::READ;
-        }
-        if descriptor.writable {
-            rights |= abi::CapRights::WRITE;
-        }
-        if !crate::capability::validate(
-            pid,
-            descriptor.capability,
-            crate::capability::ObjectType::File,
-            descriptor.object_id,
-            rights,
-        ) {
-            return Err(-9);
-        }
-        let slot = self
-            .get(pid)
-            .and_then(|p| (3..LINUX_FD_CAPACITY).find(|&i| p.linux_fds[i].is_none()))
-            .ok_or(-24)?;
-        let capability = crate::capability::grant_object(
-            pid,
-            crate::capability::ObjectType::File,
-            descriptor.object_id,
-            rights,
-        )
-        .map_err(|_| -24i64)?;
         let mut duplicate = descriptor;
         duplicate.capability = capability;
-        self.get_mut(pid).ok_or(-3i64)?.linux_fds[slot] = Some(duplicate);
+        duplicate.cloexec = cloexec;
+        process.linux_fds[slot] = Some(duplicate);
         Ok(slot as u64)
     }
 
-    pub(crate) fn linux_fsync_current(&mut self, fd: u64) -> Result<(), i64> {
+    fn linux_validated_descriptor(
+        &self,
+        pid: u64,
+        fd: u64,
+    ) -> Result<(usize, LinuxFileDescriptor), i64> {
         let index = usize::try_from(fd).map_err(|_| -9i64)?;
-        if index < 3 || index >= LINUX_FD_CAPACITY {
+        let descriptor = self.linux_descriptor(pid, index).ok_or(-9i64)?;
+        if !Self::validate_linux_descriptor(pid, &descriptor, descriptor.rights()) {
             return Err(-9);
+        }
+        Ok((index, descriptor))
+    }
+
+    pub(crate) fn linux_dup_current(&mut self, fd: u64) -> Result<u64, i64> {
+        let pid = self.current_pid.ok_or(-3i64)?;
+        let (_, descriptor) = self.linux_validated_descriptor(pid, fd)?;
+        let slot = self
+            .get(pid)
+            .and_then(|process| linux_lowest_free_fd(&process.linux_fds, 0))
+            .ok_or(-24i64)?;
+        self.linux_dup_into_slot(pid, descriptor, slot, false)
+    }
+
+    pub(crate) fn linux_dup2_current(&mut self, old_fd: u64, new_fd: u64) -> Result<u64, i64> {
+        let pid = self.current_pid.ok_or(-3i64)?;
+        let (old_index, descriptor) = self.linux_validated_descriptor(pid, old_fd)?;
+        let new_index = usize::try_from(new_fd).map_err(|_| -9i64)?;
+        if new_index >= LINUX_FD_CAPACITY {
+            return Err(-9); // EBADF: newfd outside the descriptor table
+        }
+        if new_index == old_index {
+            return Ok(new_fd);
+        }
+        self.linux_dup_into_slot(pid, descriptor, new_index, false)
+    }
+
+    pub(crate) fn linux_dup3_current(
+        &mut self,
+        old_fd: u64,
+        new_fd: u64,
+        flags: u64,
+    ) -> Result<u64, i64> {
+        if flags & !aera_linux_abi::LINUX_O_CLOEXEC != 0 {
+            return Err(-22);
         }
         let pid = self.current_pid.ok_or(-3i64)?;
-        let d = self
-            .get(pid)
-            .and_then(|p| p.linux_fds[index])
-            .ok_or(-9i64)?;
-        let mut rights = abi::CapRights::empty();
-        if d.readable {
-            rights |= abi::CapRights::READ;
-        }
-        if d.writable {
-            rights |= abi::CapRights::WRITE;
-        }
-        if !crate::capability::validate(
-            pid,
-            d.capability,
-            crate::capability::ObjectType::File,
-            d.object_id,
-            rights,
-        ) {
+        let (old_index, descriptor) = self.linux_validated_descriptor(pid, old_fd)?;
+        let new_index = usize::try_from(new_fd).map_err(|_| -9i64)?;
+        if new_index >= LINUX_FD_CAPACITY {
             return Err(-9);
+        }
+        if new_index == old_index {
+            return Err(-22); // EINVAL: dup3 requires distinct descriptors
+        }
+        self.linux_dup_into_slot(
+            pid,
+            descriptor,
+            new_index,
+            flags & aera_linux_abi::LINUX_O_CLOEXEC != 0,
+        )
+    }
+
+    pub(crate) fn linux_fcntl_current(
+        &mut self,
+        fd: u64,
+        command: u64,
+        argument: u64,
+    ) -> Result<u64, i64> {
+        let pid = self.current_pid.ok_or(-3i64)?;
+        let (index, descriptor) = self.linux_validated_descriptor(pid, fd)?;
+        match command {
+            aera_linux_abi::LINUX_F_GETFD => Ok(descriptor.cloexec as u64),
+            aera_linux_abi::LINUX_F_SETFD => {
+                if argument & !aera_linux_abi::LINUX_FD_CLOEXEC != 0 {
+                    return Err(-22);
+                }
+                let process = self.get_mut(pid).ok_or(-3i64)?;
+                if let Some(entry) = process.linux_fds[index].as_mut() {
+                    entry.cloexec = argument & aera_linux_abi::LINUX_FD_CLOEXEC != 0;
+                }
+                Ok(0)
+            }
+            aera_linux_abi::LINUX_F_GETFL => Ok(descriptor.status_flags()),
+            aera_linux_abi::LINUX_F_SETFL => {
+                let (append, nonblock) = aera_linux_abi::parse_setfl_flags(argument)
+                    .map_err(|errno| -(errno as i64))?;
+                let process = self.get_mut(pid).ok_or(-3i64)?;
+                linux_apply_status_flags(
+                    &mut process.linux_fds,
+                    descriptor.object_id,
+                    append,
+                    nonblock,
+                );
+                Ok(0)
+            }
+            aera_linux_abi::LINUX_F_DUPFD | aera_linux_abi::LINUX_F_DUPFD_CLOEXEC => {
+                let minimum = usize::try_from(argument).map_err(|_| -22i64)?;
+                if minimum >= LINUX_FD_CAPACITY {
+                    return Err(-22);
+                }
+                let slot = self
+                    .get(pid)
+                    .and_then(|process| linux_lowest_free_fd(&process.linux_fds, minimum))
+                    .ok_or(-24i64)?;
+                self.linux_dup_into_slot(
+                    pid,
+                    descriptor,
+                    slot,
+                    command == aera_linux_abi::LINUX_F_DUPFD_CLOEXEC,
+                )
+            }
+            _ => Err(-22), // EINVAL: unsupported fcntl command
+        }
+    }
+
+    pub(crate) fn linux_fsync_current(&mut self, fd: u64) -> Result<(), i64> {
+        let pid = self.current_pid.ok_or(-3i64)?;
+        let (_, descriptor) = self.linux_validated_descriptor(pid, fd)?;
+        if descriptor.kind == LinuxFdKind::Stdio {
+            return Err(-22); // EINVAL: console descriptors have no fsync
         }
         crate::vfs::root_flush().map_err(linux_fs_errno)
     }
 
     pub(crate) fn linux_close_current(&mut self, fd: u64) -> Result<(), i64> {
         let index = usize::try_from(fd).map_err(|_| -9i64)?;
-        if index < 3 || index >= LINUX_FD_CAPACITY {
+        if index >= LINUX_FD_CAPACITY {
             return Err(-9);
         }
         let pid = self.current_pid.ok_or(-3i64)?;
         let process = self.get_mut(pid).ok_or(-3i64)?;
         let descriptor = process.linux_fds[index].ok_or(-9i64)?;
-        crate::capability::release(
-            pid,
-            descriptor.capability,
-            crate::capability::ObjectType::File,
-        )
-        .map_err(|_| -9i64)?;
+        if descriptor.kind != LinuxFdKind::Stdio {
+            crate::capability::release(
+                pid,
+                descriptor.capability,
+                crate::capability::ObjectType::File,
+            )
+            .map_err(|_| -9i64)?;
+        }
         process.linux_fds[index] = None;
         Ok(())
     }
@@ -3402,5 +3871,97 @@ mod d53_lifecycle_exit_tests {
         assert!(state.started);
         assert_eq!(state.claim(), None);
         assert!(state.started);
+    }
+}
+
+#[cfg(test)]
+mod d57_file_handle_tests {
+    use super::{
+        linux_apply_status_flags, linux_lowest_free_fd, linux_set_shared_offset,
+        linux_take_cloexec_capabilities, LinuxFdKind, LinuxFileDescriptor, LINUX_FD_CAPACITY,
+    };
+
+    fn descriptor(object_id: u64, kind: LinuxFdKind) -> LinuxFileDescriptor {
+        let mut descriptor = LinuxFileDescriptor::empty();
+        descriptor.object_id = object_id;
+        descriptor.capability = object_id + 1000;
+        descriptor.kind = kind;
+        descriptor.access_mode = aera_linux_abi::LINUX_O_RDWR;
+        descriptor.readable = true;
+        descriptor.writable = true;
+        descriptor
+    }
+
+    #[test]
+    fn dup_shares_offset_and_status_but_not_cloexec() {
+        let mut fds = [None; LINUX_FD_CAPACITY];
+        fds[3] = Some(descriptor(7, LinuxFdKind::File));
+        let mut duplicate = descriptor(7, LinuxFdKind::File);
+        duplicate.cloexec = true;
+        fds[4] = Some(duplicate);
+        // Independent open of (conceptually) the same file.
+        fds[5] = Some(descriptor(8, LinuxFdKind::File));
+
+        linux_set_shared_offset(&mut fds, 7, 42);
+        assert_eq!(fds[3].unwrap().offset, 42);
+        assert_eq!(fds[4].unwrap().offset, 42);
+        assert_eq!(fds[5].unwrap().offset, 0);
+
+        linux_apply_status_flags(&mut fds, 7, true, true);
+        assert!(fds[3].unwrap().append && fds[3].unwrap().nonblock);
+        assert!(fds[4].unwrap().append && fds[4].unwrap().nonblock);
+        assert!(!fds[5].unwrap().append && !fds[5].unwrap().nonblock);
+        // FD_CLOEXEC stayed per-descriptor through status updates.
+        assert!(!fds[3].unwrap().cloexec);
+        assert!(fds[4].unwrap().cloexec);
+        assert_eq!(
+            fds[3].unwrap().status_flags(),
+            aera_linux_abi::LINUX_O_RDWR
+                | aera_linux_abi::LINUX_O_APPEND
+                | aera_linux_abi::LINUX_O_NONBLOCK
+        );
+    }
+
+    #[test]
+    fn exec_closes_only_cloexec_descriptors() {
+        let mut fds = [None; LINUX_FD_CAPACITY];
+        fds[0] = Some(descriptor(1, LinuxFdKind::Stdio));
+        let mut cloexec_stdio = descriptor(2, LinuxFdKind::Stdio);
+        cloexec_stdio.cloexec = true;
+        fds[1] = Some(cloexec_stdio);
+        let mut kept = descriptor(3, LinuxFdKind::Directory);
+        kept.offset = 5;
+        fds[3] = Some(kept);
+        let mut closed = descriptor(4, LinuxFdKind::File);
+        closed.cloexec = true;
+        fds[4] = Some(closed);
+
+        let capabilities = linux_take_cloexec_capabilities(&mut fds);
+        assert!(fds[0].is_some());
+        assert!(fds[1].is_none());
+        assert_eq!(fds[3].unwrap().offset, 5);
+        assert!(fds[4].is_none());
+        // Only the file capability needs release; stdio has none.
+        assert_eq!(capabilities[1], None);
+        assert_eq!(capabilities[4], Some(1004));
+        assert!(capabilities
+            .iter()
+            .enumerate()
+            .all(|(index, capability)| index == 4 || capability.is_none()));
+    }
+
+    #[test]
+    fn lowest_free_fd_honours_f_dupfd_minimum() {
+        let mut fds = [None; LINUX_FD_CAPACITY];
+        for index in 0..5 {
+            fds[index] = Some(descriptor(index as u64 + 1, LinuxFdKind::Stdio));
+        }
+        assert_eq!(linux_lowest_free_fd(&fds, 0), Some(5));
+        assert_eq!(linux_lowest_free_fd(&fds, 3), Some(5));
+        assert_eq!(linux_lowest_free_fd(&fds, 6), Some(6));
+        for index in 5..LINUX_FD_CAPACITY {
+            fds[index] = Some(descriptor(index as u64 + 1, LinuxFdKind::Stdio));
+        }
+        assert_eq!(linux_lowest_free_fd(&fds, 0), None);
     }
 }

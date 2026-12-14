@@ -261,6 +261,7 @@ impl<D: BlockDevice> FileSystem for Iso9660<'_, D> {
                 continue;
             }
 
+            *output = DirectoryEntry::empty();
             let decoded_name = item
                 .name()
                 .decode_into(&mut output.name)
@@ -272,6 +273,9 @@ impl<D: BlockDevice> FileSystem for Iso9660<'_, D> {
             }
 
             output.name_len = name_length as u16;
+            // The hadris ISO9660 slice does not export a stable inode;
+            // getdents64 reports d_ino 0 for ISO entries until it does.
+            output.inode = 0;
             output.kind = if item.is_directory() {
                 NodeKind::Directory
             } else {

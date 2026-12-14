@@ -1,6 +1,10 @@
 # AERA — unified Rust-native x86-64 operating-system project
 
 **Current consolidation milestone: D56 — Unified Project Consolidation.**
+**Latest source increment: D58 — FAT32 cluster allocation/file growth**
+(host-tested 2026-12-14, 110/110 workspace tests; no QEMU run claimed —
+see `doc/LINUX-L3-D58-FAT32-FILE-GROWTH.md`). D57 added process-owned
+file/directory handles (`doc/LINUX-L3-D57-PROCESS-FILE-HANDLES.md`).
 
 This directory is the single authoritative AERA source tree. It contains one
 Cargo workspace, one kernel source tree, the ABI/QRE/Linux-ABI crates, the

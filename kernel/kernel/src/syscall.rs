@@ -116,7 +116,7 @@ extern "C" fn linux_syscall_dispatch(frame: *mut LinuxSyscallFrame) {
     }
     let result = match frame.rax {
         number if number == aera_linux_abi::Syscall::Openat as u64 => {
-            let mut path_bytes = [0u8; 256];
+            let mut path_bytes = [0u8; 512];
             let path_len = match copy_linux_path(frame.rsi, &mut path_bytes) {
                 Ok(length) => length,
                 Err(errno) => {
@@ -140,7 +140,7 @@ extern "C" fn linux_syscall_dispatch(frame: *mut LinuxSyscallFrame) {
             }
         }
         number if number == aera_linux_abi::Syscall::Newfstatat as u64 => {
-            let mut path_bytes = [0u8; 256];
+            let mut path_bytes = [0u8; 512];
             let path_len = match copy_linux_path(frame.rsi, &mut path_bytes) {
                 Ok(length) => length,
                 Err(errno) => {
@@ -180,7 +180,7 @@ extern "C" fn linux_syscall_dispatch(frame: *mut LinuxSyscallFrame) {
             }
         }
         number if number == aera_linux_abi::Syscall::Readlink as u64 => {
-            let mut path_bytes = [0u8; 256];
+            let mut path_bytes = [0u8; 512];
             let path_len = match copy_linux_path(frame.rdi, &mut path_bytes) {
                 Ok(length) => length,
                 Err(errno) => {
@@ -255,6 +255,81 @@ extern "C" fn linux_syscall_dispatch(frame: *mut LinuxSyscallFrame) {
                 Ok(Ok(fd)) => fd as i64,
                 Ok(Err(errno)) => errno,
                 Err(_) => -11,
+            }
+        }
+        number if number == aera_linux_abi::Syscall::Dup2 as u64 => {
+            match crate::process::with_process_manager(|m| {
+                m.linux_dup2_current(frame.rdi, frame.rsi)
+            }) {
+                Ok(Ok(fd)) => fd as i64,
+                Ok(Err(errno)) => errno,
+                Err(_) => -11,
+            }
+        }
+        number if number == aera_linux_abi::Syscall::Dup3 as u64 => {
+            match crate::process::with_process_manager(|m| {
+                m.linux_dup3_current(frame.rdi, frame.rsi, frame.rdx)
+            }) {
+                Ok(Ok(fd)) => fd as i64,
+                Ok(Err(errno)) => errno,
+                Err(_) => -11,
+            }
+        }
+        number if number == aera_linux_abi::Syscall::Fcntl as u64 => {
+            match crate::process::with_process_manager(|m| {
+                m.linux_fcntl_current(frame.rdi, frame.rsi, frame.rdx)
+            }) {
+                Ok(Ok(value)) => value as i64,
+                Ok(Err(errno)) => errno,
+                Err(_) => -11,
+            }
+        }
+        number if number == aera_linux_abi::Syscall::Fstat as u64 => {
+            if !validate_user_write(frame.rsi, core::mem::size_of::<aera_linux_abi::LinuxStat>()) {
+                -14 // EFAULT
+            } else {
+                match crate::process::with_process_manager(|m| m.linux_fstat_current(frame.rdi)) {
+                    Ok(Ok(stat)) => {
+                        unsafe {
+                            core::ptr::write_unaligned(
+                                frame.rsi as *mut aera_linux_abi::LinuxStat,
+                                stat,
+                            );
+                        }
+                        0
+                    }
+                    Ok(Err(errno)) => errno,
+                    Err(_) => -11,
+                }
+            }
+        }
+        number if number == aera_linux_abi::Syscall::Getdents64 as u64 => {
+            // Stage at most 8 KiB per call; returning fewer records than
+            // the user buffer could hold is valid getdents64 behaviour,
+            // and the descriptor cookie resumes where this call stopped.
+            let requested = usize::try_from(frame.rdx).unwrap_or(usize::MAX).min(8192);
+            if requested != 0 && !validate_user_write(frame.rsi, requested) {
+                -14 // EFAULT; do not consume directory entries
+            } else {
+                let mut buffer = [0u8; 8192];
+                match crate::process::with_process_manager(|m| {
+                    m.linux_getdents64_current(frame.rdi, &mut buffer[..requested])
+                }) {
+                    Ok(Ok(count)) => {
+                        if count != 0 {
+                            unsafe {
+                                core::ptr::copy_nonoverlapping(
+                                    buffer.as_ptr(),
+                                    frame.rsi as *mut u8,
+                                    count,
+                                );
+                            }
+                        }
+                        count as i64
+                    }
+                    Ok(Err(errno)) => errno,
+                    Err(_) => -11,
+                }
             }
         }
         number if number == aera_linux_abi::Syscall::Fsync as u64 => {
@@ -494,8 +569,15 @@ extern "C" fn linux_syscall_dispatch(frame: *mut LinuxSyscallFrame) {
 }
 
 fn linux_write_dispatch(fd: u64, address: u64, length: u64) -> i64 {
-    if fd == 1 || fd == 2 {
-        let value = sys_write(fd, address, length).value();
+    // Console writes go to the serial port only while the descriptor is
+    // still a writable stdio descriptor; after close/dup2 replacement the
+    // descriptor table decides (file write, EISDIR, or EBADF).
+    let console_write = crate::process::with_process_manager(|manager| {
+        manager.linux_fd_is_console_write_current(fd)
+    })
+    .unwrap_or(false);
+    if console_write {
+        let value = sys_write(1, address, length).value();
         return if value >= 0 {
             value
         } else {
@@ -533,9 +615,8 @@ fn copy_linux_path(address: u64, output: &mut [u8]) -> Result<usize, i64> {
         }
         let byte = unsafe { core::ptr::read_volatile(current as *const u8) };
         if byte == 0 {
-            if index == 0 {
-                return Err(-2);
-            }
+            // Empty paths are returned as length 0: openat/readlink map
+            // them to ENOENT, newfstatat honours AT_EMPTY_PATH.
             return Ok(index);
         }
         output[index] = byte;

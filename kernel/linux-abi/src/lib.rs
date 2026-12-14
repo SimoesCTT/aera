@@ -11,6 +11,41 @@ pub const LINUX_AT_FDCWD: i32 = -100;
 pub const LINUX_O_RDONLY: u64 = 0;
 pub const LINUX_O_WRONLY: u64 = 1;
 pub const LINUX_O_RDWR: u64 = 2;
+pub const LINUX_O_ACCMODE: u64 = 0o3;
+/// Open flags AERA does not implement yet (no creation/truncation/mutation).
+/// They are named so the kernel can reject them explicitly with EINVAL
+/// instead of silently ignoring a request it cannot honour.
+pub const LINUX_O_CREAT: u64 = 0o100;
+pub const LINUX_O_EXCL: u64 = 0o200;
+pub const LINUX_O_NOCTTY: u64 = 0o400;
+pub const LINUX_O_TRUNC: u64 = 0o1000;
+pub const LINUX_O_APPEND: u64 = 0o2000;
+pub const LINUX_O_NONBLOCK: u64 = 0o4000;
+pub const LINUX_O_DSYNC: u64 = 0o10000;
+pub const LINUX_O_DIRECT: u64 = 0o40000;
+pub const LINUX_O_LARGEFILE: u64 = 0o100000;
+pub const LINUX_O_DIRECTORY: u64 = 0o200000;
+pub const LINUX_O_NOFOLLOW: u64 = 0o400000;
+pub const LINUX_O_CLOEXEC: u64 = 0o2000000;
+pub const LINUX_O_SYNC: u64 = 0o4010000;
+pub const LINUX_O_PATH: u64 = 0o10000000;
+
+/// Errno values (positive) used by the pure helpers in this crate.
+pub const LINUX_EINVAL: u64 = 22;
+pub const LINUX_ENAMETOOLONG: u64 = 36;
+
+/// fcntl commands and descriptor flags implemented by D57.
+pub const LINUX_F_DUPFD: u64 = 0;
+pub const LINUX_F_GETFD: u64 = 1;
+pub const LINUX_F_SETFD: u64 = 2;
+pub const LINUX_F_GETFL: u64 = 3;
+pub const LINUX_F_SETFL: u64 = 4;
+pub const LINUX_F_DUPFD_CLOEXEC: u64 = 1030;
+pub const LINUX_FD_CLOEXEC: u64 = 1;
+
+pub const LINUX_SEEK_SET: u64 = 0;
+pub const LINUX_SEEK_CUR: u64 = 1;
+pub const LINUX_SEEK_END: u64 = 2;
 pub const LINUX_MAP_FAILED: isize = -1;
 pub const LINUX_PROT_NONE: u64 = 0;
 pub const LINUX_PROT_READ: u64 = 1;
@@ -47,9 +82,191 @@ pub struct LinuxStat {
 }
 
 pub const LINUX_AT_SYMLINK_NOFOLLOW: u64 = 0x100;
+pub const LINUX_AT_EMPTY_PATH: u64 = 0x1000;
 pub const LINUX_S_IFMT: u32 = 0o170000;
 pub const LINUX_S_IFDIR: u32 = 0o040000;
+pub const LINUX_S_IFCHR: u32 = 0o020000;
 pub const LINUX_S_IFREG: u32 = 0o100000;
+
+/// `d_type` values for linux_dirent64 records.
+pub const LINUX_DT_UNKNOWN: u8 = 0;
+pub const LINUX_DT_FIFO: u8 = 1;
+pub const LINUX_DT_CHR: u8 = 2;
+pub const LINUX_DT_DIR: u8 = 4;
+pub const LINUX_DT_BLK: u8 = 6;
+pub const LINUX_DT_REG: u8 = 8;
+pub const LINUX_DT_LNK: u8 = 10;
+pub const LINUX_DT_SOCK: u8 = 12;
+
+/// linux_dirent64 fixed header: d_ino (u64), d_off (i64), d_reclen (u16),
+/// d_type (u8), then the NUL-terminated name. Records are 8-byte aligned.
+pub const LINUX_DIRENT64_HEADER_SIZE: usize = 19;
+pub const LINUX_DIRENT64_OFF_INO: usize = 0;
+pub const LINUX_DIRENT64_OFF_OFF: usize = 8;
+pub const LINUX_DIRENT64_OFF_RECLEN: usize = 16;
+pub const LINUX_DIRENT64_OFF_TYPE: usize = 18;
+pub const LINUX_DIRENT64_OFF_NAME: usize = 19;
+
+/// Aligned record length for a name, or None if it cannot be represented.
+pub const fn dirent64_record_len(name_len: usize) -> Option<usize> {
+    let raw = match LINUX_DIRENT64_HEADER_SIZE.checked_add(name_len) {
+        Some(value) => match value.checked_add(1) {
+            Some(value) => value,
+            None => return None,
+        },
+        None => return None,
+    };
+    let aligned = match raw.checked_add(7) {
+        Some(value) => value & !7,
+        None => return None,
+    };
+    if aligned > u16::MAX as usize {
+        None
+    } else {
+        Some(aligned)
+    }
+}
+
+/// Encode one linux_dirent64 record into `buffer`. Returns the record
+/// length, or None (writing nothing the caller may rely on) when the record
+/// does not fit, the name is empty, or the name contains '/' or NUL.
+pub fn encode_dirent64(
+    buffer: &mut [u8],
+    inode: u64,
+    cookie: i64,
+    d_type: u8,
+    name: &[u8],
+) -> Option<usize> {
+    if name.is_empty() || name.contains(&0) || name.contains(&b'/') {
+        return None;
+    }
+    let record_len = dirent64_record_len(name.len())?;
+    if buffer.len() < record_len {
+        return None;
+    }
+    let record = &mut buffer[..record_len];
+    record.fill(0);
+    record[LINUX_DIRENT64_OFF_INO..LINUX_DIRENT64_OFF_INO + 8]
+        .copy_from_slice(&inode.to_le_bytes());
+    record[LINUX_DIRENT64_OFF_OFF..LINUX_DIRENT64_OFF_OFF + 8]
+        .copy_from_slice(&cookie.to_le_bytes());
+    record[LINUX_DIRENT64_OFF_RECLEN..LINUX_DIRENT64_OFF_RECLEN + 2]
+        .copy_from_slice(&(record_len as u16).to_le_bytes());
+    record[LINUX_DIRENT64_OFF_TYPE] = d_type;
+    record[LINUX_DIRENT64_OFF_NAME..LINUX_DIRENT64_OFF_NAME + name.len()].copy_from_slice(name);
+    // The byte after the name and all alignment padding stay NUL.
+    Some(record_len)
+}
+
+/// Validated openat flag set for the D57 process-file-handle slice.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OpenFlags {
+    /// LINUX_O_RDONLY, LINUX_O_WRONLY, or LINUX_O_RDWR.
+    pub access_mode: u64,
+    pub append: bool,
+    pub cloexec: bool,
+    pub nonblock: bool,
+    pub directory: bool,
+    pub largefile: bool,
+}
+
+impl OpenFlags {
+    pub const fn readable(&self) -> bool {
+        self.access_mode == LINUX_O_RDONLY || self.access_mode == LINUX_O_RDWR
+    }
+
+    pub const fn writable(&self) -> bool {
+        self.access_mode == LINUX_O_WRONLY || self.access_mode == LINUX_O_RDWR
+    }
+
+    /// Status flags reported by F_GETFL for this open file description.
+    pub const fn status_flags(&self) -> u64 {
+        let mut flags = self.access_mode;
+        if self.append {
+            flags |= LINUX_O_APPEND;
+        }
+        if self.nonblock {
+            flags |= LINUX_O_NONBLOCK;
+        }
+        if self.largefile {
+            flags |= LINUX_O_LARGEFILE;
+        }
+        flags
+    }
+}
+
+/// Parse openat flags. Supported: access mode, O_APPEND, O_CLOEXEC,
+/// O_NONBLOCK, O_DIRECTORY, O_LARGEFILE. Everything else — including
+/// O_CREAT/O_TRUNC/O_EXCL/O_NOFOLLOW/O_PATH/O_DIRECT/O_SYNC and unknown
+/// bits — is rejected with EINVAL rather than silently ignored, because
+/// AERA has no file creation, truncation, or directory mutation yet.
+pub const fn parse_open_flags(flags: u64) -> Result<OpenFlags, u64> {
+    let access_mode = flags & LINUX_O_ACCMODE;
+    if access_mode == 3 {
+        return Err(LINUX_EINVAL);
+    }
+    let supported = LINUX_O_ACCMODE
+        | LINUX_O_APPEND
+        | LINUX_O_CLOEXEC
+        | LINUX_O_NONBLOCK
+        | LINUX_O_DIRECTORY
+        | LINUX_O_LARGEFILE;
+    if flags & !supported != 0 {
+        return Err(LINUX_EINVAL);
+    }
+    Ok(OpenFlags {
+        access_mode,
+        append: flags & LINUX_O_APPEND != 0,
+        cloexec: flags & LINUX_O_CLOEXEC != 0,
+        nonblock: flags & LINUX_O_NONBLOCK != 0,
+        directory: flags & LINUX_O_DIRECTORY != 0,
+        largefile: flags & LINUX_O_LARGEFILE != 0,
+    })
+}
+
+/// Validate an F_SETFL argument. Only O_APPEND and O_NONBLOCK are mutable
+/// status flags in this slice; access-mode bits are ignored as on Linux.
+/// Returns (append, nonblock).
+pub const fn parse_setfl_flags(flags: u64) -> Result<(bool, bool), u64> {
+    let supported = LINUX_O_ACCMODE | LINUX_O_APPEND | LINUX_O_NONBLOCK;
+    if flags & !supported != 0 {
+        return Err(LINUX_EINVAL);
+    }
+    Ok((
+        flags & LINUX_O_APPEND != 0,
+        flags & LINUX_O_NONBLOCK != 0,
+    ))
+}
+
+/// Join a directory-descriptor base path with a relative path into `out`.
+/// An absolute `relative` path replaces the base entirely (Linux dirfd
+/// semantics). Returns the joined length. Empty relative paths are EINVAL
+/// here; callers handle AT_EMPTY_PATH/ENOENT policy before joining.
+pub fn join_dir_path(base: &str, relative: &str, out: &mut [u8]) -> Result<usize, u64> {
+    if relative.is_empty() {
+        return Err(LINUX_EINVAL);
+    }
+    if relative.starts_with('/') {
+        if relative.len() > out.len() {
+            return Err(LINUX_ENAMETOOLONG);
+        }
+        out[..relative.len()].copy_from_slice(relative.as_bytes());
+        return Ok(relative.len());
+    }
+    let base = base.trim_end_matches('/');
+    let joined_len = base
+        .len()
+        .checked_add(1)
+        .and_then(|value| value.checked_add(relative.len()))
+        .ok_or(LINUX_ENAMETOOLONG)?;
+    if joined_len > out.len() {
+        return Err(LINUX_ENAMETOOLONG);
+    }
+    out[..base.len()].copy_from_slice(base.as_bytes());
+    out[base.len()] = b'/';
+    out[base.len() + 1..joined_len].copy_from_slice(relative.as_bytes());
+    Ok(joined_len)
+}
 
 /// Linux x86-64 syscall numbers. Values follow the x86-64 syscall table.
 #[repr(u64)]
@@ -78,6 +295,7 @@ pub enum Syscall {
     SchedYield = 24,
     Mremap = 25,
     Dup = 32,
+    Dup2 = 33,
     Msync = 26,
     Nanosleep = 35,
     Getpid = 39,
@@ -119,12 +337,14 @@ pub enum Syscall {
     Getppid = 110,
     Getpgrp = 111,
     ArchPrctl = 158,
+    Getdents64 = 217,
     SetTidAddress = 218,
     Futex = 202,
     ClockGettime = 228,
     ExitGroup = 231,
     Openat = 257,
     Newfstatat = 262,
+    Dup3 = 292,
     SetRobustList = 273,
     Prlimit64 = 302,
     Getrandom = 318,
@@ -205,6 +425,11 @@ mod tests {
         assert_eq!(Syscall::Readlink as u64, 89);
         assert_eq!(Syscall::Getrandom as u64, 318);
         assert_eq!(Syscall::Statx as u64, 332);
+        assert_eq!(Syscall::Fstat as u64, 5);
+        assert_eq!(Syscall::Dup2 as u64, 33);
+        assert_eq!(Syscall::Fcntl as u64, 72);
+        assert_eq!(Syscall::Getdents64 as u64, 217);
+        assert_eq!(Syscall::Dup3 as u64, 292);
     }
     #[test]
     fn linux_l3_open_mode_contract_matches_x86_64() {
@@ -212,6 +437,113 @@ mod tests {
         assert_eq!(LINUX_O_RDONLY, 0);
         assert_eq!(LINUX_O_WRONLY, 1);
         assert_eq!(LINUX_O_RDWR, 2);
+    }
+
+    #[test]
+    fn d57_open_flag_contract() {
+        assert_eq!(LINUX_O_CREAT, 0o100);
+        assert_eq!(LINUX_O_TRUNC, 0o1000);
+        assert_eq!(LINUX_O_APPEND, 0o2000);
+        assert_eq!(LINUX_O_NONBLOCK, 0o4000);
+        assert_eq!(LINUX_O_LARGEFILE, 0o100000);
+        assert_eq!(LINUX_O_DIRECTORY, 0o200000);
+        assert_eq!(LINUX_O_CLOEXEC, 0o2000000);
+        let parsed = parse_open_flags(
+            LINUX_O_RDONLY | LINUX_O_CLOEXEC | LINUX_O_DIRECTORY | LINUX_O_LARGEFILE,
+        )
+        .unwrap();
+        assert!(parsed.readable() && !parsed.writable());
+        assert!(parsed.cloexec && parsed.directory && parsed.largefile);
+        assert_eq!(
+            parsed.status_flags(),
+            LINUX_O_RDONLY | LINUX_O_LARGEFILE
+        );
+        let parsed = parse_open_flags(LINUX_O_RDWR | LINUX_O_APPEND | LINUX_O_NONBLOCK).unwrap();
+        assert!(parsed.readable() && parsed.writable() && parsed.append && parsed.nonblock);
+        // Unsupported creation/truncation/etc. and the reserved access
+        // mode are rejected, never silently ignored.
+        for flags in [
+            3,
+            LINUX_O_CREAT,
+            LINUX_O_TRUNC | LINUX_O_WRONLY,
+            LINUX_O_EXCL | LINUX_O_CREAT,
+            LINUX_O_NOFOLLOW,
+            LINUX_O_PATH,
+            LINUX_O_DIRECT | LINUX_O_RDWR,
+            LINUX_O_SYNC | LINUX_O_WRONLY,
+            1 << 40,
+        ] {
+            assert_eq!(parse_open_flags(flags), Err(LINUX_EINVAL), "{flags:#x}");
+        }
+        assert_eq!(parse_setfl_flags(LINUX_O_APPEND), Ok((true, false)));
+        assert_eq!(
+            parse_setfl_flags(LINUX_O_RDWR | LINUX_O_NONBLOCK),
+            Ok((false, true))
+        );
+        assert_eq!(parse_setfl_flags(LINUX_O_DIRECT), Err(LINUX_EINVAL));
+        assert_eq!(LINUX_F_DUPFD, 0);
+        assert_eq!(LINUX_F_GETFD, 1);
+        assert_eq!(LINUX_F_SETFD, 2);
+        assert_eq!(LINUX_F_GETFL, 3);
+        assert_eq!(LINUX_F_SETFL, 4);
+        assert_eq!(LINUX_F_DUPFD_CLOEXEC, 1030);
+        assert_eq!(LINUX_FD_CLOEXEC, 1);
+        assert_eq!(LINUX_AT_EMPTY_PATH, 0x1000);
+    }
+
+    #[test]
+    fn d57_dirent64_layout_and_partial_fit() {
+        assert_eq!(LINUX_DT_DIR, 4);
+        assert_eq!(LINUX_DT_REG, 8);
+        assert_eq!(LINUX_DIRENT64_HEADER_SIZE, 19);
+        // 19 header + name + NUL, rounded up to 8-byte alignment.
+        assert_eq!(dirent64_record_len(1), Some(24));
+        assert_eq!(dirent64_record_len(4), Some(24));
+        assert_eq!(dirent64_record_len(5), Some(32));
+        assert_eq!(dirent64_record_len(255), Some(280));
+        let mut buffer = [0xaau8; 64];
+        let len = encode_dirent64(&mut buffer, 0x1122_3344, 7, LINUX_DT_REG, b"a.txt").unwrap();
+        assert_eq!(len, 32);
+        assert_eq!(
+            u64::from_le_bytes(buffer[0..8].try_into().unwrap()),
+            0x1122_3344
+        );
+        assert_eq!(i64::from_le_bytes(buffer[8..16].try_into().unwrap()), 7);
+        assert_eq!(u16::from_le_bytes(buffer[16..18].try_into().unwrap()), 32);
+        assert_eq!(buffer[18], LINUX_DT_REG);
+        assert_eq!(&buffer[19..24], b"a.txt");
+        assert!(buffer[24..32].iter().all(|&byte| byte == 0));
+        // A record that cannot fit is not partially encoded.
+        let mut small = [0u8; 31];
+        assert_eq!(
+            encode_dirent64(&mut small, 1, 1, LINUX_DT_DIR, b"a.txt"),
+            None
+        );
+        assert_eq!(encode_dirent64(&mut buffer, 1, 1, LINUX_DT_DIR, b""), None);
+        assert_eq!(
+            encode_dirent64(&mut buffer, 1, 1, LINUX_DT_DIR, b"a/b"),
+            None
+        );
+    }
+
+    #[test]
+    fn d57_dirfd_path_joining() {
+        let mut out = [0u8; 64];
+        let len = join_dir_path("/EFI/BOOT", "BOOTX64.EFI", &mut out).unwrap();
+        assert_eq!(&out[..len], b"/EFI/BOOT/BOOTX64.EFI");
+        let len = join_dir_path("/", "README", &mut out).unwrap();
+        assert_eq!(&out[..len], b"/README");
+        let len = join_dir_path("/EFI/", "BOOT", &mut out).unwrap();
+        assert_eq!(&out[..len], b"/EFI/BOOT");
+        // Absolute paths ignore the directory descriptor base.
+        let len = join_dir_path("/EFI", "/OTHER/FILE", &mut out).unwrap();
+        assert_eq!(&out[..len], b"/OTHER/FILE");
+        assert_eq!(join_dir_path("/EFI", "", &mut out), Err(LINUX_EINVAL));
+        let mut tiny = [0u8; 4];
+        assert_eq!(
+            join_dir_path("/EFI", "BOOT", &mut tiny),
+            Err(LINUX_ENAMETOOLONG)
+        );
     }
 
     #[test]

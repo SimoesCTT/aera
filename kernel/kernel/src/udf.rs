@@ -1078,6 +1078,8 @@ impl<'a, D: BlockDevice> Udf<'a, D> {
                                 NodeKind::File
                             };
                             entry.size = child.size;
+                            entry.inode = ((fid.icb.partition_ref as u64) << 32)
+                                | fid.icb.logical_block as u64;
 
                             return Ok(true);
                         }

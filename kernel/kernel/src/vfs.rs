@@ -16,6 +16,7 @@ pub enum FsError {
     IsDirectory,
     ReadOnly,
     OutOfSpace,
+    FileTooLarge,
     CorruptFilesystem,
     Unsupported,
     IoError,
@@ -44,6 +45,9 @@ pub struct DirectoryEntry {
     pub name_len: u16,
     pub kind: NodeKind,
     pub size: u64,
+    /// Stable filesystem-specific object number for getdents64 `d_ino`;
+    /// 0 when the filesystem does not export one (ISO9660 slice).
+    pub inode: u64,
 }
 
 impl DirectoryEntry {
@@ -53,6 +57,7 @@ impl DirectoryEntry {
             name_len: 0,
             kind: NodeKind::File,
             size: 0,
+            inode: 0,
         }
     }
 
@@ -150,11 +155,23 @@ pub fn root_stat(path: &str, metadata: &mut Metadata) -> Result<(), FsError> {
     with_root_fs(|filesystem| FileSystem::stat(filesystem, path, metadata))
 }
 
+/// Read one directory entry by visible index from the persistent root.
+/// Returns false when `index` is past the end of the directory.
+pub fn root_read_dir(
+    path: &str,
+    index: u32,
+    entry: &mut DirectoryEntry,
+) -> Result<bool, FsError> {
+    with_root_fs(|filesystem| FileSystem::read_dir(filesystem, path, index, entry))
+}
+
 pub fn root_read(path: &str, offset: u64, buffer: &mut [u8]) -> Result<usize, FsError> {
     with_root_fs(|filesystem| FileSystem::read(filesystem, path, offset, buffer))
 }
 
-/// Write bytes to an existing writable regular file on the persistent root.
+/// Write bytes to an existing writable regular file on the persistent root,
+/// allocating FAT32 clusters and extending the file when the write crosses
+/// EOF (D58). Creating new directory entries is not yet supported.
 pub fn root_write(path: &str, offset: u64, buffer: &[u8]) -> Result<usize, FsError> {
     with_root_fs(|filesystem| FileSystem::write(filesystem, path, offset, buffer))
 }

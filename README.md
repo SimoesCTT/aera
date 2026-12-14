@@ -76,8 +76,12 @@ permission. See [LICENSING.md](LICENSING.md) for the plain-language summary.
 
 The D56 tree is the first consolidated public source release. It is bootable
 research software with substantial kernel services and recorded QEMU
-milestones, not a finished Fedora replacement. The next implementation focus
-is persistent VFS service completion and process-owned file handles, followed
+milestones, not a finished Fedora replacement. D57 adds process-owned file
+and directory handles on the persistent FAT32 root (`getdents64`,
+directory-relative lookup, `dup2`/`dup3`, `fcntl`, `O_CLOEXEC`/`O_APPEND`),
+host-tested with no QEMU run claimed yet; see
+`kernel/doc/LINUX-L3-D57-PROCESS-FILE-HANDLES.md`. The next implementation
+focus is FAT cluster allocation/file growth and directory mutation, followed
 by terminal/shell/userspace work. See
 [`kernel/doc/CONSOLIDATED-ROADMAP.md`](kernel/doc/CONSOLIDATED-ROADMAP.md).
 

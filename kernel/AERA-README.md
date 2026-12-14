@@ -703,9 +703,19 @@ trees and absence of Python cache artifacts. Rust formatting/tests, release
 build, ISO rebuild and QEMU must still be rerun from this consolidated root on
 Fedora 45 before D56 can be called fully build-verified.
 
-The next implementation focus after consolidation is persistent VFS service
+The next implementation focus after consolidation was persistent VFS service
 completion and process-owned file handles, followed by the terminal/shell and
-userspace environment.
+userspace environment. D57 (2026-12-14) implements the process-owned
+file/directory handle increment — directory descriptors, `getdents64`,
+directory-relative lookup, `dup2`/`dup3`, `fcntl`, and
+`O_CLOEXEC`/`O_APPEND` semantics — host-tested at 104/104 workspace tests
+with no QEMU run claimed; see `doc/LINUX-L3-D57-PROCESS-FILE-HANDLES.md`.
+D58 (2026-12-14) adds FAT32 cluster allocation and file growth — writes
+crossing EOF extend existing files, `O_APPEND` grows files, sparse gaps
+are zero-filled, and growth is all-or-nothing against free space —
+host-tested at 110/110 workspace tests with no QEMU run claimed; see
+`doc/LINUX-L3-D58-FAT32-FILE-GROWTH.md`. Directory mutation
+(`O_CREAT`/`O_TRUNC`/create/delete/rename/mkdir) remains next.
 
 
 ## Unified project package

@@ -134,5 +134,21 @@ threading/runtime semantics, Fedora userspace, complete persistent VFS service
 semantics, terminal/shell, desktop, device breadth and physical-PC compatibility
 remain future work. QEMU acceptance is not physical hardware certification.
 
-After D56, the next implementation focus is persistent VFS service completion
-and process-owned file handles, followed by userspace terminal/shell work.
+D57 (2026-12-14, host-tested source milestone; no QEMU run claimed) implements
+process-owned file and directory handles on the persistent FAT32 root:
+directory descriptors with `getdents64`, directory-relative
+`openat`/`newfstatat`, `AT_EMPTY_PATH`, `fstat`, `dup2`/`dup3`, `fcntl`
+descriptor/status flags, `O_APPEND`/`O_CLOEXEC`/`O_NONBLOCK`/`O_DIRECTORY`/
+`O_LARGEFILE`, exec-time CLOEXEC closing, and teardown descriptor clearing.
+See `LINUX-L3-D57-PROCESS-FILE-HANDLES.md` for semantics and the future
+QEMU guest acceptance checklist.
+
+D58 (2026-12-14, host-tested source milestone; no QEMU run claimed) adds
+FAT32 cluster allocation and file growth: writes crossing EOF extend
+existing regular files (`O_APPEND` grows files), empty files gain a first
+cluster, sparse gaps are zero-filled, growth is all-or-nothing against
+free space (`ENOSPC`/`EFBIG` before any change), FAT mirroring and FSInfo
+invalidation are honoured, and the directory entry is published last.
+See `LINUX-L3-D58-FAT32-FILE-GROWTH.md`. Still no creation/truncation/
+directory mutation or per-process cwd. Next focus: directory mutation,
+then userspace terminal/shell work.

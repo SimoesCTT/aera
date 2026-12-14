@@ -5,7 +5,7 @@
 | D37 kernel | D37-C-R7 ACCEPTED: guarded per-CPU NMI IST2, GS-relative entry counters, xAPIC NMI injection, BSP/AP runtime probes, AP IRETQ return and follow-up IPI, and stack-canary verification passed in four-CPU QEMU | D37-C-R7 Fedora 45 formatting, 51 workspace tests, release build, exact-kernel ISO verification and `[SMP-NMI] PASS` QEMU runtime acceptance completed |
 | FerriFirm | SEC/PEI/DXE source integrated under `firmware/ferrifirm`; current DXE halts | Versioned boot handoff + AERA native entry |
 | Native boot | Limine is still the active AERA boot contract | Keep Limine path while implementing and testing FerriFirm handoff |
-| Linux ABI | L1/L2-A/L2-B/L3-A/L3-B/L3-C and D43-D52 accepted by supplied Fedora 45 host-QEMU runs; D53-R2-R2-R4 accepted with 95 workspace tests and Ring-3 reverse-order finalization; D54 mapping-protection guest checks and D55 deliberate CPL3 #UD containment passed in supplied Fedora 45 serial evidence; D55 passed 98/98 workspace tests, while the post-QEMU disk-verifier transcript was not supplied; D56 consolidates the source into one authoritative project root | rerun the D55 full Fedora 45 build/test/ISO/QEMU/postflight gate from the D56 root; then complete persistent VFS and process-owned file handles |
+| Linux ABI | L1/L2-A/L2-B/L3-A/L3-B/L3-C and D43-D52 accepted by supplied Fedora 45 host-QEMU runs; D53-R2-R2-R4 accepted with 95 workspace tests and Ring-3 reverse-order finalization; D54 mapping-protection guest checks and D55 deliberate CPL3 #UD containment passed in supplied Fedora 45 serial evidence; D55 passed 98/98 workspace tests, while the post-QEMU disk-verifier transcript was not supplied; D56 consolidates the source into one authoritative project root | D57 process-owned file/directory handles and D58 FAT32 cluster allocation/file growth implemented and host-tested (110/110 workspace tests; see `LINUX-L3-D57-PROCESS-FILE-HANDLES.md` and `LINUX-L3-D58-FAT32-FILE-GROWTH.md`); rerun the D55 full Fedora 45 build/test/ISO/QEMU/postflight gate plus the D57/D58 guest checklists; then directory mutation (O_CREAT/O_TRUNC/create/delete/rename/mkdir) |
 | Fedora userspace | Not yet running on AERA | Build compatibility incrementally from static ELF to glibc/Bash/coreutils, then RPM/DNF and services |
 | Physical PC | Not established by supplied QEMU evidence | UEFI/platform discovery and staged real-hardware matrix |
 
@@ -339,3 +339,41 @@ and D51 drain/idle/IRQ regressions.
   runner from this consolidated root on Fedora 45.
 - [ ] Reconcile the user's separate persistent data disk when it is available;
   do not replace it with the deterministic test disk.
+
+### D57 — Process-owned file and directory handles (2026-12-14)
+
+- [x] Directory descriptors: read-only `openat` of directories,
+  `O_DIRECTORY`/`EISDIR`/`ENOTDIR` discipline, `getdents64` with exact
+  `linux_dirent64` records, cookies, partial-buffer and rewind semantics.
+- [x] Directory-relative `openat`/`newfstatat`, absolute-path dirfd
+  ignoring, `AT_EMPTY_PATH`, and `fstat` (including console character
+  device stat).
+- [x] `O_APPEND`/`O_CLOEXEC`/`O_NONBLOCK`/`O_LARGEFILE` support with
+  explicit `EINVAL` rejection of creation/truncation/mutation flags;
+  `dup2`/`dup3`; `fcntl` `F_GETFD`/`F_SETFD`/`F_GETFL`/`F_SETFL`/
+  `F_DUPFD`/`F_DUPFD_CLOEXEC`; shared open-file-description offset/status
+  across duplicates; execve CLOEXEC closing; teardown descriptor clearing.
+- [x] Host verification: 104/104 kernel workspace tests, Galvin 3/3,
+  FerriFirm subcrates 51/51, D56 verifier pass.
+- [ ] QEMU guest acceptance for D57 (checklist in
+  `LINUX-L3-D57-PROCESS-FILE-HANDLES.md`); bare-metal/ISO/QEMU not run in
+  the D57 environment.
+- [x] Next: FAT cluster allocation/file growth — done as D58 below.
+  Directory mutation, per-process cwd, then terminal/shell remain.
+
+### D58 — FAT32 cluster allocation and file growth (2026-12-14)
+
+- [x] Writes crossing EOF extend existing regular files, allocating
+  FAT clusters; `O_APPEND` now grows files. Empty files gain a first
+  cluster; sparse gaps and fresh clusters are zeroed before linking.
+- [x] All-or-nothing free-space pre-check (`ENOSPC` before any change),
+  `EFBIG` past the FAT32 size limit, whole-chain validation before
+  writing, mirrored vs active-only FAT updates, FSInfo free-count
+  invalidation, directory entry (size/first cluster) published last.
+- [x] Host verification: 110/110 kernel workspace tests including six
+  in-memory-volume FAT32 growth tests.
+- [ ] QEMU guest acceptance for D58 (checklist in
+  `LINUX-L3-D58-FAT32-FILE-GROWTH.md`); bare-metal/ISO/QEMU not run in
+  the D58 environment.
+- [ ] Next: directory mutation (`O_CREAT`/`O_TRUNC`, create/delete/
+  rename/mkdir), per-process cwd, then terminal/shell.
