@@ -1,0 +1,16 @@
+name: CI
+# Host-side tests only. AERA is a bare-metal x86-64 Rust OS; this workflow
+# does not boot the kernel or certify it on physical hardware.
+on:
+  push:
+  pull_request:
+jobs:
+  host-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Kernel workspace host tests
+        run: cargo test --manifest-path kernel/Cargo.toml --locked
+      - name: Galvin package manager tests
+        run: cargo test --manifest-path galvin/Cargo.toml --locked
