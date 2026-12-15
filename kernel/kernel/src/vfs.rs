@@ -15,6 +15,8 @@ pub enum FsError {
     NotDirectory,
     IsDirectory,
     ReadOnly,
+    AlreadyExists,
+    NameTooLong,
     OutOfSpace,
     FileTooLarge,
     CorruptFilesystem,
@@ -88,6 +90,20 @@ pub trait FileSystem {
 
     /// Drivers override this only when they implement safe write support.
     fn write(&mut self, _path: &str, _offset: u64, _data: &[u8]) -> Result<usize, FsError> {
+        Err(FsError::ReadOnly)
+    }
+
+    /// Create a new empty regular file (D59 `O_CREAT`). The parent
+    /// directory must already exist; an existing node is
+    /// `AlreadyExists`. Drivers override this only with safe write
+    /// support.
+    fn create_file(&mut self, _path: &str) -> Result<(), FsError> {
+        Err(FsError::ReadOnly)
+    }
+
+    /// Truncate an existing regular file to zero length, releasing its
+    /// storage (D59 `O_TRUNC`).
+    fn truncate(&mut self, _path: &str) -> Result<(), FsError> {
         Err(FsError::ReadOnly)
     }
 
@@ -171,9 +187,19 @@ pub fn root_read(path: &str, offset: u64, buffer: &mut [u8]) -> Result<usize, Fs
 
 /// Write bytes to an existing writable regular file on the persistent root,
 /// allocating FAT32 clusters and extending the file when the write crosses
-/// EOF (D58). Creating new directory entries is not yet supported.
+/// EOF (D58).
 pub fn root_write(path: &str, offset: u64, buffer: &[u8]) -> Result<usize, FsError> {
     with_root_fs(|filesystem| FileSystem::write(filesystem, path, offset, buffer))
+}
+
+/// Create a new empty regular file on the persistent root (D59).
+pub fn root_create_file(path: &str) -> Result<(), FsError> {
+    with_root_fs(|filesystem| FileSystem::create_file(filesystem, path))
+}
+
+/// Truncate a regular file on the persistent root to zero length (D59).
+pub fn root_truncate(path: &str) -> Result<(), FsError> {
+    with_root_fs(|filesystem| FileSystem::truncate(filesystem, path))
 }
 
 /// Flush the mounted root filesystem's block device.

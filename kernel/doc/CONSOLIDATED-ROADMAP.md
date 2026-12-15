@@ -5,7 +5,7 @@
 | D37 kernel | D37-C-R7 ACCEPTED: guarded per-CPU NMI IST2, GS-relative entry counters, xAPIC NMI injection, BSP/AP runtime probes, AP IRETQ return and follow-up IPI, and stack-canary verification passed in four-CPU QEMU | D37-C-R7 Fedora 45 formatting, 51 workspace tests, release build, exact-kernel ISO verification and `[SMP-NMI] PASS` QEMU runtime acceptance completed |
 | FerriFirm | SEC/PEI/DXE source integrated under `firmware/ferrifirm`; current DXE halts | Versioned boot handoff + AERA native entry |
 | Native boot | Limine is still the active AERA boot contract | Keep Limine path while implementing and testing FerriFirm handoff |
-| Linux ABI | L1/L2-A/L2-B/L3-A/L3-B/L3-C and D43-D52 accepted by supplied Fedora 45 host-QEMU runs; D53-R2-R2-R4 accepted with 95 workspace tests and Ring-3 reverse-order finalization; D54 mapping-protection guest checks and D55 deliberate CPL3 #UD containment passed in supplied Fedora 45 serial evidence; D55 passed 98/98 workspace tests, while the post-QEMU disk-verifier transcript was not supplied; D56 consolidates the source into one authoritative project root | D57 process-owned file/directory handles and D58 FAT32 cluster allocation/file growth implemented and host-tested (110/110 workspace tests; see `LINUX-L3-D57-PROCESS-FILE-HANDLES.md` and `LINUX-L3-D58-FAT32-FILE-GROWTH.md`); rerun the D55 full Fedora 45 build/test/ISO/QEMU/postflight gate plus the D57/D58 guest checklists; then directory mutation (O_CREAT/O_TRUNC/create/delete/rename/mkdir) |
+| Linux ABI | L1/L2-A/L2-B/L3-A/L3-B/L3-C and D43-D52 accepted by supplied Fedora 45 host-QEMU runs; D53-R2-R2-R4 accepted with 95 workspace tests and Ring-3 reverse-order finalization; D54 mapping-protection guest checks and D55 deliberate CPL3 #UD containment passed in supplied Fedora 45 serial evidence; D55 passed 98/98 workspace tests, while the post-QEMU disk-verifier transcript was not supplied; D56 consolidates the source into one authoritative project root | D57 process-owned file/directory handles, D58 FAT32 cluster allocation/file growth, and D59 O_CREAT/O_EXCL/O_TRUNC directory mutation (first slice) implemented and host-tested (115/115 workspace tests; see `LINUX-L3-D57-PROCESS-FILE-HANDLES.md`, `LINUX-L3-D58-FAT32-FILE-GROWTH.md`, and `LINUX-L3-D59-CREATE-TRUNCATE.md`); rerun the D55 full Fedora 45 build/test/ISO/QEMU/postflight gate plus the D57/D58/D59 guest checklists; then unlink/rename/mkdir and long-name creation |
 | Fedora userspace | Not yet running on AERA | Build compatibility incrementally from static ELF to glibc/Bash/coreutils, then RPM/DNF and services |
 | Physical PC | Not established by supplied QEMU evidence | UEFI/platform discovery and staged real-hardware matrix |
 
@@ -375,5 +375,14 @@ and D51 drain/idle/IRQ regressions.
 - [ ] QEMU guest acceptance for D58 (checklist in
   `LINUX-L3-D58-FAT32-FILE-GROWTH.md`); bare-metal/ISO/QEMU not run in
   the D58 environment.
-- [ ] Next: directory mutation (`O_CREAT`/`O_TRUNC`, create/delete/
-  rename/mkdir), per-process cwd, then terminal/shell.
+- [x] D59 directory mutation, first slice: `O_CREAT`/`O_EXCL` create
+  regular files in existing directories (8.3 entries, deleted-slot
+  reuse, terminator re-termination, full-directory growth) and `O_TRUNC`
+  truncates and frees the chain, entry published before freeing.
+- [x] Host verification: 115/115 kernel workspace tests including five
+  in-memory-volume FAT32 create/truncate tests.
+- [ ] QEMU guest acceptance for D59 (checklist in
+  `LINUX-L3-D59-CREATE-TRUNCATE.md`); bare-metal/ISO/QEMU not run in
+  the D59 environment.
+- [ ] Next: unlink/rename/mkdir and long-name creation, per-process
+  cwd, then terminal/shell.

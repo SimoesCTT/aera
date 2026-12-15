@@ -45,8 +45,10 @@ D58; the acceptance checklist below is for a future guest fixture run.
 
 ## Limits (unchanged boundaries)
 
-- Still no directory mutation: no `O_CREAT`/`O_TRUNC`, create, delete,
-  rename, or mkdir. Growth only extends files that already exist.
+- Still no directory mutation at D58: no `O_CREAT`/`O_TRUNC`, create,
+  delete, rename, or mkdir. Growth only extends files that already
+  exist. (D59 superseded the `O_CREAT`/`O_TRUNC` part — see
+  `LINUX-L3-D59-CREATE-TRUNCATE.md`; unlink/rename/mkdir remain.)
   Directory-entry timestamps are not updated (the filesystem layer has
   no wall clock yet).
 - No journaling: a crash or I/O error mid-growth can leave orphaned or

@@ -149,6 +149,14 @@ existing regular files (`O_APPEND` grows files), empty files gain a first
 cluster, sparse gaps are zero-filled, growth is all-or-nothing against
 free space (`ENOSPC`/`EFBIG` before any change), FAT mirroring and FSInfo
 invalidation are honoured, and the directory entry is published last.
-See `LINUX-L3-D58-FAT32-FILE-GROWTH.md`. Still no creation/truncation/
-directory mutation or per-process cwd. Next focus: directory mutation,
-then userspace terminal/shell work.
+See `LINUX-L3-D58-FAT32-FILE-GROWTH.md`.
+
+D59 (2026-12-15, host-tested source milestone; no QEMU run claimed) adds
+the first directory-mutation slice: `O_CREAT`/`O_EXCL` create regular
+files in existing directories (FAT 8.3 entries only; longer names are
+`ENAMETOOLONG`), reusing deleted slots, re-terminating converted
+terminators, and growing a full directory by one cluster; `O_TRUNC`
+truncates regular files and frees their chains, publishing the entry
+before freeing. See `LINUX-L3-D59-CREATE-TRUNCATE.md`. Still no
+unlink/rename/mkdir, long-name creation, or per-process cwd. Next focus:
+unlink/rename/mkdir, then userspace terminal/shell work.

@@ -4,6 +4,12 @@
 
 ### Added
 
+- D59 first directory-mutation slice: `O_CREAT` (with `O_EXCL`) creates
+  regular files in existing directories (FAT 8.3 entries, deleted-slot
+  reuse, terminator re-termination, full-directory cluster growth) and
+  `O_TRUNC` truncates existing regular files, freeing their cluster
+  chains. Host-tested (kernel workspace 115/115); no QEMU run claimed.
+  See `kernel/doc/LINUX-L3-D59-CREATE-TRUNCATE.md`.
 - D58 FAT32 cluster allocation and file growth: writes crossing EOF extend
   existing regular files (`O_APPEND` grows files), empty files gain a first
   cluster, sparse gaps are zero-filled, growth is all-or-nothing against

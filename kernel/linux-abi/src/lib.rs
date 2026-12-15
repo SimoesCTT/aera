@@ -12,9 +12,11 @@ pub const LINUX_O_RDONLY: u64 = 0;
 pub const LINUX_O_WRONLY: u64 = 1;
 pub const LINUX_O_RDWR: u64 = 2;
 pub const LINUX_O_ACCMODE: u64 = 0o3;
-/// Open flags AERA does not implement yet (no creation/truncation/mutation).
-/// They are named so the kernel can reject them explicitly with EINVAL
-/// instead of silently ignoring a request it cannot honour.
+/// Creation/truncation flags implemented by D59. The remaining named
+/// flags (O_NOCTTY, O_DSYNC, O_DIRECT, O_NOFOLLOW, O_SYNC, O_PATH) are
+/// not implemented yet; they are named so the kernel can reject them
+/// explicitly with EINVAL instead of silently ignoring a request it
+/// cannot honour.
 pub const LINUX_O_CREAT: u64 = 0o100;
 pub const LINUX_O_EXCL: u64 = 0o200;
 pub const LINUX_O_NOCTTY: u64 = 0o400;
@@ -158,7 +160,8 @@ pub fn encode_dirent64(
     Some(record_len)
 }
 
-/// Validated openat flag set for the D57 process-file-handle slice.
+/// Validated openat flag set for the D57 process-file-handle slice,
+/// extended by D59 with creation/truncation.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct OpenFlags {
     /// LINUX_O_RDONLY, LINUX_O_WRONLY, or LINUX_O_RDWR.
@@ -168,6 +171,12 @@ pub struct OpenFlags {
     pub nonblock: bool,
     pub directory: bool,
     pub largefile: bool,
+    /// O_CREAT: create the file if it does not exist.
+    pub create: bool,
+    /// O_EXCL: with O_CREAT, fail with EEXIST if the file exists.
+    pub excl: bool,
+    /// O_TRUNC: truncate an existing regular file to zero length.
+    pub trunc: bool,
 }
 
 impl OpenFlags {
@@ -180,6 +189,8 @@ impl OpenFlags {
     }
 
     /// Status flags reported by F_GETFL for this open file description.
+    /// O_CREAT/O_EXCL/O_TRUNC are open-time actions, not status flags,
+    /// and are never reported here.
     pub const fn status_flags(&self) -> u64 {
         let mut flags = self.access_mode;
         if self.append {
@@ -196,10 +207,11 @@ impl OpenFlags {
 }
 
 /// Parse openat flags. Supported: access mode, O_APPEND, O_CLOEXEC,
-/// O_NONBLOCK, O_DIRECTORY, O_LARGEFILE. Everything else — including
-/// O_CREAT/O_TRUNC/O_EXCL/O_NOFOLLOW/O_PATH/O_DIRECT/O_SYNC and unknown
-/// bits — is rejected with EINVAL rather than silently ignored, because
-/// AERA has no file creation, truncation, or directory mutation yet.
+/// O_NONBLOCK, O_DIRECTORY, O_LARGEFILE, and (D59) O_CREAT, O_EXCL,
+/// O_TRUNC. Everything else — including O_NOFOLLOW/O_PATH/O_DIRECT/
+/// O_SYNC and unknown bits — is rejected with EINVAL rather than
+/// silently ignored. O_EXCL without O_CREAT is accepted and has no
+/// effect, matching Linux behaviour for regular files.
 pub const fn parse_open_flags(flags: u64) -> Result<OpenFlags, u64> {
     let access_mode = flags & LINUX_O_ACCMODE;
     if access_mode == 3 {
@@ -210,7 +222,10 @@ pub const fn parse_open_flags(flags: u64) -> Result<OpenFlags, u64> {
         | LINUX_O_CLOEXEC
         | LINUX_O_NONBLOCK
         | LINUX_O_DIRECTORY
-        | LINUX_O_LARGEFILE;
+        | LINUX_O_LARGEFILE
+        | LINUX_O_CREAT
+        | LINUX_O_EXCL
+        | LINUX_O_TRUNC;
     if flags & !supported != 0 {
         return Err(LINUX_EINVAL);
     }
@@ -221,6 +236,9 @@ pub const fn parse_open_flags(flags: u64) -> Result<OpenFlags, u64> {
         nonblock: flags & LINUX_O_NONBLOCK != 0,
         directory: flags & LINUX_O_DIRECTORY != 0,
         largefile: flags & LINUX_O_LARGEFILE != 0,
+        create: flags & LINUX_O_CREAT != 0,
+        excl: flags & LINUX_O_EXCL != 0,
+        trunc: flags & LINUX_O_TRUNC != 0,
     })
 }
 
@@ -460,13 +478,20 @@ mod tests {
         );
         let parsed = parse_open_flags(LINUX_O_RDWR | LINUX_O_APPEND | LINUX_O_NONBLOCK).unwrap();
         assert!(parsed.readable() && parsed.writable() && parsed.append && parsed.nonblock);
-        // Unsupported creation/truncation/etc. and the reserved access
-        // mode are rejected, never silently ignored.
+        // D59: creation/truncation flags parse, and are not status flags.
+        let parsed = parse_open_flags(
+            LINUX_O_WRONLY | LINUX_O_CREAT | LINUX_O_EXCL | LINUX_O_TRUNC | LINUX_O_APPEND,
+        )
+        .unwrap();
+        assert!(parsed.create && parsed.excl && parsed.trunc);
+        assert_eq!(
+            parsed.status_flags(),
+            LINUX_O_WRONLY | LINUX_O_APPEND
+        );
+        // Unsupported flags and the reserved access mode are rejected,
+        // never silently ignored.
         for flags in [
             3,
-            LINUX_O_CREAT,
-            LINUX_O_TRUNC | LINUX_O_WRONLY,
-            LINUX_O_EXCL | LINUX_O_CREAT,
             LINUX_O_NOFOLLOW,
             LINUX_O_PATH,
             LINUX_O_DIRECT | LINUX_O_RDWR,

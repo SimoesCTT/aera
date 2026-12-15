@@ -515,6 +515,8 @@ fn linux_fs_errno(error: crate::vfs::FsError) -> i64 {
         FsError::NotDirectory => -20,                        // ENOTDIR
         FsError::IsDirectory => -21,                         // EISDIR
         FsError::ReadOnly => -30,                            // EROFS
+        FsError::AlreadyExists => -17,                       // EEXIST
+        FsError::NameTooLong => -36,                         // ENAMETOOLONG
         FsError::OutOfSpace => -28,                          // ENOSPC
         FsError::FileTooLarge => -27,                        // EFBIG
         FsError::CorruptFilesystem | FsError::IoError => -5, // EIO
@@ -917,13 +919,24 @@ impl ProcessManager {
         }
     }
 
-    /// Open an existing file or directory on the persistent AERA root VFS.
+    /// Open a file or directory on the persistent AERA root VFS.
     /// D57 supports access mode plus O_APPEND/O_CLOEXEC/O_NONBLOCK/
-    /// O_DIRECTORY/O_LARGEFILE and directory-relative lookup; creation,
-    /// truncation and other mutation flags are rejected with EINVAL (see
+    /// O_DIRECTORY/O_LARGEFILE and directory-relative lookup; D59 adds
+    /// O_CREAT (with O_EXCL) and O_TRUNC for regular files in existing
+    /// directories. Other mutation flags are rejected with EINVAL (see
     /// `aera_linux_abi::parse_open_flags`). Directories are read-only:
     /// a writable access mode on a directory is EISDIR, O_DIRECTORY on a
-    /// regular file is ENOTDIR.
+    /// regular file is ENOTDIR. The openat mode argument is not plumbed
+    /// through: FAT32 has no Unix permission bits to apply it to.
+    ///
+    /// Ordering: the descriptor slot is reserved before any filesystem
+    /// mutation, so EMFILE never creates or truncates a file. For an
+    /// existing node, O_CREAT|O_EXCL is EEXIST and all type/read-only
+    /// checks run before O_TRUNC mutates anything. O_TRUNC on a regular
+    /// file truncates regardless of access mode (Linux behaviour), but
+    /// a read-only-attribute file is EROFS; O_TRUNC on a directory
+    /// opened read-only is ignored. O_CREAT|O_DIRECTORY on a missing
+    /// path is ENOTDIR and creates nothing.
     pub(crate) fn linux_openat_current(
         &mut self,
         dirfd: i64,
@@ -949,6 +962,12 @@ impl ProcessManager {
         if !crate::vfs::root_is_installed() {
             return Err(-2);
         }
+        // Reserve the descriptor slot before any create/truncate, so a
+        // full descriptor table cannot mutate the filesystem.
+        let slot = self
+            .get(pid)
+            .and_then(|process| linux_lowest_free_fd(&process.linux_fds, 0))
+            .ok_or(-24i64)?; // EMFILE
         let mut metadata = crate::vfs::Metadata {
             kind: crate::vfs::NodeKind::File,
             size: 0,
@@ -956,7 +975,22 @@ impl ProcessManager {
             inode: 0,
             blocks_512: 0,
         };
-        crate::vfs::root_stat(resolved_path, &mut metadata).map_err(linux_fs_errno)?;
+        match crate::vfs::root_stat(resolved_path, &mut metadata) {
+            Ok(()) => {
+                if flags.create && flags.excl {
+                    return Err(-17); // EEXIST
+                }
+            }
+            Err(crate::vfs::FsError::NotFound) if flags.create => {
+                if flags.directory {
+                    return Err(-20); // ENOTDIR: O_CREAT makes files, not dirs
+                }
+                crate::vfs::root_create_file(resolved_path).map_err(linux_fs_errno)?;
+                crate::vfs::root_stat(resolved_path, &mut metadata)
+                    .map_err(linux_fs_errno)?;
+            }
+            Err(error) => return Err(linux_fs_errno(error)),
+        }
         let kind = match metadata.kind {
             crate::vfs::NodeKind::Directory => {
                 if flags.writable() {
@@ -971,13 +1005,12 @@ impl ProcessManager {
                 LinuxFdKind::File
             }
         };
-        if flags.writable() && metadata.read_only {
+        if (flags.writable() || flags.trunc) && metadata.read_only {
             return Err(-30); // EROFS
         }
-        let slot = self
-            .get(pid)
-            .and_then(|process| linux_lowest_free_fd(&process.linux_fds, 0))
-            .ok_or(-24i64)?; // EMFILE
+        if flags.trunc && kind == LinuxFdKind::File {
+            crate::vfs::root_truncate(resolved_path).map_err(linux_fs_errno)?;
+        }
         let object_id = next_linux_object_id().ok_or(-24i64)?;
         let mut descriptor = LinuxFileDescriptor::empty();
         descriptor.path[..resolved_len].copy_from_slice(&resolved[..resolved_len]);

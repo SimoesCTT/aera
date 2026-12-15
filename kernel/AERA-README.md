@@ -714,8 +714,12 @@ D58 (2026-12-14) adds FAT32 cluster allocation and file growth — writes
 crossing EOF extend existing files, `O_APPEND` grows files, sparse gaps
 are zero-filled, and growth is all-or-nothing against free space —
 host-tested at 110/110 workspace tests with no QEMU run claimed; see
-`doc/LINUX-L3-D58-FAT32-FILE-GROWTH.md`. Directory mutation
-(`O_CREAT`/`O_TRUNC`/create/delete/rename/mkdir) remains next.
+`doc/LINUX-L3-D58-FAT32-FILE-GROWTH.md`. D59 (2026-12-15) adds the first
+directory-mutation slice — `O_CREAT`/`O_EXCL`/`O_TRUNC` for regular files
+(8.3 entry creation, deleted-slot reuse, full-directory growth,
+chain-freeing truncate) — host-tested at 115/115 workspace tests with no
+QEMU run claimed; see `doc/LINUX-L3-D59-CREATE-TRUNCATE.md`.
+Unlink/rename/mkdir and long-name creation remain next.
 
 
 ## Unified project package

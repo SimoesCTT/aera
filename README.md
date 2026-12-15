@@ -80,9 +80,12 @@ milestones, not a finished Fedora replacement. D57 adds process-owned file
 and directory handles on the persistent FAT32 root (`getdents64`,
 directory-relative lookup, `dup2`/`dup3`, `fcntl`, `O_CLOEXEC`/`O_APPEND`),
 host-tested with no QEMU run claimed yet; see
-`kernel/doc/LINUX-L3-D57-PROCESS-FILE-HANDLES.md`. The next implementation
-focus is FAT cluster allocation/file growth and directory mutation, followed
-by terminal/shell/userspace work. See
+`kernel/doc/LINUX-L3-D57-PROCESS-FILE-HANDLES.md`. D58 adds FAT32 cluster
+allocation/file growth and D59 the first directory-mutation slice
+(`O_CREAT`/`O_EXCL`/`O_TRUNC`), both host-tested (115/115 kernel workspace
+tests) with no QEMU run claimed. The next implementation focus is
+unlink/rename/mkdir and long-name creation, followed by
+terminal/shell/userspace work. See
 [`kernel/doc/CONSOLIDATED-ROADMAP.md`](kernel/doc/CONSOLIDATED-ROADMAP.md).
 
 ## More from SimoesCTT

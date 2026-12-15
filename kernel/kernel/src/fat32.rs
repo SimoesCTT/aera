@@ -1193,6 +1193,276 @@ impl<D: BlockDevice> Fat32<D> {
         }
         Ok(data.len())
     }
+
+    /// Validate a requested file name as a FAT 8.3 short name and render
+    /// its on-disk form (upper-case, space-padded). D59 creates short
+    /// entries only: a name that needs a long-file-name entry is
+    /// `NameTooLong` when it exceeds 8.3, and `InvalidPath` when it uses
+    /// characters 8.3 cannot represent (including reserved device names
+    /// such as `CON`). Existing LFN files remain readable as before.
+    fn short_name_83(name: &str) -> Result<[u8; 11], FsError> {
+        if name.is_empty() || name == "." || name == ".." {
+            return Err(FsError::InvalidPath);
+        }
+        let (base, extension) = match name.split_once('.') {
+            Some((base, extension)) => {
+                if extension.contains('.') {
+                    return Err(FsError::InvalidPath);
+                }
+                (base, extension)
+            }
+            None => (name, ""),
+        };
+        if base.is_empty() {
+            return Err(FsError::InvalidPath);
+        }
+        if base.len() > 8 || extension.len() > 3 {
+            return Err(FsError::NameTooLong);
+        }
+        let mut rendered = [b' '; 11];
+        for (index, byte) in base.bytes().chain(extension.bytes()).enumerate() {
+            let slot = if index < base.len() {
+                index
+            } else {
+                8 + (index - base.len())
+            };
+            let valid = byte.is_ascii_alphanumeric()
+                || matches!(
+                    byte,
+                    b'$' | b'%'
+                        | b'\''
+                        | b'-'
+                        | b'_'
+                        | b'@'
+                        | b'~'
+                        | b'`'
+                        | b'!'
+                        | b'('
+                        | b')'
+                        | b'{'
+                        | b'}'
+                        | b'^'
+                        | b'#'
+                        | b'&'
+                );
+            if !valid {
+                return Err(FsError::InvalidPath);
+            }
+            rendered[slot] = byte.to_ascii_uppercase();
+        }
+        // Reserved DOS device names are not creatable files on FAT.
+        let base_upper = &rendered[..8];
+        let reserved = matches!(
+            base_upper,
+            b"CON     " | b"PRN     " | b"AUX     " | b"NUL     "
+        ) || ((base_upper.starts_with(b"COM") || base_upper.starts_with(b"LPT"))
+            && base_upper[3].is_ascii_digit()
+            && base_upper[3] != b'0'
+            && base_upper[4..] == *b"    ");
+        if reserved {
+            return Err(FsError::InvalidPath);
+        }
+        Ok(rendered)
+    }
+
+    /// First reusable slot in a directory: a deleted entry (0xE5) or the
+    /// end-of-directory terminator (0x00). For a terminator, also return
+    /// the following slot when one exists: bytes after a terminator are
+    /// undefined, so converting the terminator into a live entry must
+    /// re-terminate the directory at the next slot. The caller must
+    /// already have scanned the whole directory for an existing name
+    /// (`find_child`), which also validates every live entry; this scan
+    /// may therefore stop at the first reusable slot.
+    fn find_free_slot(
+        &mut self,
+        directory_cluster: u32,
+    ) -> Result<Option<FreeDirSlot>, FsError> {
+        let max_cluster = self.max_cluster()?;
+        if directory_cluster < 2 || directory_cluster > max_cluster {
+            return Err(FsError::CorruptFilesystem);
+        }
+        let mut cluster = directory_cluster;
+        let mut fast = Some(directory_cluster);
+        let mut sector = [0u8; SECTOR_SIZE];
+        for _ in 0..self.cluster_count {
+            for sector_index in 0..self.sectors_per_cluster {
+                self.read_cluster_sector(cluster, sector_index, &mut sector)?;
+                for slot in 0..16usize {
+                    match sector[slot * 32] {
+                        0xE5 => {
+                            return Ok(Some(FreeDirSlot {
+                                cluster,
+                                sector_index,
+                                slot: slot as u16,
+                                next: None,
+                            }));
+                        }
+                        0x00 => {
+                            let next = if slot < 15 {
+                                Some((cluster, sector_index, slot as u16 + 1))
+                            } else if sector_index + 1 < self.sectors_per_cluster {
+                                Some((cluster, sector_index + 1, 0))
+                            } else {
+                                self.next_cluster(cluster)?
+                                    .map(|following| (following, 0, 0))
+                            };
+                            return Ok(Some(FreeDirSlot {
+                                cluster,
+                                sector_index,
+                                slot: slot as u16,
+                                next,
+                            }));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            match self.next_cluster(cluster)? {
+                Some(next) => {
+                    self.check_chain_cycle(&mut fast, next)?;
+                    cluster = next;
+                }
+                None => return Ok(None),
+            }
+        }
+        Err(FsError::CorruptFilesystem)
+    }
+
+    /// Append a freshly zeroed cluster to a full directory and return
+    /// its first slot. The cluster is marked end-of-chain and zeroed
+    /// before it is linked, so a crash can orphan it but can never
+    /// expose stale bytes as directory entries.
+    fn grow_directory(&mut self, directory_cluster: u32) -> Result<FreeDirSlot, FsError> {
+        let (_, tail) = self.chain_shape(directory_cluster)?;
+        let tail = tail.ok_or(FsError::CorruptFilesystem)?;
+        let cluster = self
+            .find_free_cluster(self.next_free_hint)?
+            .ok_or(FsError::OutOfSpace)?;
+        self.set_fat_entry(cluster, FAT32_MASK)?;
+        self.zero_cluster(cluster)?;
+        self.set_fat_entry(tail, cluster)?;
+        self.next_free_hint = if cluster >= self.max_cluster()? {
+            2
+        } else {
+            cluster + 1
+        };
+        self.invalidate_fsinfo()?;
+        // The cluster is zeroed, so slot 1 already terminates the
+        // directory once slot 0 becomes a live entry.
+        Ok(FreeDirSlot {
+            cluster,
+            sector_index: 0,
+            slot: 0,
+            next: None,
+        })
+    }
+
+    /// Create a new empty regular file (D59 `O_CREAT`). The parent
+    /// directory must exist; the final component must be a valid 8.3
+    /// name (see `short_name_83`) and must not already exist under any
+    /// case or long name. The entry is created with the archive
+    /// attribute, no cluster, and size 0; timestamps stay zero because
+    /// the filesystem layer has no wall clock yet. A full directory
+    /// grows by one cluster, or fails with `OutOfSpace` unchanged.
+    fn create_file_data(&mut self, path: &str) -> Result<(), FsError> {
+        if path.as_bytes().contains(&0) {
+            return Err(FsError::InvalidPath);
+        }
+        let trimmed = path.trim_end_matches('/');
+        if trimmed.is_empty() {
+            // The root directory itself already exists.
+            return Err(FsError::AlreadyExists);
+        }
+        if trimmed.len() != path.len() {
+            // A trailing slash asks for a directory, not a new file.
+            return Err(FsError::IsDirectory);
+        }
+        let (parent_path, name) = match trimmed.rsplit_once('/') {
+            Some((parent, name)) => (parent, name),
+            None => ("", trimmed),
+        };
+        if name == "." || name == ".." {
+            return Err(FsError::AlreadyExists);
+        }
+        let parent = self.resolve_path(parent_path)?;
+        if !parent.is_directory() {
+            return Err(FsError::NotDirectory);
+        }
+        let rendered = Self::short_name_83(name)?;
+        match self.find_child(parent.cluster, name) {
+            Ok(_) => return Err(FsError::AlreadyExists),
+            Err(FsError::NotFound) => {}
+            Err(error) => return Err(error),
+        }
+        let slot = match self.find_free_slot(parent.cluster)? {
+            Some(slot) => slot,
+            None => self.grow_directory(parent.cluster)?,
+        };
+        // Re-terminate after a converted terminator before publishing
+        // the live entry, so no crash window exposes undefined bytes
+        // past the new entry as directory records.
+        if let Some((cluster, sector_index, next_slot)) = slot.next {
+            let mut sector = [0u8; SECTOR_SIZE];
+            self.read_cluster_sector(cluster, sector_index, &mut sector)?;
+            sector[next_slot as usize * 32] = 0;
+            self.write_cluster_sector(cluster, sector_index, &sector)?;
+        }
+        let mut sector = [0u8; SECTOR_SIZE];
+        self.read_cluster_sector(slot.cluster, slot.sector_index, &mut sector)?;
+        let offset = slot.slot as usize * 32;
+        sector[offset..offset + 32].fill(0);
+        sector[offset..offset + 11].copy_from_slice(&rendered);
+        sector[offset + 11] = 0x20; // archive; regular file, writable
+        self.write_cluster_sector(slot.cluster, slot.sector_index, &sector)
+    }
+
+    /// Truncate a regular file to zero length (D59 `O_TRUNC`), freeing
+    /// its whole cluster chain. The directory entry (size 0, first
+    /// cluster 0) is published before any cluster is freed, so a crash
+    /// mid-truncate can only orphan clusters — never leave a live entry
+    /// pointing at freed storage another file may reuse. The chain is
+    /// fully validated before the first persistent change.
+    fn truncate_file_data(&mut self, record: FatDirRecord) -> Result<(), FsError> {
+        if record.is_directory() {
+            return Err(FsError::IsDirectory);
+        }
+        if record.attributes & 0x01 != 0 {
+            return Err(FsError::ReadOnly);
+        }
+        if record.cluster == 0 {
+            return if record.size == 0 {
+                Ok(())
+            } else {
+                Err(FsError::CorruptFilesystem)
+            };
+        }
+        let (chain_len, _) = self.chain_shape(record.cluster)?;
+        let cluster_size = self.cluster_size_bytes() as u64;
+        if (record.size as u64).div_ceil(cluster_size) > chain_len {
+            return Err(FsError::CorruptFilesystem);
+        }
+        self.update_dir_entry(record, 0, 0)?;
+        let mut cluster = record.cluster;
+        for _ in 0..chain_len {
+            let next = self.next_cluster(cluster)?;
+            self.set_fat_entry(cluster, 0)?;
+            match next {
+                Some(following) => cluster = following,
+                None => break,
+            }
+        }
+        self.invalidate_fsinfo()
+    }
+}
+
+/// A reusable directory slot found by `find_free_slot`/`grow_directory`.
+struct FreeDirSlot {
+    cluster: u32,
+    sector_index: u32,
+    slot: u16,
+    /// Slot after a converted terminator, to re-terminate; `None` for a
+    /// deleted slot or a freshly zeroed directory cluster.
+    next: Option<(u32, u32, u16)>,
 }
 
 impl<D: BlockDevice> crate::vfs::FileSystem for Fat32<D> {
@@ -1228,6 +1498,15 @@ impl<D: BlockDevice> crate::vfs::FileSystem for Fat32<D> {
     fn write(&mut self, path: &str, offset: u64, data: &[u8]) -> Result<usize, FsError> {
         let record = self.resolve_path(path)?;
         self.write_file_data(record, offset, data)
+    }
+
+    fn create_file(&mut self, path: &str) -> Result<(), FsError> {
+        self.create_file_data(path)
+    }
+
+    fn truncate(&mut self, path: &str) -> Result<(), FsError> {
+        let record = self.resolve_path(path)?;
+        self.truncate_file_data(record)
     }
 
     fn flush(&mut self) -> Result<(), FsError> {
@@ -1478,6 +1757,147 @@ mod tests {
         assert_eq!(read_all(&mut fs, "SUBDIR/INNER.TXT"), b"inner-data");
         // Root files are untouched.
         assert_eq!(read_all(&mut fs, "WRITE.TXT"), b"hello");
+    }
+
+    #[test]
+    fn create_makes_empty_file_that_grows_on_write() {
+        let mut fs = fixture(true, 0);
+        fs.create_file("NEW.TXT").unwrap();
+        assert_eq!(read_all(&mut fs, "NEW.TXT"), b"");
+        // Case-insensitive: the same name in another case already exists.
+        assert_eq!(fs.create_file("new.txt"), Err(FsError::AlreadyExists));
+        assert_eq!(fs.write("NEW.TXT", 0, b"created").unwrap(), 7);
+        assert_eq!(read_all(&mut fs, "new.txt"), b"created");
+        // Lower-case creation renders an upper-case 8.3 entry.
+        fs.create_file("lower.txt").unwrap();
+        assert_eq!(fs.write("LOWER.TXT", 0, b"lc").unwrap(), 2);
+        assert_eq!(read_all(&mut fs, "lower.txt"), b"lc");
+        // Creation inside an existing subdirectory.
+        fs.create_file("SUBDIR/INNER2.TXT").unwrap();
+        assert_eq!(fs.write("SUBDIR/INNER2.TXT", 0, b"deep").unwrap(), 4);
+        assert_eq!(read_all(&mut fs, "SUBDIR/INNER2.TXT"), b"deep");
+        // Existing files are untouched.
+        assert_eq!(read_all(&mut fs, "WRITE.TXT"), b"hello");
+    }
+
+    #[test]
+    fn create_failures_change_nothing() {
+        let mut fs = fixture(true, 0);
+        let before = fs.device.0.clone();
+        assert_eq!(fs.create_file("WRITE.TXT"), Err(FsError::AlreadyExists));
+        assert_eq!(fs.create_file("SUBDIR"), Err(FsError::AlreadyExists));
+        assert_eq!(fs.create_file("/"), Err(FsError::AlreadyExists));
+        assert_eq!(
+            fs.create_file("TOOLONGNAME.TXT"),
+            Err(FsError::NameTooLong)
+        );
+        assert_eq!(fs.create_file("FILE.TOOLONG"), Err(FsError::NameTooLong));
+        assert_eq!(fs.create_file("BAD NAME.TXT"), Err(FsError::InvalidPath));
+        assert_eq!(fs.create_file("CON.TXT"), Err(FsError::InvalidPath));
+        assert_eq!(fs.create_file(".TXT"), Err(FsError::InvalidPath));
+        assert_eq!(fs.create_file("NOPE/NEW.TXT"), Err(FsError::NotFound));
+        assert_eq!(
+            fs.create_file("WRITE.TXT/NEW.TXT"),
+            Err(FsError::NotDirectory)
+        );
+        assert_eq!(fs.create_file("NEWDIR/"), Err(FsError::IsDirectory));
+        assert_eq!(fs.device.0, before);
+    }
+
+    #[test]
+    fn create_reuses_deleted_slot_and_reterminates() {
+        let mut fs = fixture(true, 0);
+        // Delete EMPTY.TXT (root slot 1) and plant a stale entry after
+        // the terminator at root slot 4; bytes there are undefined and
+        // must not become visible when slot 4 is converted.
+        fs.device.0[4 * SECTOR_SIZE + 32] = 0xE5;
+        set_entry(&mut fs.device.0, 4, 5, b"GHOST   TXT", 0x20, 0, 0);
+        fs.create_file("REUSED.TXT").unwrap();
+        assert_eq!(
+            &fs.device.0[4 * SECTOR_SIZE + 32..4 * SECTOR_SIZE + 43],
+            b"REUSED  TXT"
+        );
+        fs.create_file("ATEND.TXT").unwrap();
+        assert_eq!(
+            &fs.device.0[4 * SECTOR_SIZE + 4 * 32..4 * SECTOR_SIZE + 4 * 32 + 11],
+            b"ATEND   TXT"
+        );
+        // The stale slot after the converted terminator is re-terminated.
+        assert_eq!(fs.device.0[4 * SECTOR_SIZE + 5 * 32], 0);
+        let mut metadata = crate::vfs::Metadata {
+            kind: crate::vfs::NodeKind::File,
+            size: 0,
+            read_only: false,
+            inode: 0,
+            blocks_512: 0,
+        };
+        assert_eq!(fs.stat("GHOST.TXT", &mut metadata), Err(FsError::NotFound));
+        assert_eq!(read_all(&mut fs, "ATEND.TXT"), b"");
+    }
+
+    #[test]
+    fn create_grows_full_directory_or_reports_no_space() {
+        let mut fs = fixture(true, 0);
+        // Fill every root slot; no deleted entry, no terminator.
+        for slot in 4..16usize {
+            let mut name = *b"FILLER  TXT";
+            name[6] = b'0' + (slot / 10) as u8;
+            name[7] = b'0' + (slot % 10) as u8;
+            set_entry(&mut fs.device.0, 4, slot, &name, 0x20, 0, 0);
+        }
+        fs.create_file("NEW.TXT").unwrap();
+        // Root chain grew 2 -> 6 and the entry lives in the new cluster.
+        for fat_sector in [2usize, 3] {
+            assert_eq!(fat_value(&fs.device.0, fat_sector, 2), 6);
+            assert_eq!(fat_value(&fs.device.0, fat_sector, 6), FAT32_MASK);
+        }
+        assert_eq!(read_all(&mut fs, "NEW.TXT"), b"");
+        assert_eq!(fs.write("NEW.TXT", 0, b"grown-dir").unwrap(), 9);
+        assert_eq!(read_all(&mut fs, "NEW.TXT"), b"grown-dir");
+
+        // With no free cluster anywhere, a full directory cannot grow
+        // and the volume is left byte-identical.
+        let mut fs = fixture(true, 0);
+        for slot in 4..16usize {
+            let mut name = *b"FILLER  TXT";
+            name[6] = b'0' + (slot / 10) as u8;
+            name[7] = b'0' + (slot % 10) as u8;
+            set_entry(&mut fs.device.0, 4, slot, &name, 0x20, 0, 0);
+        }
+        for fat_sector in [2usize, 3] {
+            for cluster in 6..=33u32 {
+                set_fat(&mut fs.device.0, fat_sector, cluster, FAT32_MASK);
+            }
+        }
+        let before = fs.device.0.clone();
+        assert_eq!(fs.create_file("NEW.TXT"), Err(FsError::OutOfSpace));
+        assert_eq!(fs.device.0, before);
+    }
+
+    #[test]
+    fn truncate_frees_chain_and_file_can_grow_again() {
+        let mut fs = fixture(true, 0);
+        let payload: Vec<u8> = (0..1200u32).map(|i| (i % 251) as u8).collect();
+        fs.write("WRITE.TXT", 5, &payload).unwrap();
+        fs.truncate("WRITE.TXT").unwrap();
+        assert_eq!(read_all(&mut fs, "WRITE.TXT"), b"");
+        // Whole chain freed in both mirrored FATs; FSInfo invalidated.
+        for fat_sector in [2usize, 3] {
+            for cluster in [3u32, 6, 7] {
+                assert_eq!(fat_value(&fs.device.0, fat_sector, cluster), 0);
+            }
+        }
+        assert_eq!(u32_at(&fs.device.0, SECTOR_SIZE + 488), 0xFFFF_FFFF);
+        // The truncated file grows again from a clean first cluster.
+        assert_eq!(fs.write("WRITE.TXT", 0, b"again").unwrap(), 5);
+        assert_eq!(read_all(&mut fs, "WRITE.TXT"), b"again");
+        // Truncating an empty file is a no-op success.
+        fs.truncate("EMPTY.TXT").unwrap();
+        // Read-only files and directories refuse, unchanged.
+        let before = fs.device.0.clone();
+        assert_eq!(fs.truncate("RO.TXT"), Err(FsError::ReadOnly));
+        assert_eq!(fs.truncate("SUBDIR"), Err(FsError::IsDirectory));
+        assert_eq!(fs.device.0, before);
     }
 
     #[test]
