@@ -2,8 +2,45 @@
 
 ## Unreleased
 
+### Changed
+
+- Documentation framing (2026-12-17): root and kernel READMEs now lead
+  with who AERA is for (systems builders), state honest maturity up front
+  (bootable research software — not a finished desktop OS, not
+  physical-PC certified, Limine boot, FerriFirm handoff pending, D57–D61
+  host-tested with no QEMU run claimed), and present the test counts
+  (kernel 125/125, Galvin 3/3, FerriFirm 51/51, D56 verifier PASS) as the
+  proof table. No code change.
+
 ### Added
 
+- D62 mkdir/rmdir: `mkdirat` (syscall 258, plus legacy `mkdir` 83)
+  creates a subdirectory on the persistent FAT32 root — 8.3 name,
+  one allocated zeroed cluster with `.`/`..` entries (`..` = 0 for
+  a root parent), parent entry published last, full-parent growth,
+  `ENOSPC` pre-counted unchanged — and `unlinkat` with
+  `AT_REMOVEDIR` (plus legacy `rmdir` 84) removes an empty
+  directory entry-first, deleting its LFN sequence and freeing its
+  chain; non-empty `ENOTEMPTY`, file `ENOTDIR`, root/`.`/`..`
+  `EINVAL`, read-only `EROFS`. Host-tested (kernel workspace
+  131/131); no QEMU run claimed. See
+  `kernel/doc/LINUX-L3-D62-MKDIR-RMDIR.md`.
+- D61 rename: `renameat2` (syscall 316, plus `renameat` 264 and legacy
+  `rename` 82) renames regular files within/across existing
+  directories on the persistent FAT32 root — 8.3 destination names,
+  Linux replace semantics (destination slot reused, its LFN sequence
+  deleted and chain freed), `RENAME_NOREPLACE` honoured,
+  `RENAME_EXCHANGE`/`RENAME_WHITEOUT` rejected, publish-first
+  ordering; directories are `EISDIR`, read-only files `EROFS`.
+  Host-tested (kernel workspace 125/125); no QEMU run claimed. See
+  `kernel/doc/LINUX-L3-D61-RENAME.md`.
+- D60 unlink: `unlinkat` (syscall 263, plus legacy `unlink` 87) deletes
+  regular files on the persistent FAT32 root — short entry and its
+  validated preceding LFN sequence marked deleted entry-first, whole
+  cluster chain freed, FAT mirroring/FSInfo honoured; directories are
+  `EISDIR`, read-only files `EROFS`, `AT_REMOVEDIR` rejected until
+  rmdir lands. Host-tested (kernel workspace 120/120); no QEMU run
+  claimed. See `kernel/doc/LINUX-L3-D60-UNLINK.md`.
 - D59 first directory-mutation slice: `O_CREAT` (with `O_EXCL`) creates
   regular files in existing directories (FAT 8.3 entries, deleted-slot
   reuse, terminator re-termination, full-directory cluster growth) and

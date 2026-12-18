@@ -384,5 +384,43 @@ and D51 drain/idle/IRQ regressions.
 - [ ] QEMU guest acceptance for D59 (checklist in
   `LINUX-L3-D59-CREATE-TRUNCATE.md`); bare-metal/ISO/QEMU not run in
   the D59 environment.
-- [ ] Next: unlink/rename/mkdir and long-name creation, per-process
-  cwd, then terminal/shell.
+- [x] D60 unlink: `unlinkat` (and legacy `unlink`) deletes regular
+  files — short entry plus validated preceding LFN sequence marked
+  deleted (entry-first ordering), whole cluster chain freed, FAT
+  mirroring/FSInfo honoured; directories `EISDIR`, read-only files
+  `EROFS`, `AT_REMOVEDIR` rejected until rmdir lands.
+- [x] Host verification: 120/120 kernel workspace tests including five
+  in-memory-volume FAT32 unlink tests.
+- [ ] QEMU guest acceptance for D60 (checklist in
+  `LINUX-L3-D60-UNLINK.md`); bare-metal/ISO/QEMU not run in the D60
+  environment.
+- [x] D61 rename: `renameat2` (plus `renameat` and legacy `rename`)
+  renames regular files within/across existing directories — 8.3
+  destination names, Linux replace semantics reusing the destination
+  slot and freeing its chain, `RENAME_NOREPLACE` honoured,
+  `RENAME_EXCHANGE`/`RENAME_WHITEOUT` rejected, publish-first
+  ordering, LFN source dropped / replaced LFN deleted; directories
+  `EISDIR`, read-only files `EROFS`.
+- [x] Host verification: 125/125 kernel workspace tests including five
+  in-memory-volume FAT32 rename tests.
+- [ ] QEMU guest acceptance for D61 (checklist in
+  `LINUX-L3-D61-RENAME.md`); bare-metal/ISO/QEMU not run in the D61
+  environment.
+- [x] D62 mkdir/rmdir: `mkdirat` (plus legacy `mkdir`) creates a
+  subdirectory — 8.3 name, one allocated zeroed cluster with
+  `.`/`..` entries (`..` = 0 for a root parent), parent entry
+  published last, full-parent growth, `ENOSPC` pre-counted
+  unchanged — and `unlinkat` with `AT_REMOVEDIR` (plus legacy
+  `rmdir`) removes an empty directory entry-first, freeing its
+  chain and deleting its LFN sequence; non-empty `ENOTEMPTY`,
+  file `ENOTDIR`, root/`.`/`..` `EINVAL`, read-only `EROFS`.
+- [x] Host verification: 131/131 kernel workspace tests including six
+  in-memory-volume FAT32 mkdir/rmdir tests.
+- [ ] QEMU guest acceptance for D62 (checklist in
+  `LINUX-L3-D62-MKDIR-RMDIR.md`); bare-metal release build passed
+  (nightly-2026-11-21, x86_64-unknown-none), ISO/QEMU not run in the
+  D62 environment.
+- [ ] Next: directory rename (completing the rename family: `..`
+  fix-up on cross-parent moves, own-subtree cycle refusal,
+  empty-directory destination replacement) and long-name creation,
+  per-process cwd, then terminal/shell.

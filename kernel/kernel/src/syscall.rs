@@ -139,6 +139,191 @@ extern "C" fn linux_syscall_dispatch(frame: *mut LinuxSyscallFrame) {
                 Err(_) => -11, // EAGAIN
             }
         }
+        number if number == aera_linux_abi::Syscall::Unlinkat as u64 => {
+            let mut path_bytes = [0u8; 512];
+            let path_len = match copy_linux_path(frame.rsi, &mut path_bytes) {
+                Ok(length) => length,
+                Err(errno) => {
+                    frame.rax = errno as u64;
+                    return;
+                }
+            };
+            let path = match core::str::from_utf8(&path_bytes[..path_len]) {
+                Ok(value) => value,
+                Err(_) => {
+                    frame.rax = (-22i64) as u64;
+                    return;
+                }
+            };
+            match crate::process::with_process_manager(|manager| {
+                manager.linux_unlinkat_current(
+                    frame.rdi as u32 as i32 as i64,
+                    path,
+                    frame.rdx,
+                )
+            }) {
+                Ok(Ok(())) => 0,
+                Ok(Err(errno)) => errno,
+                Err(_) => -11, // EAGAIN
+            }
+        }
+        number if number == aera_linux_abi::Syscall::Unlink as u64 => {
+            // Legacy unlink(path): unlinkat against AT_FDCWD, no flags.
+            let mut path_bytes = [0u8; 512];
+            let path_len = match copy_linux_path(frame.rdi, &mut path_bytes) {
+                Ok(length) => length,
+                Err(errno) => {
+                    frame.rax = errno as u64;
+                    return;
+                }
+            };
+            let path = match core::str::from_utf8(&path_bytes[..path_len]) {
+                Ok(value) => value,
+                Err(_) => {
+                    frame.rax = (-22i64) as u64;
+                    return;
+                }
+            };
+            match crate::process::with_process_manager(|manager| {
+                manager.linux_unlinkat_current(
+                    aera_linux_abi::LINUX_AT_FDCWD as i64,
+                    path,
+                    0,
+                )
+            }) {
+                Ok(Ok(())) => 0,
+                Ok(Err(errno)) => errno,
+                Err(_) => -11, // EAGAIN
+            }
+        }
+        number if number == aera_linux_abi::Syscall::Mkdirat as u64
+            || number == aera_linux_abi::Syscall::Mkdir as u64 =>
+        {
+            // mkdirat(dirfd, path, mode) and legacy mkdir(path, mode)
+            // against AT_FDCWD (D62). The mode argument is not
+            // plumbed through: FAT32 has no Unix permission bits.
+            let legacy = number == aera_linux_abi::Syscall::Mkdir as u64;
+            let (dirfd, path_ptr) = if legacy {
+                (aera_linux_abi::LINUX_AT_FDCWD as i64, frame.rdi)
+            } else {
+                (frame.rdi as u32 as i32 as i64, frame.rsi)
+            };
+            let mut path_bytes = [0u8; 512];
+            let path_len = match copy_linux_path(path_ptr, &mut path_bytes) {
+                Ok(length) => length,
+                Err(errno) => {
+                    frame.rax = errno as u64;
+                    return;
+                }
+            };
+            let path = match core::str::from_utf8(&path_bytes[..path_len]) {
+                Ok(value) => value,
+                Err(_) => {
+                    frame.rax = (-22i64) as u64;
+                    return;
+                }
+            };
+            match crate::process::with_process_manager(|manager| {
+                manager.linux_mkdirat_current(dirfd, path)
+            }) {
+                Ok(Ok(())) => 0,
+                Ok(Err(errno)) => errno,
+                Err(_) => -11, // EAGAIN
+            }
+        }
+        number if number == aera_linux_abi::Syscall::Rmdir as u64 => {
+            // Legacy rmdir(path): unlinkat against AT_FDCWD with
+            // AT_REMOVEDIR (D62).
+            let mut path_bytes = [0u8; 512];
+            let path_len = match copy_linux_path(frame.rdi, &mut path_bytes) {
+                Ok(length) => length,
+                Err(errno) => {
+                    frame.rax = errno as u64;
+                    return;
+                }
+            };
+            let path = match core::str::from_utf8(&path_bytes[..path_len]) {
+                Ok(value) => value,
+                Err(_) => {
+                    frame.rax = (-22i64) as u64;
+                    return;
+                }
+            };
+            match crate::process::with_process_manager(|manager| {
+                manager.linux_unlinkat_current(
+                    aera_linux_abi::LINUX_AT_FDCWD as i64,
+                    path,
+                    aera_linux_abi::LINUX_AT_REMOVEDIR,
+                )
+            }) {
+                Ok(Ok(())) => 0,
+                Ok(Err(errno)) => errno,
+                Err(_) => -11, // EAGAIN
+            }
+        }
+        number if number == aera_linux_abi::Syscall::Renameat2 as u64
+            || number == aera_linux_abi::Syscall::Renameat as u64
+            || number == aera_linux_abi::Syscall::Rename as u64 =>
+        {
+            // renameat2(olddirfd, old, newdirfd, new, flags),
+            // renameat(olddirfd, old, newdirfd, new), and legacy
+            // rename(old, new) against AT_FDCWD with no flags (D61).
+            let legacy = number == aera_linux_abi::Syscall::Rename as u64;
+            let (old_dirfd, old_ptr, new_dirfd, new_ptr, flags) = if legacy {
+                (
+                    aera_linux_abi::LINUX_AT_FDCWD as i64,
+                    frame.rdi,
+                    aera_linux_abi::LINUX_AT_FDCWD as i64,
+                    frame.rsi,
+                    0,
+                )
+            } else {
+                (
+                    frame.rdi as u32 as i32 as i64,
+                    frame.rsi,
+                    frame.rdx as u32 as i32 as i64,
+                    frame.r10,
+                    if number == aera_linux_abi::Syscall::Renameat2 as u64 {
+                        frame.r8
+                    } else {
+                        0
+                    },
+                )
+            };
+            let mut old_bytes = [0u8; 512];
+            let old_len = match copy_linux_path(old_ptr, &mut old_bytes) {
+                Ok(length) => length,
+                Err(errno) => {
+                    frame.rax = errno as u64;
+                    return;
+                }
+            };
+            let mut new_bytes = [0u8; 512];
+            let new_len = match copy_linux_path(new_ptr, &mut new_bytes) {
+                Ok(length) => length,
+                Err(errno) => {
+                    frame.rax = errno as u64;
+                    return;
+                }
+            };
+            let (old_path, new_path) = match (
+                core::str::from_utf8(&old_bytes[..old_len]),
+                core::str::from_utf8(&new_bytes[..new_len]),
+            ) {
+                (Ok(old_path), Ok(new_path)) => (old_path, new_path),
+                _ => {
+                    frame.rax = (-22i64) as u64;
+                    return;
+                }
+            };
+            match crate::process::with_process_manager(|manager| {
+                manager.linux_renameat_current(old_dirfd, old_path, new_dirfd, new_path, flags)
+            }) {
+                Ok(Ok(())) => 0,
+                Ok(Err(errno)) => errno,
+                Err(_) => -11, // EAGAIN
+            }
+        }
         number if number == aera_linux_abi::Syscall::Newfstatat as u64 => {
             let mut path_bytes = [0u8; 512];
             let path_len = match copy_linux_path(frame.rsi, &mut path_bytes) {
@@ -615,7 +800,7 @@ fn copy_linux_path(address: u64, output: &mut [u8]) -> Result<usize, i64> {
         }
         let byte = unsafe { core::ptr::read_volatile(current as *const u8) };
         if byte == 0 {
-            // Empty paths are returned as length 0: openat/readlink map
+            // Empty paths are returned as length 0: openat/unlinkat/readlink map
             // them to ENOENT, newfstatat honours AT_EMPTY_PATH.
             return Ok(index);
         }

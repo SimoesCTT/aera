@@ -719,7 +719,19 @@ directory-mutation slice — `O_CREAT`/`O_EXCL`/`O_TRUNC` for regular files
 (8.3 entry creation, deleted-slot reuse, full-directory growth,
 chain-freeing truncate) — host-tested at 115/115 workspace tests with no
 QEMU run claimed; see `doc/LINUX-L3-D59-CREATE-TRUNCATE.md`.
-Unlink/rename/mkdir and long-name creation remain next.
+D60 (2026-12-16) adds `unlinkat` (and legacy `unlink`) for regular
+files — entry plus validated LFN sequence deleted entry-first, chain
+freed — host-tested at 120/120 workspace tests with no QEMU run
+claimed; see `doc/LINUX-L3-D60-UNLINK.md`. D61 (2026-12-17) adds
+`renameat2` (plus `renameat`/legacy `rename`) for regular files —
+within/across directories, Linux replace semantics,
+`RENAME_NOREPLACE` honoured — host-tested at 125/125 workspace tests
+with no QEMU run claimed; see `doc/LINUX-L3-D61-RENAME.md`. D62
+(2026-12-18) adds `mkdirat`/`mkdir` and `AT_REMOVEDIR`/`rmdir` —
+subdirectory creation with `.`/`..` entries and empty-directory
+removal freeing the chain — host-tested at 131/131 workspace tests
+with no QEMU run claimed; see `doc/LINUX-L3-D62-MKDIR-RMDIR.md`.
+Directory rename and long-name creation remain next.
 
 
 ## Unified project package

@@ -53,7 +53,9 @@ future guest fixture run.
 
 ## Limits (unchanged boundaries)
 
-- Still no unlink/delete, rename, mkdir/rmdir, or long-name creation.
+- Still no unlink/delete (superseded by D60, see
+  `LINUX-L3-D60-UNLINK.md`), rename, mkdir/rmdir, or long-name
+  creation.
   Directory-entry timestamps are not updated.
 - No journaling: a crash or I/O error mid-create/mid-truncate can leave
   an orphaned directory cluster or orphaned file clusters, reclaimable

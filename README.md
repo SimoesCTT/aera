@@ -2,11 +2,46 @@
 
 # AERA OS
 
-**A bare-metal x86-64 operating system written in Rust (`no_std`).**
+**For systems builders who want to read, hack on, and help prove a
+bare-metal x86-64 operating system written in Rust (`no_std`) — kernel,
+firmware, and package format in one tree.**
 
-AERA is building toward debranded Fedora userspace running directly on the
-AERA kernel instead of Linux, while preserving AERA's native capability-based
-ABI as a distinct personality.
+If you build operating systems, kernels, firmware, or low-level Rust, AERA
+is for you: process/address-space isolation, scheduling, IPC, capabilities,
+storage, graphics, input, SMP work, and an incremental Linux x86-64 ABI
+personality alongside AERA's native capability-based ABI, with the test and
+QEMU evidence kept in-tree so you can check every claim at its recorded
+scope. The long-term direction is debranded Fedora userspace running
+directly on the AERA kernel instead of Linux.
+
+If you need a finished desktop to install and use today, AERA is **not for
+you yet** — see the honest maturity note below. Come back when the
+terminal/shell/userspace work lands, or stay and help build it.
+
+> **Honest maturity (D62, 2026-12-18):** bootable research software, **not
+> a finished desktop OS and not physical-PC certified**. The kernel boots
+> via **Limine** (UEFI) in QEMU; **FerriFirm**, the companion Rust firmware,
+> does not yet hand off to the kernel. D57–D62 (process file handles, FAT32
+> growth, create/truncate, unlink, rename, mkdir/rmdir) are host-tested
+> with no QEMU run claimed for those increments. See
+> `kernel/doc/PROJECT-STATUS-AND-INTEGRATION.md` for the verified state and
+> known omissions.
+
+## Proof, not promises
+
+Tests are the receipt. Current recorded state:
+
+| Check | Result | Scope |
+|---|---|---|
+| Kernel workspace host tests | **131/131** | D62 `mkdir`/`rmdir` increment, 2026-12-18 |
+| Galvin host tests | **3/3** | Package format / installer |
+| FerriFirm host subcrates | **51/51** | Firmware SEC/PEI/DXE components |
+| D56 consolidation verifier | **PASS** | Single-tree integrity |
+| QEMU guest runtime | D55 accepted (98/98 at that scope) | **No QEMU run claimed for D57–D62** |
+
+Reproduce the host side yourself — see [Build & verify](#build--verify)
+below. A passing host test is not QEMU acceptance, and QEMU acceptance is
+not physical-PC certification; this project records those separately.
 
 ## What is here
 
@@ -20,13 +55,6 @@ ABI as a distinct personality.
 - **QRE** — bounded, allocation-free quantum/retrocausal-engine research core.
 - **Evidence** — milestone records and QEMU/host verification artifacts kept
   with the source so claims can be checked against their recorded scope.
-
-> **Honest current state (D56, 2026-11-29):** this is a source consolidation
-> milestone, not a completed desktop OS and not physical-PC certified.
-> The kernel currently boots via **Limine** (UEFI). **FerriFirm**, the companion
-> Rust firmware, does not yet hand off to the kernel. See
-> `kernel/doc/PROJECT-STATUS-AND-INTEGRATION.md` for the verified state and
-> known omissions.
 
 ## Layout
 
@@ -81,11 +109,12 @@ and directory handles on the persistent FAT32 root (`getdents64`,
 directory-relative lookup, `dup2`/`dup3`, `fcntl`, `O_CLOEXEC`/`O_APPEND`),
 host-tested with no QEMU run claimed yet; see
 `kernel/doc/LINUX-L3-D57-PROCESS-FILE-HANDLES.md`. D58 adds FAT32 cluster
-allocation/file growth and D59 the first directory-mutation slice
-(`O_CREAT`/`O_EXCL`/`O_TRUNC`), both host-tested (115/115 kernel workspace
-tests) with no QEMU run claimed. The next implementation focus is
-unlink/rename/mkdir and long-name creation, followed by
-terminal/shell/userspace work. See
+allocation/file growth, D59 the first directory-mutation slice
+(`O_CREAT`/`O_EXCL`/`O_TRUNC`), D60 `unlinkat`, D61 `renameat2`
+for regular files, and D62 `mkdirat`/`rmdir`, all host-tested
+(131/131 kernel workspace tests) with no QEMU run claimed. The next
+implementation focus is directory rename and long-name creation,
+followed by terminal/shell/userspace work. See
 [`kernel/doc/CONSOLIDATED-ROADMAP.md`](kernel/doc/CONSOLIDATED-ROADMAP.md).
 
 ## More from SimoesCTT

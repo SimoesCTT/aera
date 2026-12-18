@@ -16,6 +16,7 @@ pub enum FsError {
     IsDirectory,
     ReadOnly,
     AlreadyExists,
+    DirectoryNotEmpty,
     NameTooLong,
     OutOfSpace,
     FileTooLarge,
@@ -104,6 +105,44 @@ pub trait FileSystem {
     /// Truncate an existing regular file to zero length, releasing its
     /// storage (D59 `O_TRUNC`).
     fn truncate(&mut self, _path: &str) -> Result<(), FsError> {
+        Err(FsError::ReadOnly)
+    }
+
+    /// Delete a regular file, releasing its storage (D60 `unlinkat`).
+    /// Directories are `IsDirectory`; use `rmdir` for those (D62).
+    /// Drivers override this only with safe write support.
+    fn unlink(&mut self, _path: &str) -> Result<(), FsError> {
+        Err(FsError::ReadOnly)
+    }
+
+    /// Create a new subdirectory in an existing parent directory
+    /// (D62 `mkdirat`). An existing node is `AlreadyExists`. Drivers
+    /// override this only with safe write support.
+    fn mkdir(&mut self, _path: &str) -> Result<(), FsError> {
+        Err(FsError::ReadOnly)
+    }
+
+    /// Remove an empty directory, releasing its storage (D62
+    /// `unlinkat` with `AT_REMOVEDIR` / legacy `rmdir`). A non-empty
+    /// directory is `DirectoryNotEmpty`; a regular file is
+    /// `NotDirectory`. Drivers override this only with safe write
+    /// support.
+    fn rmdir(&mut self, _path: &str) -> Result<(), FsError> {
+        Err(FsError::ReadOnly)
+    }
+
+    /// Rename a regular file within/across existing directories
+    /// (D61 `renameat2`). With `replace`, an existing regular-file
+    /// destination is replaced and its storage released; without it,
+    /// an existing destination is `AlreadyExists`. Directories are
+    /// `IsDirectory` in this slice. Drivers override this only with
+    /// safe write support.
+    fn rename(
+        &mut self,
+        _old_path: &str,
+        _new_path: &str,
+        _replace: bool,
+    ) -> Result<(), FsError> {
         Err(FsError::ReadOnly)
     }
 
@@ -200,6 +239,26 @@ pub fn root_create_file(path: &str) -> Result<(), FsError> {
 /// Truncate a regular file on the persistent root to zero length (D59).
 pub fn root_truncate(path: &str) -> Result<(), FsError> {
     with_root_fs(|filesystem| FileSystem::truncate(filesystem, path))
+}
+
+/// Delete a regular file on the persistent root (D60).
+pub fn root_unlink(path: &str) -> Result<(), FsError> {
+    with_root_fs(|filesystem| FileSystem::unlink(filesystem, path))
+}
+
+/// Create a new subdirectory on the persistent root (D62).
+pub fn root_mkdir(path: &str) -> Result<(), FsError> {
+    with_root_fs(|filesystem| FileSystem::mkdir(filesystem, path))
+}
+
+/// Remove an empty directory from the persistent root (D62).
+pub fn root_rmdir(path: &str) -> Result<(), FsError> {
+    with_root_fs(|filesystem| FileSystem::rmdir(filesystem, path))
+}
+
+/// Rename a regular file on the persistent root (D61).
+pub fn root_rename(old_path: &str, new_path: &str, replace: bool) -> Result<(), FsError> {
+    with_root_fs(|filesystem| FileSystem::rename(filesystem, old_path, new_path, replace))
 }
 
 /// Flush the mounted root filesystem's block device.

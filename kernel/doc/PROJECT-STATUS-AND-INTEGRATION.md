@@ -157,6 +157,36 @@ files in existing directories (FAT 8.3 entries only; longer names are
 `ENAMETOOLONG`), reusing deleted slots, re-terminating converted
 terminators, and growing a full directory by one cluster; `O_TRUNC`
 truncates regular files and frees their chains, publishing the entry
-before freeing. See `LINUX-L3-D59-CREATE-TRUNCATE.md`. Still no
-unlink/rename/mkdir, long-name creation, or per-process cwd. Next focus:
-unlink/rename/mkdir, then userspace terminal/shell work.
+before freeing. See `LINUX-L3-D59-CREATE-TRUNCATE.md`.
+
+D60 (2026-12-16, host-tested source milestone; no QEMU run claimed) adds
+`unlinkat` (and legacy `unlink`) for regular files: the short entry and
+its validated preceding LFN sequence are marked deleted entry-first,
+then the whole cluster chain is freed with FAT mirroring and FSInfo
+invalidation honoured; directories are `EISDIR`, read-only files
+`EROFS`, and `AT_REMOVEDIR` is rejected until rmdir lands. See
+`LINUX-L3-D60-UNLINK.md`.
+
+D61 (2026-12-17, host-tested source milestone; no QEMU run claimed)
+adds `renameat2` (plus `renameat` and legacy `rename`) for regular
+files within/across existing directories: 8.3 destination names,
+Linux replace semantics (destination slot reused, its LFN sequence
+deleted and chain freed), `RENAME_NOREPLACE` honoured and
+`RENAME_EXCHANGE`/`RENAME_WHITEOUT` rejected, publish-first ordering
+with both chains validated before any change; directories are
+`EISDIR` and read-only files `EROFS`. See
+`LINUX-L3-D61-RENAME.md`.
+
+D62 (2026-12-18, host-tested source milestone; no QEMU run claimed)
+adds `mkdirat` (plus legacy `mkdir`) and `unlinkat` with
+`AT_REMOVEDIR` (plus legacy `rmdir`): mkdir allocates and zeroes one
+cluster with `.`/`..` entries (`..` = 0 for a root parent) and
+publishes the parent entry last, growing a full parent and
+pre-counting clusters so `ENOSPC` changes nothing; rmdir removes
+only empty directories entry-first, deleting any LFN sequence and
+freeing the chain, with non-empty `ENOTEMPTY`, file `ENOTDIR`,
+root/`.`/`..` `EINVAL`, and read-only `EROFS`. See
+`LINUX-L3-D62-MKDIR-RMDIR.md`. Still no directory rename, long-name
+creation, or per-process cwd, and descriptors remain path-based (an
+unlinked, renamed, or removed open node is not followed). Next
+focus: directory rename, then userspace terminal/shell work.

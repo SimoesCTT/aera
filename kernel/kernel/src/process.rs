@@ -516,6 +516,7 @@ fn linux_fs_errno(error: crate::vfs::FsError) -> i64 {
         FsError::IsDirectory => -21,                         // EISDIR
         FsError::ReadOnly => -30,                            // EROFS
         FsError::AlreadyExists => -17,                       // EEXIST
+        FsError::DirectoryNotEmpty => -39,                   // ENOTEMPTY
         FsError::NameTooLong => -36,                         // ENAMETOOLONG
         FsError::OutOfSpace => -28,                          // ENOSPC
         FsError::FileTooLarge => -27,                        // EFBIG
@@ -1034,6 +1035,135 @@ impl ProcessManager {
         .map_err(|_| -24i64)?;
         self.get_mut(pid).ok_or(-3i64)?.linux_fds[slot] = Some(descriptor);
         Ok(slot as u64)
+    }
+
+    /// Linux unlinkat for the persistent root (D60), also serving the
+    /// legacy unlink syscall with AT_FDCWD. Without flags it deletes
+    /// regular files only: a directory is EISDIR, a
+    /// read-only-attribute file is EROFS, a missing path is ENOENT.
+    /// With AT_REMOVEDIR (D62, also serving legacy rmdir) it removes
+    /// an empty directory instead: a regular file is ENOTDIR, a
+    /// non-empty directory ENOTEMPTY, the root and a final `.`/`..`
+    /// EINVAL. Unknown flags are EINVAL, never silently ignored.
+    /// Relative paths resolve against
+    /// AT_FDCWD (the VFS root cwd) or a directory descriptor, exactly
+    /// as openat. Descriptors are path-based in this slice, so a file
+    /// unlinked while open does not keep its data alive for that
+    /// descriptor (later reads resolve the path again); inode-based
+    /// open-file descriptions are a later gate.
+    pub(crate) fn linux_unlinkat_current(
+        &mut self,
+        dirfd: i64,
+        path: &str,
+        flags: u64,
+    ) -> Result<(), i64> {
+        if flags & !aera_linux_abi::LINUX_AT_REMOVEDIR != 0 {
+            return Err(-22); // EINVAL: unknown flags unsupported
+        }
+        if path.is_empty() {
+            return Err(-2); // ENOENT
+        }
+        if path.len() > LINUX_FD_PATH_MAX {
+            return Err(-36); // ENAMETOOLONG
+        }
+        if path.as_bytes().contains(&0) {
+            return Err(-22);
+        }
+        let pid = self.current_pid.ok_or(-3i64)?;
+        let mut resolved = [0u8; LINUX_FD_PATH_MAX];
+        let resolved_len = self.resolve_linux_path(pid, dirfd, path, &mut resolved)?;
+        let resolved_path =
+            core::str::from_utf8(&resolved[..resolved_len]).map_err(|_| -22i64)?;
+        if flags & aera_linux_abi::LINUX_AT_REMOVEDIR != 0 {
+            crate::vfs::root_rmdir(resolved_path).map_err(linux_fs_errno)
+        } else {
+            crate::vfs::root_unlink(resolved_path).map_err(linux_fs_errno)
+        }
+    }
+
+    /// Linux mkdirat for the persistent root (D62), also serving the
+    /// legacy mkdir syscall with AT_FDCWD. Creates a subdirectory in
+    /// an existing parent directory: an existing node (including
+    /// `.`/`..` and the root) is EEXIST, a missing parent ENOENT, a
+    /// parent file ENOTDIR, a name past 8.3 ENAMETOOLONG and an
+    /// unrepresentable or reserved name EINVAL, a read-only-attribute
+    /// parent EROFS. The mode argument is not plumbed through: FAT32
+    /// has no Unix permission bits to apply it to (as with openat).
+    /// Relative paths resolve against AT_FDCWD (the VFS root cwd) or
+    /// a directory descriptor, exactly as openat.
+    pub(crate) fn linux_mkdirat_current(
+        &mut self,
+        dirfd: i64,
+        path: &str,
+    ) -> Result<(), i64> {
+        if path.is_empty() {
+            return Err(-2); // ENOENT
+        }
+        if path.len() > LINUX_FD_PATH_MAX {
+            return Err(-36); // ENAMETOOLONG
+        }
+        if path.as_bytes().contains(&0) {
+            return Err(-22);
+        }
+        let pid = self.current_pid.ok_or(-3i64)?;
+        let mut resolved = [0u8; LINUX_FD_PATH_MAX];
+        let resolved_len = self.resolve_linux_path(pid, dirfd, path, &mut resolved)?;
+        let resolved_path =
+            core::str::from_utf8(&resolved[..resolved_len]).map_err(|_| -22i64)?;
+        crate::vfs::root_mkdir(resolved_path).map_err(linux_fs_errno)
+    }
+
+
+    /// Linux renameat2 for the persistent root (D61), also serving
+    /// renameat and the legacy rename syscall (both AT_FDCWD, no
+    /// flags). Regular files only: renaming a directory is EISDIR in
+    /// this slice, an existing regular-file destination is replaced
+    /// (its storage freed) unless RENAME_NOREPLACE is set, in which
+    /// case it is EEXIST; RENAME_EXCHANGE, RENAME_WHITEOUT, and
+    /// unknown flags are EINVAL, never silently ignored. The new
+    /// name must be a valid 8.3 name (ENAMETOOLONG/EINVAL otherwise).
+    /// Each path resolves against its own dirfd exactly as openat.
+    /// Descriptors are path-based in this slice, so a descriptor
+    /// opened before the rename still resolves the old path (ENOENT,
+    /// or a new file created there); inode-based open-file
+    /// descriptions are a later gate.
+    pub(crate) fn linux_renameat_current(
+        &mut self,
+        old_dirfd: i64,
+        old_path: &str,
+        new_dirfd: i64,
+        new_path: &str,
+        flags: u64,
+    ) -> Result<(), i64> {
+        if flags & !aera_linux_abi::LINUX_RENAME_NOREPLACE != 0 {
+            return Err(-22); // EINVAL: EXCHANGE/WHITEOUT/unknown flags
+        }
+        for path in [old_path, new_path] {
+            if path.is_empty() {
+                return Err(-2); // ENOENT
+            }
+            if path.len() > LINUX_FD_PATH_MAX {
+                return Err(-36); // ENAMETOOLONG
+            }
+            if path.as_bytes().contains(&0) {
+                return Err(-22);
+            }
+        }
+        let pid = self.current_pid.ok_or(-3i64)?;
+        let mut old_resolved = [0u8; LINUX_FD_PATH_MAX];
+        let old_len = self.resolve_linux_path(pid, old_dirfd, old_path, &mut old_resolved)?;
+        let mut new_resolved = [0u8; LINUX_FD_PATH_MAX];
+        let new_len = self.resolve_linux_path(pid, new_dirfd, new_path, &mut new_resolved)?;
+        let old_resolved_path =
+            core::str::from_utf8(&old_resolved[..old_len]).map_err(|_| -22i64)?;
+        let new_resolved_path =
+            core::str::from_utf8(&new_resolved[..new_len]).map_err(|_| -22i64)?;
+        crate::vfs::root_rename(
+            old_resolved_path,
+            new_resolved_path,
+            flags & aera_linux_abi::LINUX_RENAME_NOREPLACE == 0,
+        )
+        .map_err(linux_fs_errno)
     }
 
     /// Linux newfstatat for the persistent root. Relative paths resolve

@@ -84,7 +84,18 @@ pub struct LinuxStat {
 }
 
 pub const LINUX_AT_SYMLINK_NOFOLLOW: u64 = 0x100;
+/// unlinkat flag asking for directory removal instead of file unlink
+/// (implemented by D62, together with legacy `rmdir`). Any other
+/// unlinkat flag is rejected with EINVAL.
+pub const LINUX_AT_REMOVEDIR: u64 = 0x200;
 pub const LINUX_AT_EMPTY_PATH: u64 = 0x1000;
+/// renameat2 flags (D61). Only RENAME_NOREPLACE is implemented;
+/// RENAME_EXCHANGE and RENAME_WHITEOUT are named so the kernel can
+/// reject them explicitly with EINVAL instead of silently ignoring a
+/// request it cannot honour.
+pub const LINUX_RENAME_NOREPLACE: u64 = 1;
+pub const LINUX_RENAME_EXCHANGE: u64 = 2;
+pub const LINUX_RENAME_WHITEOUT: u64 = 4;
 pub const LINUX_S_IFMT: u32 = 0o170000;
 pub const LINUX_S_IFDIR: u32 = 0o040000;
 pub const LINUX_S_IFCHR: u32 = 0o020000;
@@ -361,10 +372,14 @@ pub enum Syscall {
     ClockGettime = 228,
     ExitGroup = 231,
     Openat = 257,
+    Mkdirat = 258,
     Newfstatat = 262,
+    Unlinkat = 263,
+    Renameat = 264,
     Dup3 = 292,
     SetRobustList = 273,
     Prlimit64 = 302,
+    Renameat2 = 316,
     Getrandom = 318,
     Statx = 332,
 }
@@ -448,6 +463,22 @@ mod tests {
         assert_eq!(Syscall::Fcntl as u64, 72);
         assert_eq!(Syscall::Getdents64 as u64, 217);
         assert_eq!(Syscall::Dup3 as u64, 292);
+        // D60 unlink: legacy unlink and unlinkat.
+        assert_eq!(Syscall::Unlink as u64, 87);
+        assert_eq!(Syscall::Unlinkat as u64, 263);
+        assert_eq!(LINUX_AT_REMOVEDIR, 0x200);
+        // D61 rename: legacy rename, renameat, renameat2 and its flags.
+        assert_eq!(Syscall::Rename as u64, 82);
+        assert_eq!(Syscall::Renameat as u64, 264);
+        assert_eq!(Syscall::Renameat2 as u64, 316);
+        assert_eq!(LINUX_RENAME_NOREPLACE, 1);
+        assert_eq!(LINUX_RENAME_EXCHANGE, 2);
+        assert_eq!(LINUX_RENAME_WHITEOUT, 4);
+        // D62 mkdir/rmdir: legacy mkdir/rmdir and mkdirat; AT_REMOVEDIR
+        // is asserted with the D60 unlink numbers above.
+        assert_eq!(Syscall::Mkdir as u64, 83);
+        assert_eq!(Syscall::Rmdir as u64, 84);
+        assert_eq!(Syscall::Mkdirat as u64, 258);
     }
     #[test]
     fn linux_l3_open_mode_contract_matches_x86_64() {
