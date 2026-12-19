@@ -730,8 +730,13 @@ with no QEMU run claimed; see `doc/LINUX-L3-D61-RENAME.md`. D62
 (2026-12-18) adds `mkdirat`/`mkdir` and `AT_REMOVEDIR`/`rmdir` —
 subdirectory creation with `.`/`..` entries and empty-directory
 removal freeing the chain — host-tested at 131/131 workspace tests
-with no QEMU run claimed; see `doc/LINUX-L3-D62-MKDIR-RMDIR.md`.
-Directory rename and long-name creation remain next.
+with no QEMU run claimed; see `doc/LINUX-L3-D62-MKDIR-RMDIR.md`. D63
+(2026-12-19) completes the rename family with directory rename —
+cross-parent moves with `..` fix-up, own-subtree refusal, and
+empty-directory destination replacement — host-tested at 137/137
+workspace tests with no QEMU run claimed; see
+`doc/LINUX-L3-D63-DIRECTORY-RENAME.md`. Long-name creation and
+per-process cwd remain next.
 
 
 ## Unified project package

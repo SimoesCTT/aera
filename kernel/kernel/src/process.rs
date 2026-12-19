@@ -1114,15 +1114,19 @@ impl ProcessManager {
     }
 
 
-    /// Linux renameat2 for the persistent root (D61), also serving
-    /// renameat and the legacy rename syscall (both AT_FDCWD, no
-    /// flags). Regular files only: renaming a directory is EISDIR in
-    /// this slice, an existing regular-file destination is replaced
-    /// (its storage freed) unless RENAME_NOREPLACE is set, in which
-    /// case it is EEXIST; RENAME_EXCHANGE, RENAME_WHITEOUT, and
-    /// unknown flags are EINVAL, never silently ignored. The new
-    /// name must be a valid 8.3 name (ENAMETOOLONG/EINVAL otherwise).
-    /// Each path resolves against its own dirfd exactly as openat.
+    /// Linux renameat2 for the persistent root (D61 regular files,
+    /// D63 directories), also serving renameat and the legacy
+    /// rename syscall (both AT_FDCWD, no flags). An existing
+    /// destination of the same kind is replaced (its storage
+    /// freed; a replaced directory must be empty, else ENOTEMPTY)
+    /// unless RENAME_NOREPLACE is set, in which case it is EEXIST;
+    /// renaming a directory into its own subtree is EINVAL, a
+    /// directory onto a regular file ENOTDIR, and a regular file
+    /// onto a directory EISDIR. RENAME_EXCHANGE, RENAME_WHITEOUT,
+    /// and unknown flags are EINVAL, never silently ignored. The
+    /// new name must be a valid 8.3 name (ENAMETOOLONG/EINVAL
+    /// otherwise). Each path resolves against its own dirfd
+    /// exactly as openat.
     /// Descriptors are path-based in this slice, so a descriptor
     /// opened before the rename still resolves the old path (ENOENT,
     /// or a new file created there); inode-based open-file

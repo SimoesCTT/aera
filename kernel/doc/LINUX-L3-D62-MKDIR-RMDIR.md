@@ -81,8 +81,9 @@ the acceptance checklist below is for a future guest fixture run.
 
 ## Limits (unchanged boundaries)
 
-- Still no directory rename, long-name creation, or per-process
-  cwd. Directory-entry timestamps are not updated.
+- Still no directory rename (superseded by D63, see
+  `LINUX-L3-D63-DIRECTORY-RENAME.md`), long-name creation, or
+  per-process cwd. Directory-entry timestamps are not updated.
 - Descriptors are path-based in this slice, so a descriptor opened
   on a directory before `rmdir` still resolves the old path
   afterwards (`ENOENT`, or a new directory created at that path)

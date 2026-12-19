@@ -18,11 +18,12 @@ If you need a finished desktop to install and use today, AERA is **not for
 you yet** — see the honest maturity note below. Come back when the
 terminal/shell/userspace work lands, or stay and help build it.
 
-> **Honest maturity (D62, 2026-12-18):** bootable research software, **not
+> **Honest maturity (D63, 2026-12-19):** bootable research software, **not
 > a finished desktop OS and not physical-PC certified**. The kernel boots
 > via **Limine** (UEFI) in QEMU; **FerriFirm**, the companion Rust firmware,
-> does not yet hand off to the kernel. D57–D62 (process file handles, FAT32
-> growth, create/truncate, unlink, rename, mkdir/rmdir) are host-tested
+> does not yet hand off to the kernel. D57–D63 (process file handles, FAT32
+> growth, create/truncate, unlink, rename, mkdir/rmdir, directory
+> rename) are host-tested
 > with no QEMU run claimed for those increments. See
 > `kernel/doc/PROJECT-STATUS-AND-INTEGRATION.md` for the verified state and
 > known omissions.
@@ -33,11 +34,11 @@ Tests are the receipt. Current recorded state:
 
 | Check | Result | Scope |
 |---|---|---|
-| Kernel workspace host tests | **131/131** | D62 `mkdir`/`rmdir` increment, 2026-12-18 |
+| Kernel workspace host tests | **137/137** | D63 directory-rename increment, 2026-12-19 |
 | Galvin host tests | **3/3** | Package format / installer |
 | FerriFirm host subcrates | **51/51** | Firmware SEC/PEI/DXE components |
 | D56 consolidation verifier | **PASS** | Single-tree integrity |
-| QEMU guest runtime | D55 accepted (98/98 at that scope) | **No QEMU run claimed for D57–D62** |
+| QEMU guest runtime | D55 accepted (98/98 at that scope) | **No QEMU run claimed for D57–D63** |
 
 Reproduce the host side yourself — see [Build & verify](#build--verify)
 below. A passing host test is not QEMU acceptance, and QEMU acceptance is
@@ -111,9 +112,10 @@ host-tested with no QEMU run claimed yet; see
 `kernel/doc/LINUX-L3-D57-PROCESS-FILE-HANDLES.md`. D58 adds FAT32 cluster
 allocation/file growth, D59 the first directory-mutation slice
 (`O_CREAT`/`O_EXCL`/`O_TRUNC`), D60 `unlinkat`, D61 `renameat2`
-for regular files, and D62 `mkdirat`/`rmdir`, all host-tested
-(131/131 kernel workspace tests) with no QEMU run claimed. The next
-implementation focus is directory rename and long-name creation,
+for regular files, D62 `mkdirat`/`rmdir`, and D63 directory rename
+(completing the rename family), all host-tested
+(137/137 kernel workspace tests) with no QEMU run claimed. The next
+implementation focus is long-name creation and per-process cwd,
 followed by terminal/shell/userspace work. See
 [`kernel/doc/CONSOLIDATED-ROADMAP.md`](kernel/doc/CONSOLIDATED-ROADMAP.md).
 

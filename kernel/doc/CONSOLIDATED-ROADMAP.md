@@ -420,7 +420,21 @@ and D51 drain/idle/IRQ regressions.
   `LINUX-L3-D62-MKDIR-RMDIR.md`); bare-metal release build passed
   (nightly-2026-11-21, x86_64-unknown-none), ISO/QEMU not run in the
   D62 environment.
-- [ ] Next: directory rename (completing the rename family: `..`
-  fix-up on cross-parent moves, own-subtree cycle refusal,
-  empty-directory destination replacement) and long-name creation,
-  per-process cwd, then terminal/shell.
+- [x] D63 directory rename: `renameat2` (plus `renameat` and legacy
+  `rename`) renames directories within/across existing directories,
+  completing the rename family — same-directory in place,
+  cross-parent publish with `..` fix-up (0 for a root parent),
+  own-subtree refusal `EINVAL` by `..`-chain ancestry,
+  empty-directory destination replacement (chain freed, LFN
+  deleted), non-empty destination `ENOTEMPTY`, directory onto file
+  `ENOTDIR`, file onto directory `EISDIR`, root/`.`/`..` `EINVAL`,
+  read-only source/destination/parents `EROFS`, full destination
+  growth with `ENOSPC` pre-counted unchanged.
+- [x] Host verification: 137/137 kernel workspace tests including six
+  in-memory-volume FAT32 directory-rename tests.
+- [ ] QEMU guest acceptance for D63 (checklist in
+  `LINUX-L3-D63-DIRECTORY-RENAME.md`); bare-metal release build
+  passed (nightly-2026-11-21, x86_64-unknown-none), ISO/QEMU not
+  run in the D63 environment.
+- [ ] Next: long-name creation, per-process cwd, then
+  terminal/shell.

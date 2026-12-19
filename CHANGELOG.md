@@ -14,6 +14,18 @@
 
 ### Added
 
+- D63 directory rename: `renameat2` (plus `renameat` and legacy
+  `rename`) now renames directories within/across existing
+  directories on the persistent FAT32 root, completing the rename
+  family — same-directory in place, cross-parent publish-first
+  with the moved directory's `..` entry fixed up (0 for a root
+  parent), renaming into its own subtree `EINVAL`,
+  empty-directory destination replacement freeing its chain and
+  deleting its LFN sequence, non-empty destination `ENOTEMPTY`,
+  directory onto file `ENOTDIR`, file onto directory `EISDIR`,
+  root/`.`/`..` `EINVAL`, read-only source/destination/parents
+  `EROFS`. Host-tested (kernel workspace 137/137); no QEMU run
+  claimed. See `kernel/doc/LINUX-L3-D63-DIRECTORY-RENAME.md`.
 - D62 mkdir/rmdir: `mkdirat` (syscall 258, plus legacy `mkdir` 83)
   creates a subdirectory on the persistent FAT32 root — 8.3 name,
   one allocated zeroed cluster with `.`/`..` entries (`..` = 0 for

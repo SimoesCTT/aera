@@ -54,9 +54,12 @@ below is for a future guest fixture run.
 - Errors: missing source, missing destination parent `ENOENT`; a
   destination parent that is a file `ENOTDIR`; a directory source or
   destination (including `/`) `EISDIR` — directory rename is a later
-  gate; a trailing slash on a regular file `ENOTDIR`, on a directory
-  `EISDIR`; `.`/`..` as either final component `EINVAL`; empty paths
-  `ENOENT`. A read-only-attribute source, or a read-only destination
+  gate (superseded by D63, see `LINUX-L3-D63-DIRECTORY-RENAME.md`:
+  directories rename, the root is `EINVAL`, and read-only parent
+  directories are also `EROFS`); a trailing slash on a regular file
+  `ENOTDIR`, on a directory `EISDIR` (D63 accepts it for
+  directories); `.`/`..` as either final component `EINVAL`; empty
+  paths `ENOENT`. A read-only-attribute source, or a read-only destination
   being replaced, is `EROFS`, matching the D58–D60 write policy on
   this volume (Linux would allow the rename when the directories are
   writable; FAT32 here has no directory permission bits to consult).
@@ -65,7 +68,8 @@ below is for a future guest fixture run.
 ## Limits (unchanged boundaries)
 
 - Still no mkdir/rmdir (superseded by D62, see
-  `LINUX-L3-D62-MKDIR-RMDIR.md`), directory rename, or long-name
+  `LINUX-L3-D62-MKDIR-RMDIR.md`), directory rename (superseded by
+  D63, see `LINUX-L3-D63-DIRECTORY-RENAME.md`), or long-name
   creation.
   Directory-entry timestamps are not updated.
 - Descriptors are path-based in this slice, so a descriptor opened
@@ -117,7 +121,9 @@ verify, in one boot, with serial markers:
       gone, source data under the destination name);
       `RENAME_NOREPLACE` on the same pair returns `EEXIST` changing
       nothing; `RENAME_EXCHANGE` returns `EINVAL`.
-- [ ] Renaming a directory returns `EISDIR`, a missing source
+- [ ] Renaming a directory returns `EISDIR` (superseded by D63:
+      directory rename succeeds; see its checklist), a missing
+      source
       `ENOENT`, and a long destination name `ENAMETOOLONG`, changing
       nothing.
 - [ ] A long-name file on the test disk renames to an 8.3 name and

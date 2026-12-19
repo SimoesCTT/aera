@@ -267,7 +267,8 @@ extern "C" fn linux_syscall_dispatch(frame: *mut LinuxSyscallFrame) {
         {
             // renameat2(olddirfd, old, newdirfd, new, flags),
             // renameat(olddirfd, old, newdirfd, new), and legacy
-            // rename(old, new) against AT_FDCWD with no flags (D61).
+            // rename(old, new) against AT_FDCWD with no flags
+            // (D61 files, D63 directories).
             let legacy = number == aera_linux_abi::Syscall::Rename as u64;
             let (old_dirfd, old_ptr, new_dirfd, new_ptr, flags) = if legacy {
                 (

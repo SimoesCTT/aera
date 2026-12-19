@@ -186,7 +186,22 @@ pre-counting clusters so `ENOSPC` changes nothing; rmdir removes
 only empty directories entry-first, deleting any LFN sequence and
 freeing the chain, with non-empty `ENOTEMPTY`, file `ENOTDIR`,
 root/`.`/`..` `EINVAL`, and read-only `EROFS`. See
-`LINUX-L3-D62-MKDIR-RMDIR.md`. Still no directory rename, long-name
-creation, or per-process cwd, and descriptors remain path-based (an
-unlinked, renamed, or removed open node is not followed). Next
-focus: directory rename, then userspace terminal/shell work.
+`LINUX-L3-D62-MKDIR-RMDIR.md`.
+
+D63 (2026-12-19, host-tested source milestone; no QEMU run claimed)
+completes the rename family: `renameat2` (plus `renameat` and legacy
+`rename`) renames directories within/across existing directories —
+same-directory in place, cross-parent publish-first with the moved
+directory's `..` entry fixed up to the new parent (0 for the root),
+renaming into its own subtree refused `EINVAL` by `..`-chain
+ancestry, an empty-directory destination replaced with its chain
+freed and LFN sequence deleted, a non-empty destination
+`ENOTEMPTY`, directory onto file `ENOTDIR`, file onto directory
+`EISDIR`, root/`.`/`..` `EINVAL`, and read-only
+source/destination/parent directories `EROFS` (extending D61's
+parent check to file renames too). See
+`LINUX-L3-D63-DIRECTORY-RENAME.md`. Still no long-name creation or
+per-process cwd, and descriptors remain path-based (an unlinked,
+renamed, or removed open node is not followed). Next focus:
+long-name creation, then per-process cwd and userspace
+terminal/shell work.

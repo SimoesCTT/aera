@@ -131,12 +131,12 @@ pub trait FileSystem {
         Err(FsError::ReadOnly)
     }
 
-    /// Rename a regular file within/across existing directories
-    /// (D61 `renameat2`). With `replace`, an existing regular-file
-    /// destination is replaced and its storage released; without it,
-    /// an existing destination is `AlreadyExists`. Directories are
-    /// `IsDirectory` in this slice. Drivers override this only with
-    /// safe write support.
+    /// Rename a regular file or directory within/across existing
+    /// directories (D61/D63 `renameat2`). With `replace`, an
+    /// existing destination of the same kind is replaced and its
+    /// storage released (a replaced directory must be empty);
+    /// without it, an existing destination is `AlreadyExists`.
+    /// Drivers override this only with safe write support.
     fn rename(
         &mut self,
         _old_path: &str,
@@ -256,7 +256,8 @@ pub fn root_rmdir(path: &str) -> Result<(), FsError> {
     with_root_fs(|filesystem| FileSystem::rmdir(filesystem, path))
 }
 
-/// Rename a regular file on the persistent root (D61).
+/// Rename a regular file or directory on the persistent root
+/// (D61/D63).
 pub fn root_rename(old_path: &str, new_path: &str, replace: bool) -> Result<(), FsError> {
     with_root_fs(|filesystem| FileSystem::rename(filesystem, old_path, new_path, replace))
 }
