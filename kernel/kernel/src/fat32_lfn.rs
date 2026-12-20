@@ -25,7 +25,7 @@ impl LfnState {
         self.active = false;
     }
 
-    fn short_checksum(name: &[u8; 11]) -> u8 {
+    pub(crate) fn short_checksum(name: &[u8; 11]) -> u8 {
         let mut sum = 0u8;
         for byte in name {
             sum = sum.rotate_right(1).wrapping_add(*byte);

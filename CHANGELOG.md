@@ -14,6 +14,19 @@
 
 ### Added
 
+- D64 long-name creation: `O_CREAT`, `mkdirat`, and `renameat2`
+  destinations now accept VFAT long names (up to 255 UTF-16
+  units) on the persistent FAT32 root, publishing an LFN entry
+  sequence plus a deterministic generated 8.3 alias (`~n`
+  collision-checked against short entries, volume labels, and
+  existing long names); 8.3 names keep short-only entries.
+  Contiguous slot-run allocation with re-termination,
+  multi-cluster directory growth with `ENOSPC` pre-counted
+  byte-identical, rename reusing a replaced destination's or
+  source's LFN sequence tail when long enough, invalid/reserved
+  names `EINVAL`, past 255 units `ENAMETOOLONG`. Host-tested
+  (kernel workspace 144/144); no QEMU run claimed. See
+  `kernel/doc/LINUX-L3-D64-LONG-NAME-CREATION.md`.
 - D63 directory rename: `renameat2` (plus `renameat` and legacy
   `rename`) now renames directories within/across existing
   directories on the persistent FAT32 root, completing the rename

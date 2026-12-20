@@ -924,8 +924,10 @@ impl ProcessManager {
     /// D57 supports access mode plus O_APPEND/O_CLOEXEC/O_NONBLOCK/
     /// O_DIRECTORY/O_LARGEFILE and directory-relative lookup; D59 adds
     /// O_CREAT (with O_EXCL) and O_TRUNC for regular files in existing
-    /// directories. Other mutation flags are rejected with EINVAL (see
-    /// `aera_linux_abi::parse_open_flags`). Directories are read-only:
+    /// directories; D64 creates long names with an LFN sequence plus
+    /// a generated 8.3 alias. Other mutation flags are rejected with
+    /// EINVAL (see `aera_linux_abi::parse_open_flags`). Directories
+    /// are read-only:
     /// a writable access mode on a directory is EISDIR, O_DIRECTORY on a
     /// regular file is ENOTDIR. The openat mode argument is not plumbed
     /// through: FAT32 has no Unix permission bits to apply it to.
@@ -1085,10 +1087,12 @@ impl ProcessManager {
     /// legacy mkdir syscall with AT_FDCWD. Creates a subdirectory in
     /// an existing parent directory: an existing node (including
     /// `.`/`..` and the root) is EEXIST, a missing parent ENOENT, a
-    /// parent file ENOTDIR, a name past 8.3 ENAMETOOLONG and an
-    /// unrepresentable or reserved name EINVAL, a read-only-attribute
-    /// parent EROFS. The mode argument is not plumbed through: FAT32
-    /// has no Unix permission bits to apply it to (as with openat).
+    /// parent file ENOTDIR, a long name past 255 UTF-16 units
+    /// ENAMETOOLONG and an invalid or reserved name EINVAL (D64
+    /// long-name creation; 8.3 names still create short entries), a
+    /// read-only-attribute parent EROFS. The mode argument is not
+    /// plumbed through: FAT32 has no Unix permission bits to apply
+    /// it to (as with openat).
     /// Relative paths resolve against AT_FDCWD (the VFS root cwd) or
     /// a directory descriptor, exactly as openat.
     pub(crate) fn linux_mkdirat_current(
@@ -1124,8 +1128,9 @@ impl ProcessManager {
     /// directory onto a regular file ENOTDIR, and a regular file
     /// onto a directory EISDIR. RENAME_EXCHANGE, RENAME_WHITEOUT,
     /// and unknown flags are EINVAL, never silently ignored. The
-    /// new name must be a valid 8.3 name (ENAMETOOLONG/EINVAL
-    /// otherwise). Each path resolves against its own dirfd
+    /// new name must be a valid 8.3 or long name (D64;
+    /// ENAMETOOLONG past 255 UTF-16 units, EINVAL for invalid or
+    /// reserved names). Each path resolves against its own dirfd
     /// exactly as openat.
     /// Descriptors are path-based in this slice, so a descriptor
     /// opened before the rename still resolves the old path (ENOENT,

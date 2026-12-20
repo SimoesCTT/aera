@@ -107,7 +107,8 @@ acceptance checklist below is for a future guest fixture run.
 
 ## Limits (unchanged boundaries)
 
-- Still no long-name creation or per-process cwd.
+- Still no long-name creation (superseded by D64; see
+  `LINUX-L3-D64-LONG-NAME-CREATION.md`) or per-process cwd.
   Directory-entry timestamps are not updated.
 - Descriptors are path-based in this slice, so a descriptor
   opened on a directory before a rename still resolves the old
@@ -178,8 +179,9 @@ verify, in one boot, with serial markers:
       `EEXIST`; all changing nothing on failure.
 - [ ] Renaming a directory into its own subtree returns
       `EINVAL`, a directory onto a file `ENOTDIR`, a file onto a
-      directory `EISDIR`, and a long destination name
-      `ENAMETOOLONG`, changing nothing.
+      directory `EISDIR`, and an invalid destination name
+      `EINVAL` (long destination names are D64), changing
+      nothing.
 - [ ] A long-name directory on the test disk renames to an 8.3
       name and both FAT copies agree afterwards on the mirrored
       volume.

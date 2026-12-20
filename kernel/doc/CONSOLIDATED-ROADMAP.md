@@ -5,7 +5,7 @@
 | D37 kernel | D37-C-R7 ACCEPTED: guarded per-CPU NMI IST2, GS-relative entry counters, xAPIC NMI injection, BSP/AP runtime probes, AP IRETQ return and follow-up IPI, and stack-canary verification passed in four-CPU QEMU | D37-C-R7 Fedora 45 formatting, 51 workspace tests, release build, exact-kernel ISO verification and `[SMP-NMI] PASS` QEMU runtime acceptance completed |
 | FerriFirm | SEC/PEI/DXE source integrated under `firmware/ferrifirm`; current DXE halts | Versioned boot handoff + AERA native entry |
 | Native boot | Limine is still the active AERA boot contract | Keep Limine path while implementing and testing FerriFirm handoff |
-| Linux ABI | L1/L2-A/L2-B/L3-A/L3-B/L3-C and D43-D52 accepted by supplied Fedora 45 host-QEMU runs; D53-R2-R2-R4 accepted with 95 workspace tests and Ring-3 reverse-order finalization; D54 mapping-protection guest checks and D55 deliberate CPL3 #UD containment passed in supplied Fedora 45 serial evidence; D55 passed 98/98 workspace tests, while the post-QEMU disk-verifier transcript was not supplied; D56 consolidates the source into one authoritative project root | D57 process-owned file/directory handles, D58 FAT32 cluster allocation/file growth, and D59 O_CREAT/O_EXCL/O_TRUNC directory mutation (first slice) implemented and host-tested (115/115 workspace tests; see `LINUX-L3-D57-PROCESS-FILE-HANDLES.md`, `LINUX-L3-D58-FAT32-FILE-GROWTH.md`, and `LINUX-L3-D59-CREATE-TRUNCATE.md`); rerun the D55 full Fedora 45 build/test/ISO/QEMU/postflight gate plus the D57/D58/D59 guest checklists; then unlink/rename/mkdir and long-name creation |
+| Linux ABI | L1/L2-A/L2-B/L3-A/L3-B/L3-C and D43-D52 accepted by supplied Fedora 45 host-QEMU runs; D53-R2-R2-R4 accepted with 95 workspace tests and Ring-3 reverse-order finalization; D54 mapping-protection guest checks and D55 deliberate CPL3 #UD containment passed in supplied Fedora 45 serial evidence; D55 passed 98/98 workspace tests, while the post-QEMU disk-verifier transcript was not supplied; D56 consolidates the source into one authoritative project root | D57 process-owned file/directory handles, D58 FAT32 cluster allocation/file growth, and D59 O_CREAT/O_EXCL/O_TRUNC directory mutation (first slice) implemented and host-tested (115/115 workspace tests; see `LINUX-L3-D57-PROCESS-FILE-HANDLES.md`, `LINUX-L3-D58-FAT32-FILE-GROWTH.md`, and `LINUX-L3-D59-CREATE-TRUNCATE.md`); rerun the D55 full Fedora 45 build/test/ISO/QEMU/postflight gate plus the D57/D58/D59 guest checklists; unlink/rename/mkdir and long-name creation done as D60-D64 below; per-process cwd next |
 | Fedora userspace | Not yet running on AERA | Build compatibility incrementally from static ELF to glibc/Bash/coreutils, then RPM/DNF and services |
 | Physical PC | Not established by supplied QEMU evidence | UEFI/platform discovery and staged real-hardware matrix |
 
@@ -436,5 +436,22 @@ and D51 drain/idle/IRQ regressions.
   `LINUX-L3-D63-DIRECTORY-RENAME.md`); bare-metal release build
   passed (nightly-2026-11-21, x86_64-unknown-none), ISO/QEMU not
   run in the D63 environment.
-- [ ] Next: long-name creation, per-process cwd, then
-  terminal/shell.
+- [x] D64 long-name creation: `O_CREAT`, `mkdirat`, and
+  `renameat2` destinations accept VFAT long names (up to 255
+  UTF-16 units) on the persistent FAT32 root, publishing an LFN
+  entry sequence plus a deterministic generated 8.3 alias (`~n`
+  collision-checked against short entries, volume labels, and
+  existing long names); 8.3 names keep short-only entries.
+  Contiguous slot-run allocation (deleted/terminator/post-
+  terminator slots, re-termination), multi-cluster directory
+  growth with `ENOSPC` pre-counted byte-identical, rename reusing
+  a replaced destination's or source's LFN sequence tail when
+  long enough, invalid/reserved names `EINVAL`, past 255 units
+  `ENAMETOOLONG`.
+- [x] Host verification: 144/144 kernel workspace tests including
+  seven in-memory-volume FAT32 long-name tests.
+- [ ] QEMU guest acceptance for D64 (checklist in
+  `LINUX-L3-D64-LONG-NAME-CREATION.md`); bare-metal release build
+  passed (nightly-2026-11-21, x86_64-unknown-none), ISO/QEMU not
+  run in the D64 environment.
+- [ ] Next: per-process cwd, then terminal/shell.

@@ -200,8 +200,19 @@ freed and LFN sequence deleted, a non-empty destination
 `EISDIR`, root/`.`/`..` `EINVAL`, and read-only
 source/destination/parent directories `EROFS` (extending D61's
 parent check to file renames too). See
-`LINUX-L3-D63-DIRECTORY-RENAME.md`. Still no long-name creation or
-per-process cwd, and descriptors remain path-based (an unlinked,
-renamed, or removed open node is not followed). Next focus:
-long-name creation, then per-process cwd and userspace
-terminal/shell work.
+`LINUX-L3-D63-DIRECTORY-RENAME.md`.
+
+D64 (2026-12-20, host-tested source milestone; no QEMU run claimed)
+adds long-name creation: `O_CREAT`, `mkdirat`, and `renameat2`
+destinations accept VFAT long names up to 255 UTF-16 units,
+publishing an LFN entry sequence plus a deterministic generated
+8.3 alias collision-checked against short entries, volume labels,
+and existing long names, while 8.3 names keep short-only entries.
+Slot runs are contiguous (deleted/terminator/post-terminator
+slots, re-termination), directory growth is multi-cluster with
+`ENOSPC` pre-counted byte-identical, and rename reuses a replaced
+destination's or source's LFN sequence tail when long enough.
+See `LINUX-L3-D64-LONG-NAME-CREATION.md`. Still no per-process
+cwd, and descriptors remain path-based (an unlinked, renamed, or
+removed open node is not followed). Next focus: per-process cwd,
+then userspace terminal/shell work.

@@ -1238,12 +1238,38 @@ impl<D: BlockDevice> Fat32<D> {
         Ok(data.len())
     }
 
+    /// One byte 8.3 short names may contain (after upper-casing):
+    /// ASCII alphanumerics plus the FAT special set. Shared by
+    /// `short_name_83` validation and D64 alias cleaning.
+    fn is_short_name_byte(byte: u8) -> bool {
+        byte.is_ascii_alphanumeric()
+            || matches!(
+                byte,
+                b'$' | b'%'
+                    | b'\''
+                    | b'-'
+                    | b'_'
+                    | b'@'
+                    | b'~'
+                    | b'`'
+                    | b'!'
+                    | b'('
+                    | b')'
+                    | b'{'
+                    | b'}'
+                    | b'^'
+                    | b'#'
+                    | b'&'
+            )
+    }
+
     /// Validate a requested file name as a FAT 8.3 short name and render
-    /// its on-disk form (upper-case, space-padded). D59 creates short
-    /// entries only: a name that needs a long-file-name entry is
-    /// `NameTooLong` when it exceeds 8.3, and `InvalidPath` when it uses
-    /// characters 8.3 cannot represent (including reserved device names
-    /// such as `CON`). Existing LFN files remain readable as before.
+    /// its on-disk form (upper-case, space-padded). Since D64 this is
+    /// the first half of name classification (`classify_name`): a name
+    /// that fits 8.3 is created as a short entry only, exactly as
+    /// D59-D63 did; a name that does not fit is validated as a VFAT
+    /// long name instead and created with an LFN entry sequence plus a
+    /// generated 8.3 alias.
     fn short_name_83(name: &str) -> Result<[u8; 11], FsError> {
         if name.is_empty() || name == "." || name == ".." {
             return Err(FsError::InvalidPath);
@@ -1270,26 +1296,7 @@ impl<D: BlockDevice> Fat32<D> {
             } else {
                 8 + (index - base.len())
             };
-            let valid = byte.is_ascii_alphanumeric()
-                || matches!(
-                    byte,
-                    b'$' | b'%'
-                        | b'\''
-                        | b'-'
-                        | b'_'
-                        | b'@'
-                        | b'~'
-                        | b'`'
-                        | b'!'
-                        | b'('
-                        | b')'
-                        | b'{'
-                        | b'}'
-                        | b'^'
-                        | b'#'
-                        | b'&'
-                );
-            if !valid {
+            if !Self::is_short_name_byte(byte) {
                 return Err(FsError::InvalidPath);
             }
             rendered[slot] = byte.to_ascii_uppercase();
@@ -1307,6 +1314,508 @@ impl<D: BlockDevice> Fat32<D> {
             return Err(FsError::InvalidPath);
         }
         Ok(rendered)
+    }
+
+    /// Classify a requested final path component for creation (D64):
+    /// a name that fits 8.3 keeps the D59-D63 short-only entry (no
+    /// LFN sequence, lower-case rendered upper-case); anything else
+    /// is validated as a VFAT long name and will be created with an
+    /// LFN entry sequence plus a generated 8.3 alias
+    /// (`generate_alias`). Callers have already refused `.`/`..`.
+    fn classify_name(name: &str) -> Result<NamePlan, FsError> {
+        match Self::short_name_83(name) {
+            Ok(rendered) => Ok(NamePlan::Short(rendered)),
+            Err(_) => Ok(NamePlan::Long(Self::validate_lfn_name(name)?)),
+        }
+    }
+
+    /// Validate a long name (D64): at most 255 UTF-16 units (longer
+    /// is `NameTooLong`); no control characters, none of
+    /// `" * : < > ? \ |`, no trailing space or dot, and no reserved
+    /// DOS device stem (`CON`/`PRN`/`AUX`/`NUL`/`COM1`-`COM9`/
+    /// `LPT1`-`LPT9`, case-insensitive, stem before the first dot)
+    /// even with an extension or long suffix — those are
+    /// `InvalidPath`. Leading-dot names such as `.hidden` are valid.
+    /// The name is a single path component, so it contains no `/`.
+    fn validate_lfn_name(name: &str) -> Result<LfnPlan, FsError> {
+        if name.is_empty() || name.ends_with(' ') || name.ends_with('.') {
+            return Err(FsError::InvalidPath);
+        }
+        for character in name.chars() {
+            if (character as u32) < 0x20
+                || character == '\u{7f}'
+                || matches!(
+                    character,
+                    '"' | '*' | ':' | '<' | '>' | '?' | '\\' | '|'
+                )
+            {
+                return Err(FsError::InvalidPath);
+            }
+        }
+        let stem = name.split('.').next().unwrap_or(name);
+        let reserved = [
+            "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5",
+            "COM6", "COM7", "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4",
+            "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+        ]
+        .iter()
+        .any(|device| stem.eq_ignore_ascii_case(device));
+        if reserved {
+            return Err(FsError::InvalidPath);
+        }
+        let mut units = [0u16; 255];
+        let mut len = 0usize;
+        for unit in name.encode_utf16() {
+            if len == units.len() {
+                return Err(FsError::NameTooLong);
+            }
+            units[len] = unit;
+            len += 1;
+        }
+        // Entries hold 13 units each; the count includes the
+        // terminating NUL unit, so a name that exactly fills its
+        // last entry still gets one more entry for the terminator.
+        // ceil((len + 1) / 13), at most 20 for len <= 255.
+        let entries = (len + 13) / 13;
+        Ok(LfnPlan {
+            units,
+            len,
+            entries,
+        })
+    }
+
+    /// Cleaned alias parts for a long name (D64): split base and
+    /// extension at the last dot (no extension when the dot is the
+    /// first character or the extension is empty), upper-case, and
+    /// keep only 8.3-valid characters, dropping spaces, punctuation
+    /// 8.3 cannot hold, and non-ASCII. Only the first 8 base and 3
+    /// extension characters can ever be used. An empty cleaned base
+    /// becomes `_` so the alias is never blank.
+    fn alias_parts(name: &str) -> ([u8; 8], usize, [u8; 3], usize) {
+        let (base, extension) = match name.rfind('.') {
+            Some(dot) if dot > 0 && dot + 1 < name.len() => {
+                (&name[..dot], &name[dot + 1..])
+            }
+            _ => (name, ""),
+        };
+        let mut cleaned_base = [b' '; 8];
+        let mut base_len = 0usize;
+        for byte in base.bytes() {
+            let byte = byte.to_ascii_uppercase();
+            if Self::is_short_name_byte(byte) && base_len < cleaned_base.len() {
+                cleaned_base[base_len] = byte;
+                base_len += 1;
+            }
+        }
+        if base_len == 0 {
+            cleaned_base[0] = b'_';
+            base_len = 1;
+        }
+        let mut cleaned_extension = [b' '; 3];
+        let mut extension_len = 0usize;
+        for byte in extension.bytes() {
+            let byte = byte.to_ascii_uppercase();
+            if Self::is_short_name_byte(byte)
+                && extension_len < cleaned_extension.len()
+            {
+                cleaned_extension[extension_len] = byte;
+                extension_len += 1;
+            }
+        }
+        (
+            cleaned_base,
+            base_len,
+            cleaned_extension,
+            extension_len,
+        )
+    }
+
+    /// Whether a candidate 8.3 alias is already taken in a directory
+    /// (D64): by any live short entry (including `.`/`..` entries),
+    /// by a volume label, or by an existing long name (rendered
+    /// `NAME.EXT`, ASCII case-insensitive), so lookup by either name
+    /// stays unambiguous. `exclude_a`/`exclude_b` name entry
+    /// locations whose records disappear in the same operation
+    /// (rename source/replaced destination) and so do not collide.
+    fn alias_collides(
+        &mut self,
+        directory_cluster: u32,
+        candidate: &[u8; 11],
+        exclude_a: Option<DirPos>,
+        exclude_b: Option<DirPos>,
+    ) -> Result<bool, FsError> {
+        // Rendered alias text for the long-name comparison.
+        let mut rendered = [0u8; 12];
+        let mut rendered_len = 0usize;
+        for &byte in &candidate[..8] {
+            if byte == b' ' {
+                break;
+            }
+            rendered[rendered_len] = byte;
+            rendered_len += 1;
+        }
+        if candidate[8] != b' ' {
+            rendered[rendered_len] = b'.';
+            rendered_len += 1;
+            for &byte in &candidate[8..11] {
+                if byte == b' ' {
+                    break;
+                }
+                rendered[rendered_len] = byte;
+                rendered_len += 1;
+            }
+        }
+        let mut index = 0u32;
+        while let Some(record) =
+            self.scan_directory(directory_cluster, Some(index), None)?
+        {
+            let position = (
+                record.dir_cluster,
+                record.dir_sector_index,
+                record.dir_slot,
+            );
+            if Some(position) != exclude_a && Some(position) != exclude_b {
+                if record.name == *candidate {
+                    return Ok(true);
+                }
+                if record.long_name_len != 0
+                    && record.long_name[..record.long_name_len as usize]
+                        .eq_ignore_ascii_case(&rendered[..rendered_len])
+                {
+                    return Ok(true);
+                }
+            }
+            index = index.checked_add(1).ok_or(FsError::CorruptFilesystem)?;
+        }
+        // Volume labels are skipped by `scan_directory`; check them
+        // with a raw slot walk so an alias never duplicates one.
+        let max_cluster = self.max_cluster()?;
+        if directory_cluster < 2 || directory_cluster > max_cluster {
+            return Err(FsError::CorruptFilesystem);
+        }
+        let mut cluster = directory_cluster;
+        let mut fast = Some(directory_cluster);
+        let mut sector = [0u8; SECTOR_SIZE];
+        for _ in 0..self.cluster_count {
+            for sector_index in 0..self.sectors_per_cluster {
+                self.read_cluster_sector(cluster, sector_index, &mut sector)?;
+                for slot in 0..16usize {
+                    let offset = slot * 32;
+                    match sector[offset] {
+                        0 => return Ok(false),
+                        0xE5 => continue,
+                        _ => {}
+                    }
+                    if sector[offset + 11] != 0x0F
+                        && sector[offset + 11] & 0x08 != 0
+                        && sector[offset..offset + 11] == *candidate
+                    {
+                        return Ok(true);
+                    }
+                }
+            }
+            match self.next_cluster(cluster)? {
+                Some(next) => {
+                    self.check_chain_cycle(&mut fast, next)?;
+                    cluster = next;
+                }
+                None => return Ok(false),
+            }
+        }
+        Err(FsError::CorruptFilesystem)
+    }
+
+    /// Generate the deterministic 8.3 alias for a long name in a
+    /// directory (D64): cleaned base truncated to leave room for a
+    /// `~n` suffix (n = 1, 2, ... until collision-free, see
+    /// `alias_collides`), plus the first three cleaned extension
+    /// characters.
+    fn generate_alias(
+        &mut self,
+        directory_cluster: u32,
+        name: &str,
+        exclude_a: Option<DirPos>,
+        exclude_b: Option<DirPos>,
+    ) -> Result<[u8; 11], FsError> {
+        let (base, base_len, extension, extension_len) = Self::alias_parts(name);
+        let mut number = 1u32;
+        loop {
+            // Suffix "~n" as text; the base keeps the remaining room.
+            let mut digits = [0u8; 10];
+            let mut digit_len = 0usize;
+            let mut rest = number;
+            loop {
+                digits[digit_len] = b'0' + (rest % 10) as u8;
+                digit_len += 1;
+                rest /= 10;
+                if rest == 0 {
+                    break;
+                }
+            }
+            let suffix_len = digit_len + 1;
+            if suffix_len >= 8 {
+                // No room for even one base character; the directory
+                // would need millions of colliding entries to get
+                // here.
+                return Err(FsError::OutOfSpace);
+            }
+            let keep = (8 - suffix_len).min(base_len);
+            let mut candidate = [b' '; 11];
+            candidate[..keep].copy_from_slice(&base[..keep]);
+            candidate[keep] = b'~';
+            for index in 0..digit_len {
+                candidate[keep + 1 + index] = digits[digit_len - 1 - index];
+            }
+            candidate[8..8 + extension_len]
+                .copy_from_slice(&extension[..extension_len]);
+            if !self.alias_collides(
+                directory_cluster,
+                &candidate,
+                exclude_a,
+                exclude_b,
+            )? {
+                return Ok(candidate);
+            }
+            number = number.checked_add(1).ok_or(FsError::OutOfSpace)?;
+        }
+    }
+
+    /// Find a contiguous run of `count` free directory slots for an
+    /// LFN sequence plus its short entry (D64). A slot is free when
+    /// deleted (0xE5), the end-of-directory terminator (0x00), or any
+    /// slot after the terminator (undefined bytes); runs may cross
+    /// sector and cluster boundaries. When the run consumes the
+    /// terminator, the slot after the run (if one exists) must be
+    /// re-terminated before publishing. When no run exists, the
+    /// trailing partial run is reported if it contains the
+    /// terminator: growth appends clusters after the chain end, so
+    /// the new run must start at or before that terminator or the
+    /// published entries would sit past it, unreachable.
+    fn find_free_run(
+        &mut self,
+        directory_cluster: u32,
+        count: usize,
+    ) -> Result<FreeRunSearch, FsError> {
+        let max_cluster = self.max_cluster()?;
+        if directory_cluster < 2 || directory_cluster > max_cluster {
+            return Err(FsError::CorruptFilesystem);
+        }
+        let mut cluster = directory_cluster;
+        let mut fast = Some(directory_cluster);
+        let mut sector = [0u8; SECTOR_SIZE];
+        let mut run_start: Option<DirPos> = None;
+        let mut run_len = 0usize;
+        let mut run_has_terminator = false;
+        let mut terminated = false;
+        for _ in 0..self.cluster_count {
+            for sector_index in 0..self.sectors_per_cluster {
+                self.read_cluster_sector(cluster, sector_index, &mut sector)?;
+                for slot in 0..16usize {
+                    let first = sector[slot * 32];
+                    let free = terminated || first == 0xE5 || first == 0;
+                    if first == 0 {
+                        terminated = true;
+                    }
+                    if !free {
+                        run_start = None;
+                        run_len = 0;
+                        run_has_terminator = false;
+                        continue;
+                    }
+                    if run_start.is_none() {
+                        run_start = Some((cluster, sector_index, slot as u16));
+                        run_len = 0;
+                        run_has_terminator = false;
+                    }
+                    run_len += 1;
+                    if terminated {
+                        run_has_terminator = true;
+                    }
+                    if run_len == count {
+                        let reterminate = if run_has_terminator {
+                            self.next_dir_slot(cluster, sector_index, slot as u16)?
+                        } else {
+                            None
+                        };
+                        return Ok(FreeRunSearch::Found {
+                            start: run_start.ok_or(FsError::CorruptFilesystem)?,
+                            reterminate,
+                        });
+                    }
+                }
+            }
+            match self.next_cluster(cluster)? {
+                Some(next) => {
+                    self.check_chain_cycle(&mut fast, next)?;
+                    cluster = next;
+                }
+                None => {
+                    return Ok(FreeRunSearch::NotFound {
+                        trailing_terminator_start: if run_has_terminator {
+                            run_start
+                        } else {
+                            None
+                        },
+                    });
+                }
+            }
+        }
+        Err(FsError::CorruptFilesystem)
+    }
+
+    /// Plan where an LFN sequence plus short entry (`count` slots)
+    /// will live in a directory (D64), without changing anything:
+    /// an existing free run, or directory growth by
+    /// ceil(count / slots-per-cluster) clusters. Callers pre-count
+    /// the growth clusters against free space before the first
+    /// persistent change, so `OutOfSpace` is byte-identical.
+    fn plan_dir_run(
+        &mut self,
+        directory_cluster: u32,
+        count: usize,
+    ) -> Result<DirRunPlan, FsError> {
+        match self.find_free_run(directory_cluster, count)? {
+            FreeRunSearch::Found { start, reterminate } => {
+                Ok(DirRunPlan::Existing { start, reterminate })
+            }
+            FreeRunSearch::NotFound {
+                trailing_terminator_start,
+            } => {
+                let slots_per_cluster = self.sectors_per_cluster as usize * 16;
+                let clusters = count.div_ceil(slots_per_cluster) as u64;
+                Ok(DirRunPlan::Grow {
+                    clusters,
+                    trailing_start: trailing_terminator_start,
+                })
+            }
+        }
+    }
+
+    /// Directory slot `steps` slots after `position`, following the
+    /// chain across sector/cluster boundaries. `None` past the end.
+    fn advance_dir_slot(
+        &mut self,
+        position: DirPos,
+        steps: usize,
+    ) -> Result<Option<DirPos>, FsError> {
+        let mut cursor = Some(position);
+        for _ in 0..steps {
+            let (cluster, sector_index, slot) =
+                cursor.ok_or(FsError::CorruptFilesystem)?;
+            cursor = self.next_dir_slot(cluster, sector_index, slot)?;
+        }
+        Ok(cursor)
+    }
+
+    /// Carry out a `plan_dir_run` plan (D64): grow the directory if
+    /// planned (the caller pre-counted the clusters), and return the
+    /// run start plus the slot to re-terminate, if any. A grown run
+    /// starts in the first new cluster, unless a trailing partial
+    /// run containing the old terminator was reported, in which case
+    /// it starts there and spans into the new clusters; the slot
+    /// after such a run is re-terminated (it is already zero in a
+    /// freshly grown cluster, but the write keeps one rule).
+    fn materialize_dir_run(
+        &mut self,
+        directory_cluster: u32,
+        plan: DirRunPlan,
+        count: usize,
+    ) -> Result<(DirPos, Option<DirPos>), FsError> {
+        match plan {
+            DirRunPlan::Existing { start, reterminate } => Ok((start, reterminate)),
+            DirRunPlan::Grow {
+                clusters,
+                trailing_start,
+            } => {
+                let first_new =
+                    self.grow_directory_clusters(directory_cluster, clusters)?;
+                let start = trailing_start.unwrap_or((first_new, 0, 0));
+                let reterminate = if trailing_start.is_some() {
+                    self.advance_dir_slot(start, count)?
+                } else {
+                    None
+                };
+                Ok((start, reterminate))
+            }
+        }
+    }
+
+    /// Re-terminate a directory at one slot (first byte 0), so bytes
+    /// after a converted terminator are never read as entries.
+    fn reterminate_slot(&mut self, position: DirPos) -> Result<(), FsError> {
+        let (cluster, sector_index, slot) = position;
+        let mut sector = [0u8; SECTOR_SIZE];
+        self.read_cluster_sector(cluster, sector_index, &mut sector)?;
+        sector[slot as usize * 32] = 0;
+        self.write_cluster_sector(cluster, sector_index, &sector)
+    }
+
+    /// Write an LFN entry sequence (D64) starting at `start`, in
+    /// physical order: descending sequence numbers, the first
+    /// physical entry carrying the 0x40 last-entry flag, attribute
+    /// 0x0F, type byte 0, the alias checksum, first-cluster field 0,
+    /// UTF-16LE units at the VFAT positions, a 0x0000 terminator
+    /// after the name, and 0xFFFF padding after that. Returns the
+    /// slot after the sequence, where the short entry belongs.
+    fn write_lfn_entries(
+        &mut self,
+        start: DirPos,
+        plan: &LfnPlan,
+        alias: &[u8; 11],
+    ) -> Result<DirPos, FsError> {
+        const POSITIONS: [usize; 13] =
+            [1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30];
+        let checksum = crate::fat32_lfn::LfnState::short_checksum(alias);
+        let mut cursor = start;
+        for sequence in (1..=plan.entries).rev() {
+            let mut entry = [0u8; 32];
+            entry[0] = sequence as u8
+                | if sequence == plan.entries { 0x40 } else { 0 };
+            entry[11] = 0x0F;
+            entry[13] = checksum;
+            for (slot, position) in POSITIONS.iter().enumerate() {
+                let index = (sequence - 1) * 13 + slot;
+                let unit = if index < plan.len {
+                    plan.units[index]
+                } else if index == plan.len {
+                    0
+                } else {
+                    0xFFFF
+                };
+                entry[*position..*position + 2]
+                    .copy_from_slice(&unit.to_le_bytes());
+            }
+            self.write_entry(cursor.0, cursor.1, cursor.2, &entry)?;
+            cursor = self
+                .next_dir_slot(cursor.0, cursor.1, cursor.2)?
+                .ok_or(FsError::CorruptFilesystem)?;
+        }
+        Ok(cursor)
+    }
+
+    /// Publish a long-name record (D64): re-terminate first when the
+    /// run consumed the old terminator, write the LFN entries, then
+    /// the short entry last, so the name appears atomically under
+    /// its long name and a crash can only orphan LFN entries.
+    fn publish_lfn_record(
+        &mut self,
+        start: DirPos,
+        reterminate: Option<DirPos>,
+        plan: &LfnPlan,
+        short_entry: &[u8; 32],
+    ) -> Result<(), FsError> {
+        if let Some(position) = reterminate {
+            self.reterminate_slot(position)?;
+        }
+        let mut alias = [0u8; 11];
+        alias.copy_from_slice(&short_entry[..11]);
+        let short_position = self.write_lfn_entries(start, plan, &alias)?;
+        self.write_entry(
+            short_position.0,
+            short_position.1,
+            short_position.2,
+            short_entry,
+        )
     }
 
     /// First reusable slot in a directory: a deleted entry (0xE5) or the
@@ -1372,27 +1881,57 @@ impl<D: BlockDevice> Fat32<D> {
         Err(FsError::CorruptFilesystem)
     }
 
-    /// Append a freshly zeroed cluster to a full directory and return
-    /// its first slot. The cluster is marked end-of-chain and zeroed
-    /// before it is linked, so a crash can orphan it but can never
-    /// expose stale bytes as directory entries.
-    fn grow_directory(&mut self, directory_cluster: u32) -> Result<FreeDirSlot, FsError> {
+    /// Append `clusters` freshly zeroed clusters to a directory and
+    /// return the first new cluster (D64 generalises D59's
+    /// one-cluster growth for LFN runs that need more room than one
+    /// cluster holds). Each cluster is marked end-of-chain and
+    /// zeroed, and the new clusters are linked to each other, before
+    /// the directory tail is linked to them, so a crash can orphan
+    /// clusters but can never expose stale bytes as directory
+    /// entries. Callers pre-count free clusters when an
+    /// `OutOfSpace` failure must leave the volume byte-identical.
+    fn grow_directory_clusters(
+        &mut self,
+        directory_cluster: u32,
+        clusters: u64,
+    ) -> Result<u32, FsError> {
+        if clusters == 0 {
+            return Err(FsError::CorruptFilesystem);
+        }
         let (_, tail) = self.chain_shape(directory_cluster)?;
         let tail = tail.ok_or(FsError::CorruptFilesystem)?;
-        let cluster = self
-            .find_free_cluster(self.next_free_hint)?
-            .ok_or(FsError::OutOfSpace)?;
-        self.set_fat_entry(cluster, FAT32_MASK)?;
-        self.zero_cluster(cluster)?;
-        self.set_fat_entry(tail, cluster)?;
-        self.next_free_hint = if cluster >= self.max_cluster()? {
-            2
-        } else {
-            cluster + 1
-        };
+        let mut first_new = None;
+        let mut previous = None;
+        for _ in 0..clusters {
+            let cluster = self
+                .find_free_cluster(self.next_free_hint)?
+                .ok_or(FsError::OutOfSpace)?;
+            self.set_fat_entry(cluster, FAT32_MASK)?;
+            self.zero_cluster(cluster)?;
+            match previous {
+                Some(previous) => self.set_fat_entry(previous, cluster)?,
+                None => first_new = Some(cluster),
+            }
+            previous = Some(cluster);
+            self.next_free_hint = if cluster >= self.max_cluster()? {
+                2
+            } else {
+                cluster + 1
+            };
+        }
+        let first_new = first_new.ok_or(FsError::CorruptFilesystem)?;
+        self.set_fat_entry(tail, first_new)?;
         self.invalidate_fsinfo()?;
-        // The cluster is zeroed, so slot 1 already terminates the
-        // directory once slot 0 becomes a live entry.
+        Ok(first_new)
+    }
+
+    /// Append one freshly zeroed cluster to a full directory and
+    /// return its first slot (D59 growth, via
+    /// `grow_directory_clusters`). The cluster is zeroed, so slot 1
+    /// already terminates the directory once slot 0 becomes a live
+    /// entry.
+    fn grow_directory(&mut self, directory_cluster: u32) -> Result<FreeDirSlot, FsError> {
+        let cluster = self.grow_directory_clusters(directory_cluster, 1)?;
         Ok(FreeDirSlot {
             cluster,
             sector_index: 0,
@@ -1403,11 +1942,16 @@ impl<D: BlockDevice> Fat32<D> {
 
     /// Create a new empty regular file (D59 `O_CREAT`). The parent
     /// directory must exist; the final component must be a valid 8.3
-    /// name (see `short_name_83`) and must not already exist under any
-    /// case or long name. The entry is created with the archive
-    /// attribute, no cluster, and size 0; timestamps stay zero because
-    /// the filesystem layer has no wall clock yet. A full directory
-    /// grows by one cluster, or fails with `OutOfSpace` unchanged.
+    /// name or, since D64, a valid long name (see `classify_name`),
+    /// and must not already exist under any case, long name, or
+    /// alias. A long name is published as an LFN entry sequence plus
+    /// a generated 8.3 alias (`generate_alias`) in a contiguous slot
+    /// run, growing the directory when no run fits; growth space is
+    /// pre-counted so `OutOfSpace` leaves the volume byte-identical.
+    /// The entry is created with the archive attribute, no cluster,
+    /// and size 0; timestamps stay zero because the filesystem layer
+    /// has no wall clock yet. A full directory grows by one cluster
+    /// for a short name, or fails with `OutOfSpace` unchanged.
     fn create_file_data(&mut self, path: &str) -> Result<(), FsError> {
         if path.as_bytes().contains(&0) {
             return Err(FsError::InvalidPath);
@@ -1432,32 +1976,49 @@ impl<D: BlockDevice> Fat32<D> {
         if !parent.is_directory() {
             return Err(FsError::NotDirectory);
         }
-        let rendered = Self::short_name_83(name)?;
+        let name_plan = Self::classify_name(name)?;
         match self.find_child(parent.cluster, name) {
             Ok(_) => return Err(FsError::AlreadyExists),
             Err(FsError::NotFound) => {}
             Err(error) => return Err(error),
         }
-        let slot = match self.find_free_slot(parent.cluster)? {
-            Some(slot) => slot,
-            None => self.grow_directory(parent.cluster)?,
-        };
-        // Re-terminate after a converted terminator before publishing
-        // the live entry, so no crash window exposes undefined bytes
-        // past the new entry as directory records.
-        if let Some((cluster, sector_index, next_slot)) = slot.next {
-            let mut sector = [0u8; SECTOR_SIZE];
-            self.read_cluster_sector(cluster, sector_index, &mut sector)?;
-            sector[next_slot as usize * 32] = 0;
-            self.write_cluster_sector(cluster, sector_index, &sector)?;
+        match name_plan {
+            NamePlan::Short(rendered) => {
+                let slot = match self.find_free_slot(parent.cluster)? {
+                    Some(slot) => slot,
+                    None => self.grow_directory(parent.cluster)?,
+                };
+                // Re-terminate after a converted terminator before
+                // publishing the live entry, so no crash window
+                // exposes undefined bytes past the new entry as
+                // directory records.
+                if let Some(position) = slot.next {
+                    self.reterminate_slot(position)?;
+                }
+                let mut entry = [0u8; 32];
+                entry[..11].copy_from_slice(&rendered);
+                entry[11] = 0x20; // archive; regular file, writable
+                self.write_entry(slot.cluster, slot.sector_index, slot.slot, &entry)
+            }
+            NamePlan::Long(plan) => {
+                // Alias, slot run, and growth space are all settled
+                // before the first persistent change.
+                let alias =
+                    self.generate_alias(parent.cluster, name, None, None)?;
+                let count = plan.entries + 1;
+                let dir_plan = self.plan_dir_run(parent.cluster, count)?;
+                let growth = dir_plan.growth_clusters();
+                if growth > 0 && self.count_free_clusters(growth)? < growth {
+                    return Err(FsError::OutOfSpace);
+                }
+                let (start, reterminate) =
+                    self.materialize_dir_run(parent.cluster, dir_plan, count)?;
+                let mut entry = [0u8; 32];
+                entry[..11].copy_from_slice(&alias);
+                entry[11] = 0x20; // archive; regular file, writable
+                self.publish_lfn_record(start, reterminate, &plan, &entry)
+            }
         }
-        let mut sector = [0u8; SECTOR_SIZE];
-        self.read_cluster_sector(slot.cluster, slot.sector_index, &mut sector)?;
-        let offset = slot.slot as usize * 32;
-        sector[offset..offset + 32].fill(0);
-        sector[offset..offset + 11].copy_from_slice(&rendered);
-        sector[offset + 11] = 0x20; // archive; regular file, writable
-        self.write_cluster_sector(slot.cluster, slot.sector_index, &sector)
     }
 
     /// Truncate a regular file to zero length (D59 `O_TRUNC`), freeing
@@ -1868,8 +2429,13 @@ impl<D: BlockDevice> Fat32<D> {
 
     /// Rename a regular file (D61 `renameat2`) or a directory (D63)
     /// within or across existing directories. The new name must be a
-    /// valid 8.3 name (see `short_name_83`); renaming a long-name
-    /// file or directory to an 8.3 name drops its LFN sequence.
+    /// valid 8.3 name or, since D64, a valid long name (see
+    /// `classify_name`); renaming a long-name file or directory to
+    /// an 8.3 name drops its LFN sequence, and renaming to a long
+    /// name publishes a new LFN sequence plus a generated alias,
+    /// reusing a replaced destination's (or, same-parent with no
+    /// destination, the source's) LFN slots when they are long
+    /// enough and allocating a fresh slot run otherwise.
     /// With `replace`, an existing destination of the same kind is
     /// replaced: its entry slot is reused, then its LFN sequence is
     /// deleted and its chain freed — a replaced directory must be
@@ -1978,7 +2544,7 @@ impl<D: BlockDevice> Fat32<D> {
                 return Ok(());
             }
         }
-        let rendered = Self::short_name_83(new_name)?;
+        let name_plan = Self::classify_name(new_name)?;
         if let Some(record) = destination {
             match (source.is_directory(), record.is_directory()) {
                 (true, false) => return Err(FsError::NotDirectory),
@@ -2044,7 +2610,6 @@ impl<D: BlockDevice> Fat32<D> {
         }
         self.validate_lfn_slots(source)?;
         let mut new_entry = self.read_verified_entry(source)?;
-        new_entry[..11].copy_from_slice(&rendered);
         let expected_old_parent = if old_parent.cluster == self.root_cluster {
             0
         } else {
@@ -2082,110 +2647,279 @@ impl<D: BlockDevice> Fat32<D> {
             }
             None => 0,
         };
-        // A cross-parent rename with no destination to replace
-        // publishes into a free slot in the destination directory,
-        // growing it by one cluster when full. Find the slot (and
-        // pre-count the growth cluster) before any change, so
-        // `OutOfSpace` leaves the volume byte-identical.
-        let free_slot = if destination.is_none() && cross_parent {
-            match self.find_free_slot(new_parent.cluster)? {
-                Some(slot) => Some(slot),
-                None => {
-                    if self.count_free_clusters(1)? < 1 {
-                        return Err(FsError::OutOfSpace);
-                    }
-                    None
-                }
-            }
-        } else {
-            None
-        };
         let new_parent_dotdot = if new_parent.cluster == self.root_cluster {
             0
         } else {
             new_parent.cluster
         };
-        match destination {
-            Some(record) => {
-                // Publish into the destination slot first, fix up a
-                // moved directory's `..`, then delete the source
-                // entry and both LFN sequences; the replaced chain
-                // is freed last.
-                self.write_entry(
-                    record.dir_cluster,
-                    record.dir_sector_index,
-                    record.dir_slot,
-                    &new_entry,
-                )?;
-                if cross_parent {
-                    if let Some(dotdot) = dotdot {
-                        self.update_dotdot(dotdot, new_parent_dotdot)?;
+        match name_plan {
+            NamePlan::Short(rendered) => {
+                new_entry[..11].copy_from_slice(&rendered);
+                // A cross-parent rename with no destination to
+                // replace publishes into a free slot in the
+                // destination directory, growing it by one cluster
+                // when full. Find the slot (and pre-count the growth
+                // cluster) before any change, so `OutOfSpace` leaves
+                // the volume byte-identical.
+                let free_slot = if destination.is_none() && cross_parent {
+                    match self.find_free_slot(new_parent.cluster)? {
+                        Some(slot) => Some(slot),
+                        None => {
+                            if self.count_free_clusters(1)? < 1 {
+                                return Err(FsError::OutOfSpace);
+                            }
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+                match destination {
+                    Some(record) => {
+                        // Publish into the destination slot first,
+                        // fix up a moved directory's `..`, then
+                        // delete the source entry and both LFN
+                        // sequences; the replaced chain is freed
+                        // last.
+                        self.write_entry(
+                            record.dir_cluster,
+                            record.dir_sector_index,
+                            record.dir_slot,
+                            &new_entry,
+                        )?;
+                        if cross_parent {
+                            if let Some(dotdot) = dotdot {
+                                self.update_dotdot(dotdot, new_parent_dotdot)?;
+                            }
+                        }
+                        self.mark_entry_deleted(
+                            source.dir_cluster,
+                            source.dir_sector_index,
+                            source.dir_slot,
+                        )?;
+                        self.delete_lfn_sequence(source)?;
+                        self.delete_lfn_sequence(record)?;
+                        self.free_chain(record, destination_chain_len)
+                    }
+                    None if !cross_parent => {
+                        // Same directory: rename in place (works in
+                        // a full directory), then drop any LFN
+                        // sequence the new short name invalidates.
+                        // `..` is unchanged.
+                        self.write_entry(
+                            source.dir_cluster,
+                            source.dir_sector_index,
+                            source.dir_slot,
+                            &new_entry,
+                        )?;
+                        self.delete_lfn_sequence(source)
+                    }
+                    None => {
+                        // Across directories: publish into a free
+                        // slot in the destination directory (growing
+                        // it if full, as D59 creation does), fix up
+                        // a moved directory's `..`, then delete the
+                        // old entry.
+                        let slot = match free_slot {
+                            Some(slot) => slot,
+                            None => self.grow_directory(new_parent.cluster)?,
+                        };
+                        if let Some(position) = slot.next {
+                            self.reterminate_slot(position)?;
+                        }
+                        self.write_entry(
+                            slot.cluster,
+                            slot.sector_index,
+                            slot.slot,
+                            &new_entry,
+                        )?;
+                        if let Some(dotdot) = dotdot {
+                            self.update_dotdot(dotdot, new_parent_dotdot)?;
+                        }
+                        self.mark_entry_deleted(
+                            source.dir_cluster,
+                            source.dir_sector_index,
+                            source.dir_slot,
+                        )?;
+                        self.delete_lfn_sequence(source)
                     }
                 }
-                self.mark_entry_deleted(
-                    source.dir_cluster,
-                    source.dir_sector_index,
-                    source.dir_slot,
-                )?;
-                self.delete_lfn_sequence(source)?;
-                self.delete_lfn_sequence(record)?;
-                self.free_chain(record, destination_chain_len)
             }
-            None if !cross_parent => {
-                // Same directory: rename in place (works in a full
-                // directory), then drop any LFN sequence the new
-                // short name invalidates. `..` is unchanged.
-                self.write_entry(
-                    source.dir_cluster,
-                    source.dir_sector_index,
-                    source.dir_slot,
-                    &new_entry,
-                )?;
-                self.delete_lfn_sequence(source)
-            }
-            None => {
-                // Across directories: publish into a free slot in
-                // the destination directory (growing it if full,
-                // as D59 creation does), fix up a moved directory's
-                // `..`, then delete the old entry.
-                let slot = match free_slot {
-                    Some(slot) => slot,
-                    None => self.grow_directory(new_parent.cluster)?,
+            NamePlan::Long(plan) => {
+                // D64 long-name destination. The alias, slot plan,
+                // and growth space are settled before the first
+                // persistent change, like every check above. The
+                // source (same-parent) and replaced destination
+                // records disappear in this rename, so their names
+                // do not collide with the generated alias; that also
+                // lets a rename keep its alias.
+                let exclude_source = if cross_parent {
+                    None
+                } else {
+                    Some((
+                        source.dir_cluster,
+                        source.dir_sector_index,
+                        source.dir_slot,
+                    ))
                 };
-                if let Some((cluster, sector_index, next_slot)) = slot.next {
-                    let mut sector = [0u8; SECTOR_SIZE];
-                    self.read_cluster_sector(cluster, sector_index, &mut sector)?;
-                    sector[next_slot as usize * 32] = 0;
-                    self.write_cluster_sector(cluster, sector_index, &sector)?;
-                }
-                self.write_entry(slot.cluster, slot.sector_index, slot.slot, &new_entry)?;
-                if let Some(dotdot) = dotdot {
-                    self.update_dotdot(dotdot, new_parent_dotdot)?;
-                }
-                self.mark_entry_deleted(
-                    source.dir_cluster,
-                    source.dir_sector_index,
-                    source.dir_slot,
+                let exclude_destination = destination.map(|record| {
+                    (
+                        record.dir_cluster,
+                        record.dir_sector_index,
+                        record.dir_slot,
+                    )
+                });
+                let alias = self.generate_alias(
+                    new_parent.cluster,
+                    new_name,
+                    exclude_source,
+                    exclude_destination,
                 )?;
-                self.delete_lfn_sequence(source)
+                new_entry[..11].copy_from_slice(&alias);
+                // Reuse an existing LFN sequence when one is long
+                // enough: the replaced destination's, or (same
+                // parent, no destination) the source's. Otherwise
+                // allocate a fresh contiguous run in the destination
+                // directory, growing it if needed; the source and
+                // destination slots are live, so they are never part
+                // of a fresh run.
+                let reuse = match destination {
+                    Some(record)
+                        if record.lfn_count as usize >= plan.entries =>
+                    {
+                        Some((record, true))
+                    }
+                    None if !cross_parent
+                        && source.lfn_count as usize >= plan.entries =>
+                    {
+                        Some((source, false))
+                    }
+                    _ => None,
+                };
+                match reuse {
+                    Some((record, is_destination)) => {
+                        // Write the new LFN entries into the tail of
+                        // the reused sequence and the short entry
+                        // into its slot, then mark the excess
+                        // earlier LFN slots deleted. A crash before
+                        // the excess deletion still reads the new
+                        // name: the new last-flagged entry restarts
+                        // LFN decoding, orphaning the excess.
+                        let excess = record.lfn_count as usize - plan.entries;
+                        let start = self
+                            .advance_dir_slot(
+                                (
+                                    record.lfn_cluster,
+                                    record.lfn_sector_index,
+                                    record.lfn_slot,
+                                ),
+                                excess,
+                            )?
+                            .ok_or(FsError::CorruptFilesystem)?;
+                        self.publish_lfn_record(start, None, &plan, &new_entry)?;
+                        let mut cursor = Some((
+                            record.lfn_cluster,
+                            record.lfn_sector_index,
+                            record.lfn_slot,
+                        ));
+                        for _ in 0..excess {
+                            let (cluster, sector_index, slot) =
+                                cursor.ok_or(FsError::CorruptFilesystem)?;
+                            self.mark_entry_deleted(cluster, sector_index, slot)?;
+                            cursor =
+                                self.next_dir_slot(cluster, sector_index, slot)?;
+                        }
+                        if cross_parent {
+                            if let Some(dotdot) = dotdot {
+                                self.update_dotdot(dotdot, new_parent_dotdot)?;
+                            }
+                        }
+                        if is_destination {
+                            // The destination entry and LFN sequence
+                            // were reused, not deleted; remove the
+                            // source, then free the replaced chain.
+                            self.mark_entry_deleted(
+                                source.dir_cluster,
+                                source.dir_sector_index,
+                                source.dir_slot,
+                            )?;
+                            self.delete_lfn_sequence(source)?;
+                            self.free_chain(record, destination_chain_len)
+                        } else {
+                            // The source entry and LFN sequence were
+                            // reused in place; nothing else moves.
+                            Ok(())
+                        }
+                    }
+                    None => {
+                        let count = plan.entries + 1;
+                        let dir_plan =
+                            self.plan_dir_run(new_parent.cluster, count)?;
+                        let growth = dir_plan.growth_clusters();
+                        if growth > 0
+                            && self.count_free_clusters(growth)? < growth
+                        {
+                            return Err(FsError::OutOfSpace);
+                        }
+                        let (start, reterminate) = self.materialize_dir_run(
+                            new_parent.cluster,
+                            dir_plan,
+                            count,
+                        )?;
+                        self.publish_lfn_record(
+                            start,
+                            reterminate,
+                            &plan,
+                            &new_entry,
+                        )?;
+                        if cross_parent {
+                            if let Some(dotdot) = dotdot {
+                                self.update_dotdot(dotdot, new_parent_dotdot)?;
+                            }
+                        }
+                        self.mark_entry_deleted(
+                            source.dir_cluster,
+                            source.dir_sector_index,
+                            source.dir_slot,
+                        )?;
+                        self.delete_lfn_sequence(source)?;
+                        match destination {
+                            Some(record) => {
+                                self.mark_entry_deleted(
+                                    record.dir_cluster,
+                                    record.dir_sector_index,
+                                    record.dir_slot,
+                                )?;
+                                self.delete_lfn_sequence(record)?;
+                                self.free_chain(record, destination_chain_len)
+                            }
+                            None => Ok(()),
+                        }
+                    }
+                }
             }
         }
     }
     /// Create a new subdirectory (D62 `mkdirat`) in an existing parent
-    /// directory. The final component must be a valid 8.3 name (see
-    /// `short_name_83`, the D59/D61 creation rule) and must not already
-    /// exist under any case or long name (`AlreadyExists`, including
-    /// `.`/`..` and the root itself). A trailing slash is accepted, as
-    /// on Linux. A read-only-attribute parent directory is `ReadOnly`,
-    /// matching the D58-D61 write policy on this volume.
+    /// directory. The final component must be a valid 8.3 name or,
+    /// since D64, a valid long name (see `classify_name`), and must
+    /// not already exist under any case, long name, or alias
+    /// (`AlreadyExists`, including `.`/`..` and the root itself). A
+    /// long name is published as an LFN entry sequence plus a
+    /// generated alias in a contiguous slot run in the parent. A
+    /// trailing slash is accepted, as on Linux. A
+    /// read-only-attribute parent directory is `ReadOnly`, matching
+    /// the D58-D61 write policy on this volume.
     ///
     /// One cluster is allocated for the new directory, zeroed, and
     /// given `.` (itself) and `..` (the parent, or 0 when the parent
     /// is the root, per the FAT specification) entries before the
-    /// parent entry is published last, so a crash or I/O error
-    /// mid-mkdir can only orphan clusters — never publish a directory
-    /// entry pointing at stale bytes. A full parent directory grows by
-    /// one cluster (D59 growth); the clusters needed for the new
+    /// parent entry is published last (for a long name, its LFN
+    /// entries first and the short entry last of all), so a crash or
+    /// I/O error mid-mkdir can only orphan clusters or LFN entries —
+    /// never publish a directory entry pointing at stale bytes. A
+    /// full parent directory grows (D59 growth; D64 may need several
+    /// clusters for a long LFN run); the clusters needed for the new
     /// directory and any parent growth are counted before the first
     /// persistent change, so `OutOfSpace` leaves the volume unchanged.
     /// Timestamps stay zero; the filesystem layer has no wall clock yet.
@@ -2212,7 +2946,7 @@ impl<D: BlockDevice> Fat32<D> {
         if name == "." || name == ".." {
             return Err(FsError::AlreadyExists);
         }
-        let rendered = Self::short_name_83(name)?;
+        let name_plan = Self::classify_name(name)?;
         match self.find_child(parent.cluster, name) {
             Ok(_) => return Err(FsError::AlreadyExists),
             Err(FsError::NotFound) => {}
@@ -2223,10 +2957,30 @@ impl<D: BlockDevice> Fat32<D> {
         }
         // Validate the parent chain and count every cluster this
         // mkdir needs (the new directory, plus parent growth when
-        // the parent is full) before the first persistent change.
+        // the parent has no room) before the first persistent
+        // change. For a long name the alias and slot run are also
+        // settled here.
         self.chain_shape(parent.cluster)?;
-        let slot = self.find_free_slot(parent.cluster)?;
-        let needed = if slot.is_some() { 1 } else { 2 };
+        enum ParentSlot {
+            Short(Option<FreeDirSlot>),
+            Long(LfnPlan, DirRunPlan),
+        }
+        let (rendered, parent_slot, growth) = match name_plan {
+            NamePlan::Short(rendered) => {
+                let slot = self.find_free_slot(parent.cluster)?;
+                let growth = if slot.is_some() { 0 } else { 1 };
+                (rendered, ParentSlot::Short(slot), growth)
+            }
+            NamePlan::Long(plan) => {
+                let alias =
+                    self.generate_alias(parent.cluster, name, None, None)?;
+                let dir_plan =
+                    self.plan_dir_run(parent.cluster, plan.entries + 1)?;
+                let growth = dir_plan.growth_clusters();
+                (alias, ParentSlot::Long(plan, dir_plan), growth)
+            }
+        };
+        let needed = growth + 1;
         if self.count_free_clusters(needed)? < needed {
             return Err(FsError::OutOfSpace);
         }
@@ -2264,25 +3018,34 @@ impl<D: BlockDevice> Fat32<D> {
         } else {
             cluster + 1
         };
-        // Publish the parent entry last, growing a full parent
-        // directory first (its new cluster is zeroed and linked by
-        // `grow_directory`, so the directory stays valid throughout).
-        let slot = match slot {
-            Some(slot) => slot,
-            None => self.grow_directory(parent.cluster)?,
-        };
-        if let Some((next_cluster, sector_index, next_slot)) = slot.next {
-            let mut sector = [0u8; SECTOR_SIZE];
-            self.read_cluster_sector(next_cluster, sector_index, &mut sector)?;
-            sector[next_slot as usize * 32] = 0;
-            self.write_cluster_sector(next_cluster, sector_index, &sector)?;
-        }
+        // Publish the parent entry last, growing the parent
+        // directory first when planned (its new clusters are zeroed
+        // and linked by `grow_directory_clusters`, so the directory
+        // stays valid throughout). For a long name the LFN entries
+        // are written before the short entry.
         let mut entry = [0u8; 32];
         entry[..11].copy_from_slice(&rendered);
         entry[11] = 0x10; // directory, writable
         entry[20..22].copy_from_slice(&((cluster >> 16) as u16).to_le_bytes());
         entry[26..28].copy_from_slice(&(cluster as u16).to_le_bytes());
-        self.write_entry(slot.cluster, slot.sector_index, slot.slot, &entry)?;
+        match parent_slot {
+            ParentSlot::Short(slot) => {
+                let slot = match slot {
+                    Some(slot) => slot,
+                    None => self.grow_directory(parent.cluster)?,
+                };
+                if let Some(position) = slot.next {
+                    self.reterminate_slot(position)?;
+                }
+                self.write_entry(slot.cluster, slot.sector_index, slot.slot, &entry)?;
+            }
+            ParentSlot::Long(plan, dir_plan) => {
+                let count = plan.entries + 1;
+                let (start, reterminate) =
+                    self.materialize_dir_run(parent.cluster, dir_plan, count)?;
+                self.publish_lfn_record(start, reterminate, &plan, &entry)?;
+            }
+        }
         self.invalidate_fsinfo()
     }
 
@@ -2415,6 +3178,62 @@ impl<D: BlockDevice> Fat32<D> {
         self.mark_entry_deleted(record.dir_cluster, record.dir_sector_index, record.dir_slot)?;
         self.delete_lfn_sequence(record)?;
         self.free_chain(record, chain_len)
+    }
+}
+
+/// One directory slot location: (cluster, sector index, slot).
+type DirPos = (u32, u32, u16);
+
+/// A validated long name ready to publish (D64): its UTF-16 units
+/// and how many LFN entries they need, terminator included.
+#[derive(Clone, Copy)]
+struct LfnPlan {
+    units: [u16; 255],
+    len: usize,
+    entries: usize,
+}
+
+/// How a requested name will be created (D64 `classify_name`).
+enum NamePlan {
+    /// Fits 8.3: short entry only, rendered on-disk name.
+    Short([u8; 11]),
+    /// Needs an LFN entry sequence plus a generated alias.
+    Long(LfnPlan),
+}
+
+/// Result of `find_free_run` (D64).
+enum FreeRunSearch {
+    Found {
+        start: DirPos,
+        reterminate: Option<DirPos>,
+    },
+    NotFound {
+        /// Start of the trailing partial free run when it contains
+        /// the terminator; a grown run must start there.
+        trailing_terminator_start: Option<DirPos>,
+    },
+}
+
+/// Where an LFN sequence plus short entry will live (D64
+/// `plan_dir_run`), decided before any persistent change.
+enum DirRunPlan {
+    Existing {
+        start: DirPos,
+        reterminate: Option<DirPos>,
+    },
+    Grow {
+        clusters: u64,
+        trailing_start: Option<DirPos>,
+    },
+}
+
+impl DirRunPlan {
+    /// Clusters the caller must pre-count against free space.
+    fn growth_clusters(&self) -> u64 {
+        match self {
+            DirRunPlan::Existing { .. } => 0,
+            DirRunPlan::Grow { clusters, .. } => *clusters,
+        }
     }
 }
 
@@ -2811,14 +3630,31 @@ mod tests {
         assert_eq!(fs.create_file("WRITE.TXT"), Err(FsError::AlreadyExists));
         assert_eq!(fs.create_file("SUBDIR"), Err(FsError::AlreadyExists));
         assert_eq!(fs.create_file("/"), Err(FsError::AlreadyExists));
+        // Long names are created since D64 (see the long-name tests
+        // below); genuinely invalid names still fail: illegal
+        // characters, reserved device stems even with a long
+        // suffix, trailing dot/space, and past 255 UTF-16 units.
         assert_eq!(
-            fs.create_file("TOOLONGNAME.TXT"),
+            fs.create_file("BAD:NAME.TXT"),
+            Err(FsError::InvalidPath)
+        );
+        assert_eq!(fs.create_file("CON.TXT"), Err(FsError::InvalidPath));
+        assert_eq!(
+            fs.create_file("CON.longname"),
+            Err(FsError::InvalidPath)
+        );
+        assert_eq!(
+            fs.create_file("trailingdot."),
+            Err(FsError::InvalidPath)
+        );
+        assert_eq!(
+            fs.create_file("trailingspace "),
+            Err(FsError::InvalidPath)
+        );
+        assert_eq!(
+            fs.create_file(&"a".repeat(256)),
             Err(FsError::NameTooLong)
         );
-        assert_eq!(fs.create_file("FILE.TOOLONG"), Err(FsError::NameTooLong));
-        assert_eq!(fs.create_file("BAD NAME.TXT"), Err(FsError::InvalidPath));
-        assert_eq!(fs.create_file("CON.TXT"), Err(FsError::InvalidPath));
-        assert_eq!(fs.create_file(".TXT"), Err(FsError::InvalidPath));
         assert_eq!(fs.create_file("NOPE/NEW.TXT"), Err(FsError::NotFound));
         assert_eq!(
             fs.create_file("WRITE.TXT/NEW.TXT"),
@@ -3279,16 +4115,31 @@ mod tests {
             fs.stat("long file name.txt", &mut metadata),
             Err(FsError::NotFound)
         );
-        // Renaming onto the LFN file's 8.3 alias replaces it and
-        // deletes its LFN sequence and chain. (Renaming onto the long
-        // name itself is NameTooLong in this slice: the destination
-        // name must be 8.3 even when replacing.)
+        // Renaming onto the long name itself replaces it (D64):
+        // the destination LFN sequence (two entries) is reused for
+        // the same long name, the source entry is deleted, and the
+        // replaced chain is freed.
         let mut fs = fixture(true, 0);
         plant(&mut fs);
+        fs.rename("WRITE.TXT", "long file name.txt", true).unwrap();
+        assert_eq!(read_all(&mut fs, "long file name.txt"), b"hello");
+        assert_eq!(read_all(&mut fs, "LONGFI~1.TXT"), b"hello");
+        assert_eq!(fs.device.0[4 * SECTOR_SIZE], 0xE5);
+        for slot in [4usize, 5] {
+            assert_ne!(fs.device.0[4 * SECTOR_SIZE + slot * 32], 0xE5);
+        }
         assert_eq!(
-            fs.rename("WRITE.TXT", "long file name.txt", true),
-            Err(FsError::NameTooLong)
+            &fs.device.0[4 * SECTOR_SIZE + 6 * 32..4 * SECTOR_SIZE + 6 * 32 + 11],
+            b"LONGFI~1TXT"
         );
+        for fat_sector in [2usize, 3] {
+            assert_eq!(fat_value(&fs.device.0, fat_sector, 6), 0);
+            assert_eq!(fat_value(&fs.device.0, fat_sector, 3), FAT32_MASK);
+        }
+        // Renaming onto the LFN file's 8.3 alias still replaces it
+        // and deletes its LFN sequence and chain.
+        let mut fs = fixture(true, 0);
+        plant(&mut fs);
         fs.rename("WRITE.TXT", "LONGFI~1.TXT", true).unwrap();
         assert_eq!(read_all(&mut fs, "LONGFI~1.TXT"), b"hello");
         for slot in [0usize, 4, 5] {
@@ -3333,13 +4184,15 @@ mod tests {
             fs.rename("WRITE.TXT", "RO.TXT", true),
             Err(FsError::ReadOnly)
         );
+        // Long destination names succeed since D64; invalid ones
+        // (illegal character, past 255 UTF-16 units) still fail.
         assert_eq!(
-            fs.rename("WRITE.TXT", "TOOLONGNAME.TXT", true),
-            Err(FsError::NameTooLong)
+            fs.rename("WRITE.TXT", "BAD:NAME.TXT", true),
+            Err(FsError::InvalidPath)
         );
         assert_eq!(
-            fs.rename("WRITE.TXT", "BAD NAME.TXT", true),
-            Err(FsError::InvalidPath)
+            fs.rename("WRITE.TXT", &"a".repeat(256), true),
+            Err(FsError::NameTooLong)
         );
         assert_eq!(
             fs.rename("WRITE.TXT", "CON.TXT", true),
@@ -3476,10 +4329,16 @@ mod tests {
         assert_eq!(fs.mkdir("."), Err(FsError::AlreadyExists));
         assert_eq!(fs.mkdir("SUBDIR/."), Err(FsError::AlreadyExists));
         assert_eq!(fs.mkdir("SUBDIR/.."), Err(FsError::AlreadyExists));
-        assert_eq!(fs.mkdir("TOOLONGNAME"), Err(FsError::NameTooLong));
-        assert_eq!(fs.mkdir("DIR.TOOLONG"), Err(FsError::NameTooLong));
-        assert_eq!(fs.mkdir("BAD NAME"), Err(FsError::InvalidPath));
+        // Long directory names succeed since D64; invalid ones
+        // still fail.
+        assert_eq!(fs.mkdir("BAD:NAME"), Err(FsError::InvalidPath));
+        assert_eq!(fs.mkdir("long dirname."), Err(FsError::InvalidPath));
+        assert_eq!(
+            fs.mkdir(&"a".repeat(256)),
+            Err(FsError::NameTooLong)
+        );
         assert_eq!(fs.mkdir("CON"), Err(FsError::InvalidPath));
+        assert_eq!(fs.mkdir("CON.longname"), Err(FsError::InvalidPath));
         assert_eq!(fs.mkdir("NOPE/NEWDIR"), Err(FsError::NotFound));
         assert_eq!(
             fs.mkdir("WRITE.TXT/NEWDIR"),
@@ -3937,15 +4796,15 @@ mod tests {
         );
         assert_eq!(fs.rename("", "NEWDIR", true), Err(FsError::NotFound));
         assert_eq!(fs.rename("A", "", true), Err(FsError::NotFound));
-        // Destination naming rules (D61): too long, unrepresentable,
-        // reserved.
+        // Destination naming rules (D64): long names succeed;
+        // unrepresentable, over-255-unit, and reserved names fail.
         assert_eq!(
-            fs.rename("A", "TOOLONGNAME", true),
-            Err(FsError::NameTooLong)
+            fs.rename("A", "BAD:NAME", true),
+            Err(FsError::InvalidPath)
         );
         assert_eq!(
-            fs.rename("A", "BAD NAME", true),
-            Err(FsError::InvalidPath)
+            fs.rename("A", &"a".repeat(256), true),
+            Err(FsError::NameTooLong)
         );
         assert_eq!(fs.rename("A", "CON", true), Err(FsError::InvalidPath));
         // Trailing slash on a regular file, either side.
@@ -4082,23 +4941,39 @@ mod tests {
             fs.stat("LONGDI~1", &mut metadata),
             Err(FsError::NotFound)
         );
-        // Renaming onto the LFN directory's 8.3 alias replaces it
-        // (it is empty once INNER.TXT is removed here by planting
-        // without it) and deletes its LFN sequence and chain.
-        // Renaming onto the long name itself is NameTooLong in
-        // this slice: the destination name must be 8.3.
+        // Renaming onto the long name itself replaces the empty
+        // LFN directory (D64), reusing its LFN sequence; the
+        // replaced chain is freed and the source entry deleted.
         let mut fs = fixture(true, 0);
         plant(&mut fs);
         fs.unlink("LONGDI~1/INNER.TXT").unwrap();
         fs.mkdir("SRC").unwrap();
         fs.create_file("SRC/FILE.TXT").unwrap();
         assert_eq!(fs.write("SRC/FILE.TXT", 0, b"kept").unwrap(), 4);
-        let before = fs.device.0.clone();
+        fs.rename("SRC", "long directory name", true).unwrap();
         assert_eq!(
-            fs.rename("SRC", "long directory name", true),
-            Err(FsError::NameTooLong)
+            read_all(&mut fs, "long directory name/FILE.TXT"),
+            b"kept"
         );
-        assert_eq!(fs.device.0, before);
+        assert_eq!(read_all(&mut fs, "LONGDI~1/FILE.TXT"), b"kept");
+        for slot in [4usize, 5] {
+            assert_ne!(fs.device.0[4 * SECTOR_SIZE + slot * 32], 0xE5);
+        }
+        // SRC was root slot 7, cluster 7; the replaced directory
+        // cluster 6 is freed in both FATs.
+        assert_eq!(fs.device.0[4 * SECTOR_SIZE + 7 * 32], 0xE5);
+        for fat_sector in [2usize, 3] {
+            assert_eq!(fat_value(&fs.device.0, fat_sector, 6), 0);
+            assert_eq!(fat_value(&fs.device.0, fat_sector, 7), FAT32_MASK);
+        }
+        // Renaming onto the LFN directory's 8.3 alias still
+        // replaces it and deletes its LFN sequence and chain.
+        let mut fs = fixture(true, 0);
+        plant(&mut fs);
+        fs.unlink("LONGDI~1/INNER.TXT").unwrap();
+        fs.mkdir("SRC").unwrap();
+        fs.create_file("SRC/FILE.TXT").unwrap();
+        assert_eq!(fs.write("SRC/FILE.TXT", 0, b"kept").unwrap(), 4);
         fs.rename("SRC", "LONGDI~1", true).unwrap();
         assert_eq!(read_all(&mut fs, "LONGDI~1/FILE.TXT"), b"kept");
         for slot in [4usize, 5] {
@@ -4163,6 +5038,489 @@ mod tests {
             Err(FsError::OutOfSpace)
         );
         assert_eq!(fs.device.0, before);
+    }
+
+    #[test]
+    fn create_long_name_file_resolves_by_long_name_and_alias() {
+        let mut fs = fixture(true, 0);
+        fs.create_file("Quarterly Report 2026.txt").unwrap();
+        // Two LFN entries (25 units + terminator) in root slots 4
+        // and 5, short entry with the generated alias in slot 6,
+        // re-terminated at slot 7.
+        assert_eq!(fs.device.0[4 * SECTOR_SIZE + 4 * 32], 0x42);
+        assert_eq!(fs.device.0[4 * SECTOR_SIZE + 4 * 32 + 11], 0x0F);
+        assert_eq!(
+            fs.device.0[4 * SECTOR_SIZE + 4 * 32 + 13],
+            short_checksum(b"QUARTE~1TXT")
+        );
+        assert_eq!(fs.device.0[4 * SECTOR_SIZE + 5 * 32], 0x01);
+        assert_eq!(
+            &fs.device.0[4 * SECTOR_SIZE + 6 * 32..4 * SECTOR_SIZE + 6 * 32 + 11],
+            b"QUARTE~1TXT"
+        );
+        assert_eq!(fs.device.0[4 * SECTOR_SIZE + 7 * 32], 0);
+        // Write by long name, read back by alias and by a
+        // differently-cased long name; both spellings already exist
+        // for creation.
+        assert_eq!(
+            fs.write("Quarterly Report 2026.txt", 0, b"report").unwrap(),
+            6
+        );
+        assert_eq!(read_all(&mut fs, "QUARTE~1.TXT"), b"report");
+        assert_eq!(
+            read_all(&mut fs, "quarterly report 2026.txt"),
+            b"report"
+        );
+        assert_eq!(
+            fs.create_file("QUARTERLY REPORT 2026.TXT"),
+            Err(FsError::AlreadyExists)
+        );
+        assert_eq!(
+            fs.create_file("QUARTE~1.TXT"),
+            Err(FsError::AlreadyExists)
+        );
+        // Directory listing shows the long name, not the alias.
+        let mut entry = crate::vfs::DirectoryEntry::empty();
+        assert!(fs.read_dir("", 4, &mut entry).unwrap());
+        assert_eq!(entry.name(), b"Quarterly Report 2026.txt");
+        // Unlinking the created long-name file removes its LFN
+        // sequence with the short entry and frees its chain.
+        fs.unlink("Quarterly Report 2026.txt").unwrap();
+        for slot in [4usize, 5, 6] {
+            assert_eq!(fs.device.0[4 * SECTOR_SIZE + slot * 32], 0xE5);
+        }
+        for fat_sector in [2usize, 3] {
+            assert_eq!(fat_value(&fs.device.0, fat_sector, 6), 0);
+        }
+        let mut metadata = crate::vfs::Metadata {
+            kind: crate::vfs::NodeKind::File,
+            size: 0,
+            read_only: false,
+            inode: 0,
+            blocks_512: 0,
+        };
+        assert_eq!(
+            fs.stat("Quarterly Report 2026.txt", &mut metadata),
+            Err(FsError::NotFound)
+        );
+        assert_eq!(
+            fs.stat("QUARTE~1.TXT", &mut metadata),
+            Err(FsError::NotFound)
+        );
+        assert_eq!(read_all(&mut fs, "WRITE.TXT"), b"hello");
+    }
+
+    #[test]
+    fn long_name_alias_collision_increments_suffix() {
+        let mut fs = fixture(true, 0);
+        fs.create_file("longfilename one.txt").unwrap();
+        fs.create_file("longfilename two.txt").unwrap();
+        // Same cleaned prefix: ~1 then ~2.
+        assert_eq!(
+            &fs.device.0[4 * SECTOR_SIZE + 6 * 32..4 * SECTOR_SIZE + 6 * 32 + 11],
+            b"LONGFI~1TXT"
+        );
+        assert_eq!(
+            &fs.device.0[4 * SECTOR_SIZE + 9 * 32..4 * SECTOR_SIZE + 9 * 32 + 11],
+            b"LONGFI~2TXT"
+        );
+        // A pre-existing short file holding ~3 pushes the next
+        // long name to ~4.
+        fs.create_file("LONGFI~3.TXT").unwrap();
+        fs.create_file("longfilename three.txt").unwrap();
+        assert_eq!(
+            &fs.device.0[4 * SECTOR_SIZE + 13 * 32..4 * SECTOR_SIZE + 13 * 32 + 11],
+            b"LONGFI~4TXT"
+        );
+        assert_eq!(fs.write("longfilename one.txt", 0, b"one").unwrap(), 3);
+        assert_eq!(fs.write("longfilename two.txt", 0, b"two").unwrap(), 3);
+        assert_eq!(read_all(&mut fs, "LONGFI~1.TXT"), b"one");
+        assert_eq!(read_all(&mut fs, "LONGFI~2.TXT"), b"two");
+        assert_eq!(read_all(&mut fs, "LONGFI~4.TXT"), b"");
+
+        // An existing long name equal to the candidate alias also
+        // collides, so lookup by that text stays unambiguous.
+        let mut fs = fixture(true, 0);
+        let planted: Vec<u16> = "FOOBAR~1.TXT".encode_utf16().collect();
+        set_lfn_entry(
+            &mut fs.device.0,
+            4,
+            4,
+            &planted,
+            1,
+            1,
+            short_checksum(b"OTHER~1 TXT"),
+        );
+        set_entry(&mut fs.device.0, 4, 5, b"OTHER~1 TXT", 0x20, 0, 0);
+        fs.create_file("foobar longname.txt").unwrap();
+        assert_eq!(
+            &fs.device.0[4 * SECTOR_SIZE + 8 * 32..4 * SECTOR_SIZE + 8 * 32 + 11],
+            b"FOOBAR~2TXT"
+        );
+        assert_eq!(read_all(&mut fs, "FOOBAR~1.TXT"), b"");
+        assert_eq!(fs.write("foobar longname.txt", 0, b"new").unwrap(), 3);
+        assert_eq!(read_all(&mut fs, "FOOBAR~2.TXT"), b"new");
+    }
+
+    #[test]
+    fn mkdir_long_name_and_create_inside_via_long_path() {
+        let mut fs = fixture(true, 0);
+        fs.mkdir("My Documents Folder").unwrap();
+        // LFN entries in root slots 4 and 5, alias entry in slot 6
+        // naming the new directory cluster 6 (sector 8).
+        assert_eq!(
+            &fs.device.0[4 * SECTOR_SIZE + 6 * 32..4 * SECTOR_SIZE + 6 * 32 + 11],
+            b"MYDOCU~1   "
+        );
+        assert_eq!(fs.device.0[4 * SECTOR_SIZE + 6 * 32 + 11], 0x10);
+        assert_eq!(u16_at(&fs.device.0, 4 * SECTOR_SIZE + 6 * 32 + 26), 6);
+        assert_eq!(&fs.device.0[8 * SECTOR_SIZE..8 * SECTOR_SIZE + 11], b".          ");
+        assert_eq!(u16_at(&fs.device.0, 8 * SECTOR_SIZE + 32 + 26), 0);
+        assert_eq!(
+            fs.mkdir("my documents folder"),
+            Err(FsError::AlreadyExists)
+        );
+        // Files inside resolve through the long path and through
+        // both aliases.
+        fs.create_file("My Documents Folder/a very long file name.txt")
+            .unwrap();
+        assert_eq!(
+            fs.write("My Documents Folder/a very long file name.txt", 0, b"inside")
+                .unwrap(),
+            6
+        );
+        assert_eq!(read_all(&mut fs, "MYDOCU~1/AVERYL~1.TXT"), b"inside");
+        assert_eq!(
+            read_all(&mut fs, "my documents folder/A Very Long File Name.txt"),
+            b"inside"
+        );
+        // Rmdir by long name removes the LFN sequence and frees the
+        // directory cluster once empty.
+        fs.unlink("My Documents Folder/a very long file name.txt")
+            .unwrap();
+        fs.rmdir("My Documents Folder").unwrap();
+        for slot in [4usize, 5, 6] {
+            assert_eq!(fs.device.0[4 * SECTOR_SIZE + slot * 32], 0xE5);
+        }
+        for fat_sector in [2usize, 3] {
+            assert_eq!(fat_value(&fs.device.0, fat_sector, 6), 0);
+        }
+        assert_eq!(read_all(&mut fs, "WRITE.TXT"), b"hello");
+    }
+
+    #[test]
+    fn rename_to_long_name_same_and_across_directories() {
+        let mut fs = fixture(true, 0);
+        // Same directory, source has no LFN: a fresh run is
+        // published in root slots 4-6, then the source slot is
+        // deleted.
+        fs.rename("WRITE.TXT", "renamed long file.txt", true).unwrap();
+        assert_eq!(read_all(&mut fs, "renamed long file.txt"), b"hello");
+        assert_eq!(read_all(&mut fs, "RENAME~1.TXT"), b"hello");
+        assert_eq!(fs.device.0[4 * SECTOR_SIZE], 0xE5);
+        assert_eq!(
+            &fs.device.0[4 * SECTOR_SIZE + 6 * 32..4 * SECTOR_SIZE + 6 * 32 + 11],
+            b"RENAME~1TXT"
+        );
+        // Long name to another long name reuses the source LFN
+        // sequence in place.
+        fs.rename("renamed long file.txt", "second long name.txt", true)
+            .unwrap();
+        assert_eq!(read_all(&mut fs, "second long name.txt"), b"hello");
+        assert_eq!(
+            &fs.device.0[4 * SECTOR_SIZE + 6 * 32..4 * SECTOR_SIZE + 6 * 32 + 11],
+            b"SECOND~1TXT"
+        );
+        let mut metadata = crate::vfs::Metadata {
+            kind: crate::vfs::NodeKind::File,
+            size: 0,
+            read_only: false,
+            inode: 0,
+            blocks_512: 0,
+        };
+        assert_eq!(
+            fs.stat("renamed long file.txt", &mut metadata),
+            Err(FsError::NotFound)
+        );
+        // A shorter long name reuses the tail of the sequence; the
+        // excess earlier LFN slot is marked deleted.
+        fs.rename("second long name.txt", "a b.txt", true).unwrap();
+        assert_eq!(read_all(&mut fs, "a b.txt"), b"hello");
+        assert_eq!(read_all(&mut fs, "AB~1.TXT"), b"hello");
+        assert_eq!(fs.device.0[4 * SECTOR_SIZE + 4 * 32], 0xE5);
+        assert_eq!(fs.device.0[4 * SECTOR_SIZE + 5 * 32], 0x41);
+        // Across directories to a long name: fresh run in SUBDIR
+        // (sector 7, slots 3-5), source entry and LFN deleted.
+        fs.rename("a b.txt", "SUBDIR/moved long file.txt", true)
+            .unwrap();
+        assert_eq!(
+            read_all(&mut fs, "SUBDIR/moved long file.txt"),
+            b"hello"
+        );
+        assert_eq!(read_all(&mut fs, "SUBDIR/MOVEDL~1.TXT"), b"hello");
+        assert_eq!(fs.device.0[4 * SECTOR_SIZE + 5 * 32], 0xE5);
+        assert_eq!(fs.device.0[4 * SECTOR_SIZE + 6 * 32], 0xE5);
+        assert_eq!(
+            fs.stat("a b.txt", &mut metadata),
+            Err(FsError::NotFound)
+        );
+        // A directory renamed across parents to a long name gets
+        // its `..` entry fixed up to the new parent.
+        fs.mkdir("MOVEME").unwrap();
+        fs.rename("MOVEME", "SUBDIR/a moved directory", true).unwrap();
+        fs.stat("SUBDIR/a moved directory", &mut metadata).unwrap();
+        assert_eq!(metadata.kind, crate::vfs::NodeKind::Directory);
+        // MOVEME took cluster 6 (sector 8); its `..` now names
+        // SUBDIR (cluster 5), and its root entry is deleted.
+        assert_eq!(u16_at(&fs.device.0, 8 * SECTOR_SIZE + 32 + 26), 5);
+        assert_eq!(fs.device.0[4 * SECTOR_SIZE], 0xE5);
+    }
+
+    #[test]
+    fn rename_replacing_lfn_destination_reuses_or_allocates() {
+        // Destination LFN sequence longer than needed: the tail is
+        // reused and the excess slot deleted. Plant "dest
+        // name.txt" with three LFN entries (slots 4-6) and its
+        // short entry in slot 7, data "old" in cluster 6.
+        let mut fs = fixture(true, 0);
+        let name: Vec<u16> = "dest name.txt".encode_utf16().collect();
+        let checksum = short_checksum(b"DESTNA~1TXT");
+        set_lfn_entry(&mut fs.device.0, 4, 4, &name, 3, 3, checksum);
+        set_lfn_entry(&mut fs.device.0, 4, 5, &name, 2, 3, checksum);
+        set_lfn_entry(&mut fs.device.0, 4, 6, &name, 1, 3, checksum);
+        set_entry(&mut fs.device.0, 4, 7, b"DESTNA~1TXT", 0x20, 6, 3);
+        for fat_sector in [2usize, 3] {
+            set_fat(&mut fs.device.0, fat_sector, 6, FAT32_MASK);
+        }
+        fs.device.0[8 * SECTOR_SIZE..8 * SECTOR_SIZE + 3].copy_from_slice(b"old");
+        fs.rename("WRITE.TXT", "dest name.txt", true).unwrap();
+        assert_eq!(read_all(&mut fs, "dest name.txt"), b"hello");
+        assert_eq!(read_all(&mut fs, "DESTNA~1.TXT"), b"hello");
+        assert_eq!(fs.device.0[4 * SECTOR_SIZE], 0xE5);
+        assert_eq!(fs.device.0[4 * SECTOR_SIZE + 4 * 32], 0xE5);
+        assert_ne!(fs.device.0[4 * SECTOR_SIZE + 5 * 32], 0xE5);
+        assert_ne!(fs.device.0[4 * SECTOR_SIZE + 6 * 32], 0xE5);
+        for fat_sector in [2usize, 3] {
+            assert_eq!(fat_value(&fs.device.0, fat_sector, 6), 0);
+            assert_eq!(fat_value(&fs.device.0, fat_sector, 3), FAT32_MASK);
+        }
+
+        // Destination LFN sequence too short for the name (planted
+        // 26-unit name in two entries with no terminator; D64
+        // needs three entries including the terminator): a fresh
+        // run is published, then source and destination entries
+        // and LFN sequences are deleted and the replaced chain
+        // freed. The alias is kept, as the destination record is
+        // excluded from collision checks.
+        let mut fs = fixture(true, 0);
+        let name: Vec<u16> = "destination long name.txt!"
+            .encode_utf16()
+            .collect();
+        assert_eq!(name.len(), 26);
+        let checksum = short_checksum(b"DESTIN~1TXT");
+        set_lfn_entry(&mut fs.device.0, 4, 4, &name, 2, 2, checksum);
+        set_lfn_entry(&mut fs.device.0, 4, 5, &name, 1, 2, checksum);
+        set_entry(&mut fs.device.0, 4, 6, b"DESTIN~1TXT", 0x20, 6, 3);
+        for fat_sector in [2usize, 3] {
+            set_fat(&mut fs.device.0, fat_sector, 6, FAT32_MASK);
+        }
+        fs.device.0[8 * SECTOR_SIZE..8 * SECTOR_SIZE + 3].copy_from_slice(b"old");
+        fs.rename("WRITE.TXT", "destination long name.txt!", true)
+            .unwrap();
+        assert_eq!(
+            read_all(&mut fs, "destination long name.txt!"),
+            b"hello"
+        );
+        assert_eq!(read_all(&mut fs, "DESTIN~1.TXT"), b"hello");
+        for slot in [0usize, 4, 5, 6] {
+            assert_eq!(fs.device.0[4 * SECTOR_SIZE + slot * 32], 0xE5);
+        }
+        // Fresh run in root slots 7-10, short entry last.
+        assert_eq!(
+            &fs.device.0[4 * SECTOR_SIZE + 10 * 32..4 * SECTOR_SIZE + 10 * 32 + 11],
+            b"DESTIN~1TXT"
+        );
+        for fat_sector in [2usize, 3] {
+            assert_eq!(fat_value(&fs.device.0, fat_sector, 6), 0);
+        }
+    }
+
+    #[test]
+    fn long_name_creation_grows_directory_or_reports_no_space() {
+        let fill_root = |fs: &mut Fat32<MemDisk>, slots: core::ops::Range<usize>| {
+            for slot in slots {
+                let mut name = *b"FILLER  TXT";
+                name[6] = b'0' + (slot / 10) as u8;
+                name[7] = b'0' + (slot % 10) as u8;
+                set_entry(&mut fs.device.0, 4, slot, &name, 0x20, 0, 0);
+            }
+        };
+        // Full root directory grows by one cluster for a long name.
+        let mut fs = fixture(true, 0);
+        fill_root(&mut fs, 4..16);
+        fs.create_file("grown directory file.txt").unwrap();
+        for fat_sector in [2usize, 3] {
+            assert_eq!(fat_value(&fs.device.0, fat_sector, 2), 6);
+            assert_eq!(fat_value(&fs.device.0, fat_sector, 6), FAT32_MASK);
+        }
+        assert_eq!(
+            fs.write("grown directory file.txt", 0, b"grown").unwrap(),
+            5
+        );
+        assert_eq!(read_all(&mut fs, "GROWND~1.TXT"), b"grown");
+
+        // A trailing terminator with too little room after it: the
+        // run starts at the terminator and spans into the grown
+        // cluster, so the entries are not past the terminator.
+        let mut fs = fixture(true, 0);
+        fill_root(&mut fs, 4..15);
+        fs.create_file("spanning long name.txt").unwrap();
+        assert_eq!(fs.device.0[4 * SECTOR_SIZE + 15 * 32], 0x42);
+        assert_eq!(fs.device.0[8 * SECTOR_SIZE], 0x01);
+        assert_eq!(&fs.device.0[8 * SECTOR_SIZE + 32..8 * SECTOR_SIZE + 43], b"SPANNI~1TXT");
+        assert_eq!(fs.device.0[8 * SECTOR_SIZE + 64], 0);
+        assert_eq!(read_all(&mut fs, "spanning long name.txt"), b"");
+
+        // A 200-unit name needs 16 LFN entries plus the short
+        // entry: more than one 16-slot cluster, so a full directory
+        // grows by two clusters and the run crosses the boundary.
+        let mut fs = fixture(true, 0);
+        fill_root(&mut fs, 4..16);
+        let long_name = "a".repeat(196) + ".txt";
+        fs.create_file(&long_name).unwrap();
+        for fat_sector in [2usize, 3] {
+            assert_eq!(fat_value(&fs.device.0, fat_sector, 2), 6);
+            assert_eq!(fat_value(&fs.device.0, fat_sector, 6), 7);
+            assert_eq!(fat_value(&fs.device.0, fat_sector, 7), FAT32_MASK);
+        }
+        assert_eq!(&fs.device.0[9 * SECTOR_SIZE..9 * SECTOR_SIZE + 11], b"AAAAAA~1TXT");
+        assert_eq!(fs.write(&long_name, 0, b"big").unwrap(), 3);
+        assert_eq!(read_all(&mut fs, "AAAAAA~1.TXT"), b"big");
+        assert_eq!(read_all(&mut fs, &long_name), b"big");
+
+        // Growth that cannot fit is ENOSPC, byte-identical: two
+        // clusters needed, one free.
+        let mut fs = fixture(true, 0);
+        fill_root(&mut fs, 4..16);
+        for fat_sector in [2usize, 3] {
+            for cluster in 7..=33u32 {
+                set_fat(&mut fs.device.0, fat_sector, cluster, FAT32_MASK);
+            }
+        }
+        let before = fs.device.0.clone();
+        assert_eq!(
+            fs.create_file(&long_name),
+            Err(FsError::OutOfSpace)
+        );
+        assert_eq!(fs.device.0, before);
+        // Mkdir counts its own directory cluster plus parent
+        // growth: two needed, one free.
+        assert_eq!(
+            fs.mkdir("long directory name"),
+            Err(FsError::OutOfSpace)
+        );
+        assert_eq!(fs.device.0, before);
+
+        // Rename into a full destination directory with no free
+        // cluster for growth is likewise ENOSPC, byte-identical.
+        let mut fs = fixture(true, 0);
+        for slot in 3..16usize {
+            let mut name = *b"FILLER  TXT";
+            name[6] = b'0' + (slot / 10) as u8;
+            name[7] = b'0' + (slot % 10) as u8;
+            set_entry(&mut fs.device.0, 7, slot, &name, 0x20, 0, 0);
+        }
+        for fat_sector in [2usize, 3] {
+            for cluster in 6..=33u32 {
+                set_fat(&mut fs.device.0, fat_sector, cluster, FAT32_MASK);
+            }
+        }
+        let before = fs.device.0.clone();
+        assert_eq!(
+            fs.rename("WRITE.TXT", "SUBDIR/a long renamed file.txt", true),
+            Err(FsError::OutOfSpace)
+        );
+        assert_eq!(fs.device.0, before);
+    }
+
+    #[test]
+    fn invalid_long_names_rejected_and_non_ascii_round_trips() {
+        let mut fs = fixture(true, 0);
+        let before = fs.device.0.clone();
+        for name in [
+            "bad|name.txt",
+            "bad\\name.txt",
+            "bad:name.txt",
+            "bad<name>.txt",
+            "bad?name.txt",
+            "bad*name.txt",
+            "bad\"name.txt",
+            "bad\u{1}name.txt",
+            "bad\u{7f}name.txt",
+            "COM1.longname",
+            "lpt9.txt",
+            "name.txt ",
+            "long name.",
+        ] {
+            assert_eq!(
+                fs.create_file(name),
+                Err(FsError::InvalidPath),
+                "{name}"
+            );
+        }
+        assert_eq!(
+            fs.create_file(&"a".repeat(256)),
+            Err(FsError::NameTooLong)
+        );
+        assert_eq!(fs.mkdir("PRN.longname"), Err(FsError::InvalidPath));
+        assert_eq!(
+            fs.rename("WRITE.TXT", "aux.longname", true),
+            Err(FsError::InvalidPath)
+        );
+        assert_eq!(fs.device.0, before);
+
+        // Non-ASCII names round-trip through the LFN sequence; the
+        // alias drops non-ASCII characters when cleaning.
+        fs.create_file("caf\u{e9} r\u{e9}sum\u{e9}.txt").unwrap();
+        assert_eq!(
+            &fs.device.0[4 * SECTOR_SIZE + 6 * 32..4 * SECTOR_SIZE + 6 * 32 + 11],
+            b"CAFRSU~1TXT"
+        );
+        assert_eq!(
+            fs.write("caf\u{e9} r\u{e9}sum\u{e9}.txt", 0, b"menu")
+                .unwrap(),
+            4
+        );
+        assert_eq!(read_all(&mut fs, "CAFRSU~1.TXT"), b"menu");
+        let mut entry = crate::vfs::DirectoryEntry::empty();
+        assert!(fs.read_dir("", 4, &mut entry).unwrap());
+        assert_eq!(
+            entry.name(),
+            "caf\u{e9} r\u{e9}sum\u{e9}.txt".as_bytes()
+        );
+        // Leading-dot names are valid long names.
+        fs.create_file(".hidden file").unwrap();
+        assert_eq!(
+            &fs.device.0[4 * SECTOR_SIZE + 8 * 32..4 * SECTOR_SIZE + 8 * 32 + 11],
+            b"HIDDEN~1   "
+        );
+        assert_eq!(fs.write(".hidden file", 0, b"hid").unwrap(), 3);
+        assert_eq!(read_all(&mut fs, "HIDDEN~1"), b"hid");
+        // A surrogate-pair name round-trips; the alias is cleaned
+        // from the ASCII remainder.
+        fs.create_file("\u{1f600} file.txt").unwrap();
+        assert_eq!(
+            fs.write("\u{1f600} file.txt", 0, b"emoji").unwrap(),
+            5
+        );
+        assert_eq!(read_all(&mut fs, "FILE~1.TXT"), b"emoji");
+        // The maximum 255-unit name (20 LFN entries) is accepted.
+        let longest = "b".repeat(255);
+        fs.create_file(&longest).unwrap();
+        assert_eq!(fs.write(&longest, 0, b"max").unwrap(), 3);
+        assert_eq!(read_all(&mut fs, "BBBBBB~1"), b"max");
+        assert_eq!(read_all(&mut fs, &longest), b"max");
+        assert_eq!(read_all(&mut fs, "WRITE.TXT"), b"hello");
     }
 
     #[test]

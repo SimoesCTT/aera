@@ -114,10 +114,11 @@ host-tested with no QEMU run claimed yet; see
 `kernel/doc/LINUX-L3-D57-PROCESS-FILE-HANDLES.md`. D58 adds FAT32 cluster
 allocation/file growth, D59 the first directory-mutation slice
 (`O_CREAT`/`O_EXCL`/`O_TRUNC`), D60 `unlinkat`, D61 `renameat2`
-for regular files, D62 `mkdirat`/`rmdir`, and D63 directory rename
-(completing the rename family), all host-tested
-(137/137 kernel workspace tests) with no QEMU run claimed. The next
-implementation focus is long-name creation and per-process cwd,
+for regular files, D62 `mkdirat`/`rmdir`, D63 directory rename
+(completing the rename family), and D64 long-name creation (VFAT
+LFN sequences with generated 8.3 aliases for create/mkdir/rename),
+all host-tested (144/144 kernel workspace tests) with no QEMU run
+claimed. The next implementation focus is per-process cwd,
 followed by terminal/shell/userspace work. See
 [`kernel/doc/CONSOLIDATED-ROADMAP.md`](kernel/doc/CONSOLIDATED-ROADMAP.md).
 

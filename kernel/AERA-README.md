@@ -735,8 +735,13 @@ with no QEMU run claimed; see `doc/LINUX-L3-D62-MKDIR-RMDIR.md`. D63
 cross-parent moves with `..` fix-up, own-subtree refusal, and
 empty-directory destination replacement — host-tested at 137/137
 workspace tests with no QEMU run claimed; see
-`doc/LINUX-L3-D63-DIRECTORY-RENAME.md`. Long-name creation and
-per-process cwd remain next.
+`doc/LINUX-L3-D63-DIRECTORY-RENAME.md`. D64 (2026-12-20) adds
+long-name creation — `O_CREAT`/`mkdirat`/`renameat2` destinations
+accept VFAT long names with a generated 8.3 alias, contiguous
+slot-run allocation, and multi-cluster directory growth —
+host-tested at 144/144 workspace tests with no QEMU run claimed;
+see `doc/LINUX-L3-D64-LONG-NAME-CREATION.md`. Per-process cwd
+remains next.
 
 
 ## Unified project package
