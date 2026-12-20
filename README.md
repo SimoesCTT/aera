@@ -6,7 +6,7 @@
 bare-metal x86-64 operating system written in Rust (`no_std`) — kernel,
 firmware, and package format in one tree.**
 
-> **Buy AERA OS D63 — US$19.99:** [Payhip instant download](https://payhip.com/b/293WE?utm_source=github&utm_medium=readme&utm_campaign=aera) · support amexsimoes@gmail.com · no refunds.
+> **Buy AERA OS D64 — US$19.99:** [Payhip instant download](https://payhip.com/b/293WE?utm_source=github&utm_medium=readme&utm_campaign=aera) · support amexsimoes@gmail.com · no refunds.
 
 If you build operating systems, kernels, firmware, or low-level Rust, AERA
 is for you: process/address-space isolation, scheduling, IPC, capabilities,
