@@ -102,7 +102,8 @@ fixture run.
 
 ## Limits (unchanged boundaries)
 
-- Still no per-process cwd. Directory-entry timestamps are not
+- Per-process cwd landed as D65 (see
+  `LINUX-L3-D65-PER-PROCESS-CWD.md`). Directory-entry timestamps are not
   updated (the filesystem layer has no wall clock yet), so
   created entries carry zero timestamps. The Linux path layer
   caps a whole path at 512 bytes, so a maximum-length long name

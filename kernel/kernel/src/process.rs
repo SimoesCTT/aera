@@ -293,6 +293,44 @@ fn linux_take_cloexec_capabilities(
     capabilities
 }
 
+/// Per-process Linux working directory (D65): an absolute,
+/// normalised path on the persistent root (`/` at process creation,
+/// preserved across execve, as on Linux). Path-based like the
+/// descriptor table: renaming or removing the cwd or an ancestor
+/// leaves the stored path stale, so later relative lookups resolve
+/// the stored path again (ENOENT, or a new directory created there);
+/// inode-based cwd identity is a later gate.
+#[derive(Clone, Copy)]
+struct LinuxCwd {
+    path: [u8; LINUX_FD_PATH_MAX],
+    path_len: u16,
+}
+
+impl LinuxCwd {
+    const fn root() -> Self {
+        let mut path = [0u8; LINUX_FD_PATH_MAX];
+        path[0] = b'/';
+        Self { path, path_len: 1 }
+    }
+
+    fn as_str(&self) -> &str {
+        core::str::from_utf8(&self.path[..self.path_len as usize]).unwrap_or("/")
+    }
+
+    /// Store `resolved` (an absolute path the caller has already
+    /// verified names a directory, or a directory descriptor's path)
+    /// in normalised form. On error the cwd is unchanged.
+    fn set(&mut self, resolved: &str) -> Result<(), i64> {
+        let mut normalised = [0u8; LINUX_FD_PATH_MAX];
+        let len = aera_linux_abi::normalize_absolute_path(resolved, &mut normalised)
+            .map_err(|errno| -(errno as i64))?;
+        self.path = [0u8; LINUX_FD_PATH_MAX];
+        self.path[..len].copy_from_slice(&normalised[..len]);
+        self.path_len = len as u16;
+        Ok(())
+    }
+}
+
 pub struct ProcessControlBlock {
     pub pid: u64,
     pub state: ProcessState,
@@ -319,6 +357,8 @@ pub struct ProcessControlBlock {
     linux_brk: u64,
     linux_fs_base: u64,
     linux_fds: [Option<LinuxFileDescriptor>; LINUX_FD_CAPACITY],
+    /// D65 per-process working directory; AT_FDCWD resolves here.
+    linux_cwd: LinuxCwd,
     /// D53 Ring-3 lifecycle finalization is claimed exactly once per image.
     linux_lifecycle_exit: LinuxLifecycleExit,
     address_space: AddressSpace,
@@ -441,6 +481,7 @@ impl ProcessControlBlock {
             linux_brk: 0x3000_0000,
             linux_fs_base: 0,
             linux_fds,
+            linux_cwd: LinuxCwd::root(),
             linux_lifecycle_exit: LinuxLifecycleExit::EMPTY,
             address_space,
             kernel_stack_slot,
@@ -498,6 +539,7 @@ impl ProcessControlBlock {
         // the table first so a reused PCB slot can never observe stale
         // descriptors from the terminated image.
         self.linux_fds = [None; LINUX_FD_CAPACITY];
+        self.linux_cwd = LinuxCwd::root();
         let revoked = crate::capability::revoke_owner(self.pid);
         if revoked == 0 {
             return Err("Process teardown found no capability records to revoke");
@@ -763,6 +805,7 @@ impl ProcessManager {
         process.linux_mmap_cursor = 0x1000_0000;
         process.linux_brk = 0x3000_0000;
         process.linux_fs_base = 0;
+        // The working directory survives execve, as on Linux (D65).
         process.linux_lifecycle_exit = lifecycle_exit;
         // execve closes O_CLOEXEC descriptors and releases their file
         // capabilities; every other descriptor (including stdio and shared
@@ -817,8 +860,9 @@ impl ProcessManager {
     }
 
     /// Resolve `path` against `dirfd` into `out`. Absolute paths ignore the
-    /// dirfd entirely (even an invalid one), AT_FDCWD is the VFS root (the
-    /// only cwd in this slice), a directory descriptor supplies the base,
+    /// dirfd entirely (even an invalid one), AT_FDCWD is the process's
+    /// working directory (D65; the VFS root until chdir/fchdir moves it),
+    /// a directory descriptor supplies the base,
     /// a file/stdio descriptor is ENOTDIR, and anything else is EBADF.
     fn resolve_linux_path(
         &self,
@@ -835,7 +879,9 @@ impl ProcessManager {
             return Ok(path.len());
         }
         if dirfd == aera_linux_abi::LINUX_AT_FDCWD as i64 {
-            return aera_linux_abi::join_dir_path("/", path, out)
+            let process = self.get(pid).ok_or(-3i64)?;
+            let cwd = process.linux_cwd;
+            return aera_linux_abi::join_dir_path(cwd.as_str(), path, out)
                 .map_err(|errno| -(errno as i64));
         }
         let index = usize::try_from(dirfd).map_err(|_| -9i64)?;
@@ -1048,7 +1094,7 @@ impl ProcessManager {
     /// non-empty directory ENOTEMPTY, the root and a final `.`/`..`
     /// EINVAL. Unknown flags are EINVAL, never silently ignored.
     /// Relative paths resolve against
-    /// AT_FDCWD (the VFS root cwd) or a directory descriptor, exactly
+    /// AT_FDCWD (the per-process cwd, D65) or a directory descriptor, exactly
     /// as openat. Descriptors are path-based in this slice, so a file
     /// unlinked while open does not keep its data alive for that
     /// descriptor (later reads resolve the path again); inode-based
@@ -1093,7 +1139,7 @@ impl ProcessManager {
     /// read-only-attribute parent EROFS. The mode argument is not
     /// plumbed through: FAT32 has no Unix permission bits to apply
     /// it to (as with openat).
-    /// Relative paths resolve against AT_FDCWD (the VFS root cwd) or
+    /// Relative paths resolve against AT_FDCWD (the per-process cwd, D65) or
     /// a directory descriptor, exactly as openat.
     pub(crate) fn linux_mkdirat_current(
         &mut self,
@@ -1175,10 +1221,95 @@ impl ProcessManager {
         .map_err(linux_fs_errno)
     }
 
+    /// Linux chdir for the persistent root (D65). The path resolves
+    /// against the current cwd (absolute paths ignore it) and must
+    /// name an existing directory: a regular file is ENOTDIR, a
+    /// missing path ENOENT, an empty path ENOENT. The stored cwd is
+    /// the normalised absolute path (`.`/`..`/duplicate slashes and
+    /// a trailing slash collapse; there are no symlinks to resolve),
+    /// so getcwd reports the logical directory. A failed chdir
+    /// leaves the cwd unchanged.
+    pub(crate) fn linux_chdir_current(&mut self, path: &str) -> Result<(), i64> {
+        if path.is_empty() {
+            return Err(-2); // ENOENT
+        }
+        if path.len() > LINUX_FD_PATH_MAX {
+            return Err(-36); // ENAMETOOLONG
+        }
+        if path.as_bytes().contains(&0) {
+            return Err(-22);
+        }
+        let pid = self.current_pid.ok_or(-3i64)?;
+        let mut resolved = [0u8; LINUX_FD_PATH_MAX];
+        let resolved_len =
+            self.resolve_linux_path(pid, aera_linux_abi::LINUX_AT_FDCWD as i64, path, &mut resolved)?;
+        let resolved_path =
+            core::str::from_utf8(&resolved[..resolved_len]).map_err(|_| -22i64)?;
+        let mut metadata = crate::vfs::Metadata {
+            kind: crate::vfs::NodeKind::File,
+            size: 0,
+            read_only: true,
+            inode: 0,
+            blocks_512: 0,
+        };
+        crate::vfs::root_stat(resolved_path, &mut metadata).map_err(linux_fs_errno)?;
+        if metadata.kind != crate::vfs::NodeKind::Directory {
+            return Err(-20); // ENOTDIR
+        }
+        self.get_mut(pid).ok_or(-3i64)?.linux_cwd.set(resolved_path)
+    }
+
+    /// Linux fchdir (D65): the descriptor must be an open directory
+    /// (a file or console descriptor is ENOTDIR, anything else
+    /// EBADF). The cwd becomes the descriptor's path, normalised.
+    /// Like Linux, the directory is not re-stat'ed: fchdir to a
+    /// since-removed directory succeeds and the stored path is then
+    /// stale (see `LinuxCwd`).
+    pub(crate) fn linux_fchdir_current(&mut self, fd: u64) -> Result<(), i64> {
+        let index = usize::try_from(fd).map_err(|_| -9i64)?;
+        let pid = self.current_pid.ok_or(-3i64)?;
+        let descriptor = self.linux_descriptor(pid, index).ok_or(-9i64)?; // EBADF
+        if descriptor.kind != LinuxFdKind::Directory {
+            return Err(-20); // ENOTDIR
+        }
+        if !Self::validate_linux_descriptor(pid, &descriptor, abi::CapRights::READ) {
+            return Err(-9);
+        }
+        let mut path = [0u8; LINUX_FD_PATH_MAX];
+        let path_len = descriptor.path_len as usize;
+        path[..path_len].copy_from_slice(&descriptor.path[..path_len]);
+        let path = core::str::from_utf8(&path[..path_len]).map_err(|_| -5i64)?;
+        self.get_mut(pid).ok_or(-3i64)?.linux_cwd.set(path)
+    }
+
+    /// Copy the current cwd into `out`, returning its length (D65
+    /// getcwd; the syscall layer adds the NUL and ERANGE policy).
+    pub(crate) fn linux_getcwd_current(
+        &mut self,
+        out: &mut [u8; LINUX_FD_PATH_MAX],
+    ) -> Result<usize, i64> {
+        let pid = self.current_pid.ok_or(-3i64)?;
+        let cwd = self.get(pid).ok_or(-3i64)?.linux_cwd;
+        let len = cwd.path_len as usize;
+        out[..len].copy_from_slice(&cwd.path[..len]);
+        Ok(len)
+    }
+
+    /// Resolve `path` against the current cwd into `out` (D65), for
+    /// path-taking syscalls without a dirfd such as execve.
+    pub(crate) fn linux_resolve_cwd_current(
+        &mut self,
+        path: &str,
+        out: &mut [u8; LINUX_FD_PATH_MAX],
+    ) -> Result<usize, i64> {
+        let pid = self.current_pid.ok_or(-3i64)?;
+        self.resolve_linux_path(pid, aera_linux_abi::LINUX_AT_FDCWD as i64, path, out)
+    }
+
     /// Linux newfstatat for the persistent root. Relative paths resolve
-    /// against AT_FDCWD (the VFS root cwd) or a directory descriptor;
+    /// against AT_FDCWD (the per-process cwd, D65) or a directory descriptor;
     /// absolute paths ignore dirfd. AT_EMPTY_PATH stats the dirfd itself
-    /// (AT_FDCWD stats the root); an empty path without it is ENOENT.
+    /// (AT_FDCWD stats the cwd); an empty path without it is ENOENT.
     /// FAT32 has no symlinks, so AT_SYMLINK_NOFOLLOW is accepted and has
     /// no effect on the returned metadata.
     pub(crate) fn linux_newfstatat_current(
@@ -1198,7 +1329,8 @@ impl ProcessManager {
                 return Err(-2); // ENOENT
             }
             if dirfd == aera_linux_abi::LINUX_AT_FDCWD as i64 {
-                return Self::linux_stat_path("/");
+                let cwd = self.get(pid).ok_or(-3i64)?.linux_cwd;
+                return Self::linux_stat_path(cwd.as_str());
             }
             let index = usize::try_from(dirfd).map_err(|_| -9i64)?;
             let descriptor = self.linux_descriptor(pid, index).ok_or(-9i64)?;
@@ -1241,9 +1373,10 @@ impl ProcessManager {
     }
 
     /// FAT32 has no native symlink object in this VFS slice. Resolve the path
-    /// first so missing paths retain ENOENT; existing ordinary nodes return EINVAL.
+    /// (against the per-process cwd, D65) first so missing paths retain
+    /// ENOENT; existing ordinary nodes return EINVAL.
     pub(crate) fn linux_readlink_current(&mut self, path: &str) -> Result<(), i64> {
-        self.current_pid.ok_or(-3i64)?;
+        let pid = self.current_pid.ok_or(-3i64)?;
         if path.is_empty() {
             return Err(-2); // ENOENT
         }
@@ -1260,7 +1393,12 @@ impl ProcessManager {
             inode: 0,
             blocks_512: 0,
         };
-        crate::vfs::root_stat(path, &mut metadata).map_err(linux_fs_errno)?;
+        let mut resolved = [0u8; LINUX_FD_PATH_MAX];
+        let resolved_len =
+            self.resolve_linux_path(pid, aera_linux_abi::LINUX_AT_FDCWD as i64, path, &mut resolved)?;
+        let resolved_path =
+            core::str::from_utf8(&resolved[..resolved_len]).map_err(|_| -22i64)?;
+        crate::vfs::root_stat(resolved_path, &mut metadata).map_err(linux_fs_errno)?;
         Err(-22) // EINVAL: existing FAT32 node is not a symbolic link
     }
 
@@ -4135,5 +4273,31 @@ mod d57_file_handle_tests {
             fds[index] = Some(descriptor(index as u64 + 1, LinuxFdKind::Stdio));
         }
         assert_eq!(linux_lowest_free_fd(&fds, 0), None);
+    }
+}
+
+#[cfg(test)]
+mod d65_cwd_tests {
+    use super::LinuxCwd;
+
+    #[test]
+    fn cwd_starts_at_root_and_normalises_on_set() {
+        let mut cwd = LinuxCwd::root();
+        assert_eq!(cwd.as_str(), "/");
+        cwd.set("/EFI/BOOT").unwrap();
+        assert_eq!(cwd.as_str(), "/EFI/BOOT");
+        cwd.set("/EFI/./BOOT/../OTHER/").unwrap();
+        assert_eq!(cwd.as_str(), "/EFI/OTHER");
+        cwd.set("/..").unwrap();
+        assert_eq!(cwd.as_str(), "/");
+    }
+
+    #[test]
+    fn failed_cwd_set_leaves_cwd_unchanged() {
+        let mut cwd = LinuxCwd::root();
+        cwd.set("/EFI").unwrap();
+        // Relative paths are never stored as a cwd.
+        assert_eq!(cwd.set("BOOT"), Err(-22)); // EINVAL
+        assert_eq!(cwd.as_str(), "/EFI");
     }
 }

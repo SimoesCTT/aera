@@ -34,6 +34,7 @@ pub const LINUX_O_PATH: u64 = 0o10000000;
 
 /// Errno values (positive) used by the pure helpers in this crate.
 pub const LINUX_EINVAL: u64 = 22;
+pub const LINUX_ERANGE: u64 = 34;
 pub const LINUX_ENAMETOOLONG: u64 = 36;
 
 /// fcntl commands and descriptor flags implemented by D57.
@@ -297,6 +298,75 @@ pub fn join_dir_path(base: &str, relative: &str, out: &mut [u8]) -> Result<usize
     Ok(joined_len)
 }
 
+/// Normalise an absolute path for storage as a process working
+/// directory (D65): duplicate slashes and `.` components collapse,
+/// `..` pops the previous component (staying at the root), and a
+/// trailing slash is dropped except for the root itself. The volume
+/// has no symbolic links, so textual normalisation names the same
+/// directory the filesystem walk reaches. Relative paths are EINVAL;
+/// a result that does not fit `out` is ENAMETOOLONG. Returns the
+/// normalised length; `out[..len]` is `/` or `/comp/...` with no
+/// trailing slash.
+pub fn normalize_absolute_path(path: &str, out: &mut [u8]) -> Result<usize, u64> {
+    if !path.starts_with('/') {
+        return Err(LINUX_EINVAL);
+    }
+    if out.is_empty() {
+        return Err(LINUX_ENAMETOOLONG);
+    }
+    out[0] = b'/';
+    let mut len = 1usize;
+    for component in path.split('/').filter(|part| !part.is_empty()) {
+        if component == "." {
+            continue;
+        }
+        if component == ".." {
+            if len > 1 {
+                // Truncate to the slash before the last component;
+                // a top-level component truncates back to the root.
+                let mut index = len - 1;
+                while out[index] != b'/' {
+                    index -= 1;
+                }
+                len = if index == 0 { 1 } else { index };
+            }
+            continue;
+        }
+        let separator = usize::from(len > 1);
+        let new_len = len
+            .checked_add(separator)
+            .and_then(|value| value.checked_add(component.len()))
+            .ok_or(LINUX_ENAMETOOLONG)?;
+        if new_len > out.len() {
+            return Err(LINUX_ENAMETOOLONG);
+        }
+        if separator == 1 {
+            out[len] = b'/';
+        }
+        out[len + separator..new_len].copy_from_slice(component.as_bytes());
+        len = new_len;
+    }
+    Ok(len)
+}
+
+/// Encode a `getcwd` result (D65): the working-directory path plus a
+/// NUL terminator, returning the length including the terminator, as
+/// the Linux syscall does. A zero `size` is EINVAL and a `size` too
+/// small for path plus terminator is ERANGE, matching Linux; nothing
+/// is written on error.
+pub fn encode_getcwd(cwd: &[u8], size: usize, out: &mut [u8]) -> Result<usize, u64> {
+    if size == 0 {
+        return Err(LINUX_EINVAL);
+    }
+    let needed = cwd.len().checked_add(1).ok_or(LINUX_ERANGE)?;
+    if size < needed || out.len() < needed {
+        return Err(LINUX_ERANGE);
+    }
+    out[..cwd.len()].copy_from_slice(cwd);
+    out[cwd.len()] = 0;
+    Ok(needed)
+}
+
 /// Linux x86-64 syscall numbers. Values follow the x86-64 syscall table.
 #[repr(u64)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -353,6 +423,7 @@ pub enum Syscall {
     Fsync = 74,
     Getcwd = 79,
     Chdir = 80,
+    Fchdir = 81,
     Rename = 82,
     Mkdir = 83,
     Rmdir = 84,
@@ -479,6 +550,10 @@ mod tests {
         assert_eq!(Syscall::Mkdir as u64, 83);
         assert_eq!(Syscall::Rmdir as u64, 84);
         assert_eq!(Syscall::Mkdirat as u64, 258);
+        // D65 per-process cwd: getcwd/chdir/fchdir.
+        assert_eq!(Syscall::Getcwd as u64, 79);
+        assert_eq!(Syscall::Chdir as u64, 80);
+        assert_eq!(Syscall::Fchdir as u64, 81);
     }
     #[test]
     fn linux_l3_open_mode_contract_matches_x86_64() {
@@ -600,6 +675,56 @@ mod tests {
             join_dir_path("/EFI", "BOOT", &mut tiny),
             Err(LINUX_ENAMETOOLONG)
         );
+    }
+
+    #[test]
+    fn d65_cwd_path_normalisation() {
+        let mut out = [0u8; 64];
+        for (path, expected) in [
+            ("/", "/"),
+            ("//", "/"),
+            ("/EFI/BOOT", "/EFI/BOOT"),
+            ("/EFI/BOOT/", "/EFI/BOOT"),
+            ("//EFI///BOOT//", "/EFI/BOOT"),
+            ("/EFI/./BOOT", "/EFI/BOOT"),
+            ("/EFI/BOOT/..", "/EFI"),
+            ("/EFI/BOOT/../..", "/"),
+            ("/..", "/"),
+            ("/../../EFI", "/EFI"),
+            ("/EFI/../OTHER/.", "/OTHER"),
+            ("/long name/sub dir", "/long name/sub dir"),
+            ("/.../..x", "/.../..x"),
+        ] {
+            let len = normalize_absolute_path(path, &mut out).unwrap();
+            assert_eq!(&out[..len], expected.as_bytes(), "{path}");
+        }
+        assert_eq!(normalize_absolute_path("EFI/BOOT", &mut out), Err(LINUX_EINVAL));
+        assert_eq!(normalize_absolute_path("", &mut out), Err(LINUX_EINVAL));
+        assert_eq!(normalize_absolute_path(".", &mut out), Err(LINUX_EINVAL));
+        let mut tiny = [0u8; 4];
+        assert_eq!(
+            normalize_absolute_path("/EFI/BOOT", &mut tiny),
+            Err(LINUX_ENAMETOOLONG)
+        );
+        // A path that only fits after `..` collapses still fits.
+        let len = normalize_absolute_path("/EFI/../AB", &mut tiny).unwrap();
+        assert_eq!(&tiny[..len], b"/AB");
+    }
+
+    #[test]
+    fn d65_getcwd_encoding() {
+        let mut out = [0xaau8; 16];
+        // Return length includes the NUL terminator, as on Linux.
+        assert_eq!(encode_getcwd(b"/", 16, &mut out), Ok(2));
+        assert_eq!(&out[..2], b"/\0");
+        assert_eq!(encode_getcwd(b"/EFI/BOOT", 16, &mut out), Ok(10));
+        assert_eq!(&out[..10], b"/EFI/BOOT\0");
+        // Exact fit is accepted; one byte short is ERANGE and writes
+        // nothing the caller may rely on.
+        assert_eq!(encode_getcwd(b"/EFI", 5, &mut out), Ok(5));
+        assert_eq!(encode_getcwd(b"/EFI", 4, &mut out), Err(LINUX_ERANGE));
+        assert_eq!(encode_getcwd(b"/EFI", 0, &mut out), Err(LINUX_EINVAL));
+        assert_eq!(LINUX_ERANGE, 34);
     }
 
     #[test]

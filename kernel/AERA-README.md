@@ -740,7 +740,11 @@ long-name creation — `O_CREAT`/`mkdirat`/`renameat2` destinations
 accept VFAT long names with a generated 8.3 alias, contiguous
 slot-run allocation, and multi-cluster directory growth —
 host-tested at 144/144 workspace tests with no QEMU run claimed;
-see `doc/LINUX-L3-D64-LONG-NAME-CREATION.md`. Per-process cwd
+see `doc/LINUX-L3-D64-LONG-NAME-CREATION.md`. D65 (2026-12-21)
+adds a per-process working directory — `chdir`/`fchdir`/`getcwd`,
+relative paths resolving against the process cwd — host-tested
+at 148/148 workspace tests with no QEMU run claimed; see
+`doc/LINUX-L3-D65-PER-PROCESS-CWD.md`. Terminal/shell work
 remains next.
 
 

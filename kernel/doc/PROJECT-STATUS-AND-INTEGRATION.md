@@ -212,7 +212,15 @@ Slot runs are contiguous (deleted/terminator/post-terminator
 slots, re-termination), directory growth is multi-cluster with
 `ENOSPC` pre-counted byte-identical, and rename reuses a replaced
 destination's or source's LFN sequence tail when long enough.
-See `LINUX-L3-D64-LONG-NAME-CREATION.md`. Still no per-process
-cwd, and descriptors remain path-based (an unlinked, renamed, or
-removed open node is not followed). Next focus: per-process cwd,
-then userspace terminal/shell work.
+See `LINUX-L3-D64-LONG-NAME-CREATION.md`.
+
+D65 (2026-12-21, host-tested source milestone; no QEMU run
+claimed) adds a per-process working directory: `chdir`/`fchdir`/
+`getcwd`, with `AT_FDCWD` and every other relative path
+(including legacy syscalls, `readlink`, and relative `execve`)
+resolving against the process cwd instead of the fixed VFS
+root. The stored cwd is the normalised absolute path, preserved
+across `execve`. See `LINUX-L3-D65-PER-PROCESS-CWD.md`.
+Descriptors and the cwd remain path-based (an unlinked, renamed,
+or removed open node or cwd is not followed). Next focus:
+terminal/shell work, starting with console stdin.

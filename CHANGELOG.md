@@ -14,6 +14,20 @@
 
 ### Added
 
+- D65 per-process working directory: `chdir` (80), `fchdir`
+  (81), and `getcwd` (79) on the persistent FAT32 root; each
+  process starts at `/`, the cwd is preserved across `execve`,
+  and `AT_FDCWD` plus every other relative path (legacy
+  `unlink`/`mkdir`/`rmdir`/`rename`, `readlink`, relative
+  `execve`) resolves against the process cwd instead of the
+  fixed VFS root. The stored cwd is the normalised absolute
+  path (`.`/`..`/duplicate slashes and trailing slash collapse);
+  a failed `chdir` leaves it unchanged, `chdir` to a file is
+  `ENOTDIR`, `fchdir` on a non-directory is `ENOTDIR`/`EBADF`,
+  and `getcwd` returns the length including the NUL with
+  `EINVAL` for size 0 and `ERANGE` when too small. Host-tested
+  (kernel workspace 148/148); no QEMU run claimed. See
+  `kernel/doc/LINUX-L3-D65-PER-PROCESS-CWD.md`.
 - D64 long-name creation: `O_CREAT`, `mkdirat`, and `renameat2`
   destinations now accept VFAT long names (up to 255 UTF-16
   units) on the persistent FAT32 root, publishing an LFN entry

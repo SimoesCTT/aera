@@ -365,6 +365,80 @@ extern "C" fn linux_syscall_dispatch(frame: *mut LinuxSyscallFrame) {
                 }
             }
         }
+        number if number == aera_linux_abi::Syscall::Chdir as u64 => {
+            // chdir(path) against the per-process cwd (D65).
+            let mut path_bytes = [0u8; 512];
+            let path_len = match copy_linux_path(frame.rdi, &mut path_bytes) {
+                Ok(length) => length,
+                Err(errno) => {
+                    frame.rax = errno as u64;
+                    return;
+                }
+            };
+            let path = match core::str::from_utf8(&path_bytes[..path_len]) {
+                Ok(value) => value,
+                Err(_) => {
+                    frame.rax = (-22i64) as u64;
+                    return;
+                }
+            };
+            match crate::process::with_process_manager(|manager| {
+                manager.linux_chdir_current(path)
+            }) {
+                Ok(Ok(())) => 0,
+                Ok(Err(errno)) => errno,
+                Err(_) => -11, // EAGAIN
+            }
+        }
+        number if number == aera_linux_abi::Syscall::Fchdir as u64 => {
+            // fchdir(fd) to an open directory descriptor (D65).
+            match crate::process::with_process_manager(|manager| {
+                manager.linux_fchdir_current(frame.rdi)
+            }) {
+                Ok(Ok(())) => 0,
+                Ok(Err(errno)) => errno,
+                Err(_) => -11, // EAGAIN
+            }
+        }
+        number if number == aera_linux_abi::Syscall::Getcwd as u64 => {
+            // getcwd(buf, size): path plus NUL, returning the length
+            // including the terminator; size 0 is EINVAL and a too
+            // small size ERANGE, as on Linux (D65). Only the bytes
+            // actually written are validated in user memory.
+            let mut cwd_bytes = [0u8; 512];
+            let cwd_len = match crate::process::with_process_manager(|manager| {
+                manager.linux_getcwd_current(&mut cwd_bytes)
+            }) {
+                Ok(Ok(length)) => length,
+                Ok(Err(errno)) => {
+                    frame.rax = errno as u64;
+                    return;
+                }
+                Err(_) => {
+                    frame.rax = (-11i64) as u64;
+                    return;
+                }
+            };
+            let size = usize::try_from(frame.rsi).unwrap_or(usize::MAX);
+            let mut encoded = [0u8; 513];
+            match aera_linux_abi::encode_getcwd(&cwd_bytes[..cwd_len], size, &mut encoded) {
+                Ok(length) => {
+                    if !validate_user_write(frame.rdi, length) {
+                        -14 // EFAULT: do not write a partial cwd
+                    } else {
+                        unsafe {
+                            core::ptr::copy_nonoverlapping(
+                                encoded.as_ptr(),
+                                frame.rdi as *mut u8,
+                                length,
+                            );
+                        }
+                        length as i64
+                    }
+                }
+                Err(errno) => -(errno as i64),
+            }
+        }
         number if number == aera_linux_abi::Syscall::Readlink as u64 => {
             let mut path_bytes = [0u8; 512];
             let path_len = match copy_linux_path(frame.rdi, &mut path_bytes) {
@@ -620,6 +694,37 @@ extern "C" fn linux_syscall_dispatch(frame: *mut LinuxSyscallFrame) {
                 Err(_) => {
                     frame.rax = (-22i64) as u64;
                     return;
+                }
+            };
+            // Relative execve paths resolve against the per-process
+            // cwd (D65); absolute paths (including the /bin aliases
+            // the loader maps) pass through unchanged.
+            let mut resolved_bytes = [0u8; 512];
+            let path = if path.starts_with('/') {
+                path
+            } else if path.is_empty() {
+                frame.rax = (-2i64) as u64; // ENOENT
+                return;
+            } else {
+                let resolved_len = match crate::process::with_process_manager(|manager| {
+                    manager.linux_resolve_cwd_current(path, &mut resolved_bytes)
+                }) {
+                    Ok(Ok(length)) => length,
+                    Ok(Err(errno)) => {
+                        frame.rax = errno as u64;
+                        return;
+                    }
+                    Err(_) => {
+                        frame.rax = (-11i64) as u64;
+                        return;
+                    }
+                };
+                match core::str::from_utf8(&resolved_bytes[..resolved_len]) {
+                    Ok(value) => value,
+                    Err(_) => {
+                        frame.rax = (-22i64) as u64;
+                        return;
+                    }
                 }
             };
             let loaded = match crate::elf::load_linux_exec_image(path) {
