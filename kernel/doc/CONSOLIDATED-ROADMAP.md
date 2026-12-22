@@ -474,5 +474,26 @@ and D51 drain/idle/IRQ regressions.
   `LINUX-L3-D65-PER-PROCESS-CWD.md`); bare-metal release build
   passed (nightly-2026-11-21, x86_64-unknown-none), ISO/QEMU not
   run in the D65 environment.
-- [ ] Next: terminal/shell, starting with console stdin (fd 0
-  read from the keyboard input queue), then pipes/fork.
+- [x] Next: terminal/shell, starting with console stdin — done
+  as D66 below. Pipes/fork remain.
+
+### D66 — console stdin (2026-12-22)
+
+- [x] `read` on fd 0 (and duplicates) returns canonical lines
+  from the PS/2 keyboard queue instead of `EBADF`, through a
+  fixed line discipline (`kernel/src/console.rs`) with serial
+  echo: Backspace/DEL, Ctrl-W, and Ctrl-U edit the pending
+  line, Ctrl-C discards it (no signals yet), Ctrl-D flushes a
+  partial line or queues a one-shot EOF, one line per read,
+  short buffers split lines. Blocking reads wait in the syscall
+  dispatcher (`sti; hlt; cli`, outside the process-manager
+  lock; the reader stays Running on the BSP until a line
+  completes — Linux syscall frames cannot be parked yet);
+  `O_NONBLOCK` reads return `EAGAIN`.
+- [x] Host verification: 155/155 kernel workspace tests
+  including seven new console line-discipline tests.
+- [ ] QEMU guest acceptance for D66 (checklist in
+  `LINUX-L3-D66-CONSOLE-STDIN.md`); bare-metal release build
+  passed (nightly-2026-11-21, x86_64-unknown-none), ISO/QEMU
+  not run in the D66 environment.
+- [ ] Next: pipes, then fork/clone, for a shell.

@@ -222,5 +222,17 @@ resolving against the process cwd instead of the fixed VFS
 root. The stored cwd is the normalised absolute path, preserved
 across `execve`. See `LINUX-L3-D65-PER-PROCESS-CWD.md`.
 Descriptors and the cwd remain path-based (an unlinked, renamed,
-or removed open node or cwd is not followed). Next focus:
-terminal/shell work, starting with console stdin.
+or removed open node or cwd is not followed).
+
+D66 (2026-12-22, host-tested source milestone; no QEMU run
+claimed) adds console stdin, the first terminal/shell slice:
+`read` on fd 0 returns canonical lines from the PS/2 keyboard
+queue through a fixed line discipline with serial echo
+(Backspace/DEL, Ctrl-W/Ctrl-U editing, Ctrl-C discarding the
+pending line, Ctrl-D partial-line flush and one-shot EOF, one
+line per read). Blocking reads wait in the syscall dispatcher
+with `sti; hlt; cli` outside the process-manager lock (the
+reader stays Running on the BSP; Linux syscall frames cannot be
+parked yet), and `O_NONBLOCK` reads return `EAGAIN`. No termios
+or signals yet. See `LINUX-L3-D66-CONSOLE-STDIN.md`. Next
+focus: pipes and fork/clone for a shell.

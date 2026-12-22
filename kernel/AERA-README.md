@@ -744,8 +744,13 @@ see `doc/LINUX-L3-D64-LONG-NAME-CREATION.md`. D65 (2026-12-21)
 adds a per-process working directory — `chdir`/`fchdir`/`getcwd`,
 relative paths resolving against the process cwd — host-tested
 at 148/148 workspace tests with no QEMU run claimed; see
-`doc/LINUX-L3-D65-PER-PROCESS-CWD.md`. Terminal/shell work
-remains next.
+`doc/LINUX-L3-D65-PER-PROCESS-CWD.md`. D66 (2026-12-22) adds
+console stdin — canonical line discipline on fd 0 from the
+keyboard queue, with echo, Ctrl-C/D/U/W editing, and
+blocking/`O_NONBLOCK` reads — host-tested at 155/155 workspace
+tests with no QEMU run claimed; see
+`doc/LINUX-L3-D66-CONSOLE-STDIN.md`. Pipes and fork/clone for a
+shell remain next.
 
 
 ## Unified project package

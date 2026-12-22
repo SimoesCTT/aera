@@ -20,12 +20,13 @@ If you need a finished desktop to install and use today, AERA is **not for
 you yet** — see the honest maturity note below. Come back when the
 terminal/shell/userspace work lands, or stay and help build it.
 
-> **Honest maturity (D65, 2026-12-21):** bootable research software, **not
+> **Honest maturity (D66, 2026-12-22):** bootable research software, **not
 > a finished desktop OS and not physical-PC certified**. The kernel boots
 > via **Limine** (UEFI) in QEMU; **FerriFirm**, the companion Rust firmware,
-> does not yet hand off to the kernel. D57–D65 (process file handles, FAT32
+> does not yet hand off to the kernel. D57–D66 (process file handles, FAT32
 > growth, create/truncate, unlink, rename, mkdir/rmdir, directory
-> rename, long-name creation, per-process cwd) are host-tested
+> rename, long-name creation, per-process cwd, console stdin) are
+> host-tested
 > with no QEMU run claimed for those increments. See
 > `kernel/doc/PROJECT-STATUS-AND-INTEGRATION.md` for the verified state and
 > known omissions.
@@ -36,11 +37,11 @@ Tests are the receipt. Current recorded state:
 
 | Check | Result | Scope |
 |---|---|---|
-| Kernel workspace host tests | **148/148** | D65 per-process cwd increment, 2026-12-21 |
+| Kernel workspace host tests | **155/155** | D66 console stdin increment, 2026-12-22 |
 | Galvin host tests | **3/3** | Package format / installer |
 | FerriFirm host subcrates | **51/51** | Firmware SEC/PEI/DXE components |
 | D56 consolidation verifier | **PASS** | Single-tree integrity |
-| QEMU guest runtime | D55 accepted (98/98 at that scope) | **No QEMU run claimed for D57–D65** |
+| QEMU guest runtime | D55 accepted (98/98 at that scope) | **No QEMU run claimed for D57–D66** |
 
 Reproduce the host side yourself — see [Build & verify](#build--verify)
 below. A passing host test is not QEMU acceptance, and QEMU acceptance is
@@ -117,11 +118,14 @@ allocation/file growth, D59 the first directory-mutation slice
 for regular files, D62 `mkdirat`/`rmdir`, D63 directory rename
 (completing the rename family), D64 long-name creation (VFAT
 LFN sequences with generated 8.3 aliases for create/mkdir/rename),
-and D65 per-process working directory (`chdir`/`fchdir`/`getcwd`,
-relative paths resolving against the process cwd),
-all host-tested (148/148 kernel workspace tests) with no QEMU run
-claimed. The next implementation focus is terminal/shell work,
-starting with console stdin. See
+D65 per-process working directory (`chdir`/`fchdir`/`getcwd`,
+relative paths resolving against the process cwd), and D66
+console stdin (canonical line discipline on fd 0 from the
+keyboard queue, with echo, Ctrl-C/D/U/W editing, and
+blocking/`O_NONBLOCK` reads),
+all host-tested (155/155 kernel workspace tests) with no QEMU run
+claimed. The next implementation focus is pipes and fork/clone
+for a shell. See
 [`kernel/doc/CONSOLIDATED-ROADMAP.md`](kernel/doc/CONSOLIDATED-ROADMAP.md).
 
 ## More from SimoesCTT

@@ -230,6 +230,40 @@ impl LinuxFileDescriptor {
     }
 }
 
+/// Render one line-discipline echo action on the serial console (D66).
+/// Serial output is port I/O, so host tests compile this to a no-op and
+/// assert on the `ConsoleEcho` values instead.
+#[cfg(not(test))]
+fn echo_console(echo: crate::console::ConsoleEcho) {
+    use crate::console::ConsoleEcho;
+    let serial = crate::serial::SerialPort;
+    match echo {
+        ConsoleEcho::None => {}
+        ConsoleEcho::Byte(byte) => serial.write_byte(byte),
+        ConsoleEcho::Erase(count) => {
+            for _ in 0..count {
+                serial.write_byte(0x08);
+                serial.write_byte(b' ');
+                serial.write_byte(0x08);
+            }
+        }
+        ConsoleEcho::Newline => {
+            serial.write_byte(b'\r');
+            serial.write_byte(b'\n');
+        }
+        ConsoleEcho::Interrupt => {
+            serial.write_byte(b'^');
+            serial.write_byte(b'C');
+            serial.write_byte(b'\r');
+            serial.write_byte(b'\n');
+        }
+        ConsoleEcho::Bell => serial.write_byte(0x07),
+    }
+}
+
+#[cfg(test)]
+fn echo_console(_echo: crate::console::ConsoleEcho) {}
+
 fn next_linux_object_id() -> Option<u64> {
     NEXT_LINUX_FILE_OBJECT_ID
         .fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {
@@ -1485,9 +1519,28 @@ impl ProcessManager {
             return Err(-21); // EISDIR: use getdents64
         }
         if descriptor.kind == LinuxFdKind::Stdio {
-            // No stdin source exists yet; console reads stay EBADF as in
-            // D53-D55 rather than fabricating input or EOF.
-            return Err(-9);
+            // Console stdin (D66): readable stdio descriptors (fd 0 and
+            // its duplicates) read canonical lines from the keyboard
+            // queue; writable ones (stdout/stderr) stay EBADF. An empty
+            // buffer succeeds without consuming input, as on Linux.
+            // WouldBlock is EAGAIN here; the syscall dispatcher turns it
+            // into a blocking wait unless O_NONBLOCK is set.
+            if !descriptor.readable {
+                return Err(-9);
+            }
+            if buffer.is_empty() {
+                return Ok(0);
+            }
+            return crate::console::with_console_input(|console| {
+                while let Some(event) = crate::keyboard::next_event() {
+                    echo_console(console.feed_event(event));
+                }
+                match console.read_into(buffer) {
+                    crate::console::ConsoleRead::Bytes(count) => Ok(count),
+                    crate::console::ConsoleRead::Eof => Ok(0),
+                    crate::console::ConsoleRead::WouldBlock => Err(-11), // EAGAIN
+                }
+            });
         }
         if !descriptor.readable
             || !Self::validate_linux_descriptor(pid, &descriptor, abi::CapRights::READ)
@@ -1541,6 +1594,24 @@ impl ProcessManager {
         let process = self.get_mut(pid).ok_or(-3i64)?;
         linux_set_shared_offset(&mut process.linux_fds, descriptor.object_id, next);
         Ok(count)
+    }
+
+    /// True when `fd` is a readable console descriptor without
+    /// O_NONBLOCK, so a WouldBlock console read should wait for input
+    /// instead of returning EAGAIN (D66).
+    pub(crate) fn linux_fd_is_console_read_blocking_current(&mut self, fd: u64) -> bool {
+        let Ok(index) = usize::try_from(fd) else {
+            return false;
+        };
+        let Some(pid) = self.current_pid else {
+            return false;
+        };
+        self.linux_descriptor(pid, index)
+            .is_some_and(|descriptor| {
+                descriptor.kind == LinuxFdKind::Stdio
+                    && descriptor.readable
+                    && !descriptor.nonblock
+            })
     }
 
     /// True when `fd` is a writable console descriptor whose writes belong

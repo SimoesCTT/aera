@@ -14,6 +14,19 @@
 
 ### Added
 
+- D66 console stdin: `read` on fd 0 (and duplicates) returns
+  canonical lines from the PS/2 keyboard queue instead of
+  `EBADF`, through a fixed line discipline with serial echo —
+  Backspace/DEL, Ctrl-W, and Ctrl-U edit the pending line,
+  Ctrl-C discards it (no signals yet), Ctrl-D flushes a partial
+  line or queues a one-shot EOF, and a read returns at most one
+  line. Blocking reads wait in the syscall dispatcher
+  (`sti; hlt; cli`, outside the process-manager lock; the reader
+  stays Running on the BSP until a line completes), while
+  `O_NONBLOCK` reads return `EAGAIN`. Host-tested (kernel
+  workspace 155/155); no QEMU run claimed. See
+  `kernel/doc/LINUX-L3-D66-CONSOLE-STDIN.md`.
+
 - D65 per-process working directory: `chdir` (80), `fchdir`
   (81), and `getcwd` (79) on the persistent FAT32 root; each
   process starts at `/`, the cwd is preserved across `execve`,

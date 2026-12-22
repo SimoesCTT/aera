@@ -10,6 +10,7 @@ mod ahci;
 mod apic;
 mod block;
 mod capability;
+mod console;
 mod copperlist;
 mod cpu;
 mod elf;

@@ -468,24 +468,41 @@ extern "C" fn linux_syscall_dispatch(frame: *mut LinuxSyscallFrame) {
             if requested != 0 && !validate_user_write(frame.rsi, requested) {
                 -14 // EFAULT; do not consume file data on an invalid destination
             } else {
+                // Blocking console stdin (D66): a WouldBlock (EAGAIN)
+                // from a readable stdio descriptor without O_NONBLOCK
+                // waits for the next interrupt — keyboard IRQ1 queues
+                // the event, the timer also wakes the wait — and
+                // retries. The wait runs outside the process-manager
+                // lock, and the Linux syscall frame cannot be parked by
+                // the scheduler yet, so the calling process stays
+                // Running on the BSP for the duration; other processes
+                // are not scheduled until the read completes or EOF.
+                let console_blocking = requested != 0
+                    && crate::process::with_process_manager(|manager| {
+                        manager.linux_fd_is_console_read_blocking_current(frame.rdi)
+                    })
+                    .unwrap_or(false);
                 let mut buffer = [0u8; 4096];
-                match crate::process::with_process_manager(|manager| {
-                    manager.linux_read_current(frame.rdi, &mut buffer[..requested])
-                }) {
-                    Ok(Ok(count)) => {
-                        if count != 0 {
-                            unsafe {
-                                core::ptr::copy_nonoverlapping(
-                                    buffer.as_ptr(),
-                                    frame.rsi as *mut u8,
-                                    count,
-                                );
+                loop {
+                    match crate::process::with_process_manager(|manager| {
+                        manager.linux_read_current(frame.rdi, &mut buffer[..requested])
+                    }) {
+                        Ok(Ok(count)) => {
+                            if count != 0 {
+                                unsafe {
+                                    core::ptr::copy_nonoverlapping(
+                                        buffer.as_ptr(),
+                                        frame.rsi as *mut u8,
+                                        count,
+                                    );
+                                }
                             }
+                            break count as i64;
                         }
-                        count as i64
+                        Ok(Err(-11)) if console_blocking => wait_for_console_input(),
+                        Ok(Err(errno)) => break errno,
+                        Err(_) => break -11,
                     }
-                    Ok(Err(errno)) => errno,
-                    Err(_) => -11,
                 }
             }
         }
@@ -857,6 +874,17 @@ extern "C" fn linux_syscall_dispatch(frame: *mut LinuxSyscallFrame) {
         _ => -38, // ENOSYS
     };
     frame.rax = result as u64;
+}
+
+/// Wait for the next interrupt during a blocking console read (D66).
+/// Syscall entry clears IF (FMASK), so re-enable it around `hlt` and
+/// clear it again before returning to the dispatcher. `sti` inhibits
+/// interrupt recognition until the following instruction, so the `hlt`
+/// cannot be skipped by an interrupt that arrives in between.
+fn wait_for_console_input() {
+    unsafe {
+        core::arch::asm!("sti; hlt; cli", options(nomem, nostack));
+    }
 }
 
 fn linux_write_dispatch(fd: u64, address: u64, length: u64) -> i64 {
