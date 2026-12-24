@@ -6,17 +6,17 @@ firmware, and low-level systems — and want the evidence in-tree, not just
 the claims. It is bootable research software, **not a finished desktop OS
 and not physical-PC certified**: it boots via Limine (UEFI) in QEMU, the
 companion FerriFirm firmware does not yet hand off to it, and the latest
-increments (D57–D66) are host-tested with no QEMU run claimed. The proof
-so far: **155/155 kernel workspace host tests** at D66, Galvin 3/3,
+increments (D57–D68) are host-tested with no QEMU run claimed. The proof
+so far: **173/173 kernel workspace host tests** at D68, Galvin 3/3,
 FerriFirm host subcrates 51/51, D56 consolidation verifier PASS, and the
 D55 QEMU guest runtime accepted at its recorded scope (98/98 then). A
 passing host test is not QEMU acceptance, and QEMU acceptance is not
 physical-PC certification.
 
 **Current consolidation milestone: D56 — Unified Project Consolidation.**
-**Latest source increment: D66 — console stdin**
-(host-tested 2026-12-22, 155/155 workspace tests; no QEMU run claimed —
-see `doc/LINUX-L3-D66-CONSOLE-STDIN.md`). D65 added the
+**Latest source increment: D68 — fork first slice**
+(host-tested 2026-12-24, 173/173 workspace tests; no QEMU run claimed —
+see `doc/LINUX-L3-D68-FORK.md`). D67 added pipes, D66 console stdin, D65 the
 per-process working directory, D64 long-name
 creation, D63 completed
 directory rename, D62 added

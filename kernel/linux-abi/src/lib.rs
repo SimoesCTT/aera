@@ -100,6 +100,7 @@ pub const LINUX_RENAME_WHITEOUT: u64 = 4;
 pub const LINUX_S_IFMT: u32 = 0o170000;
 pub const LINUX_S_IFDIR: u32 = 0o040000;
 pub const LINUX_S_IFCHR: u32 = 0o020000;
+pub const LINUX_S_IFIFO: u32 = 0o010000;
 pub const LINUX_S_IFREG: u32 = 0o100000;
 
 /// `d_type` values for linux_dirent64 records.
@@ -266,6 +267,30 @@ pub const fn parse_setfl_flags(flags: u64) -> Result<(bool, bool), u64> {
         flags & LINUX_O_APPEND != 0,
         flags & LINUX_O_NONBLOCK != 0,
     ))
+}
+
+/// Validated `pipe2` flag set for the D67 pipes slice.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Pipe2Flags {
+    /// O_CLOEXEC: both ends close on execve.
+    pub cloexec: bool,
+    /// O_NONBLOCK: both ends start non-blocking.
+    pub nonblock: bool,
+}
+
+/// Parse `pipe2` flags. Supported: O_CLOEXEC and O_NONBLOCK.
+/// Everything else is rejected with EINVAL rather than silently
+/// ignored — including O_DIRECT, which on Linux selects packet
+/// mode; packet mode is not implemented in this slice.
+pub const fn parse_pipe2_flags(flags: u64) -> Result<Pipe2Flags, u64> {
+    let supported = LINUX_O_CLOEXEC | LINUX_O_NONBLOCK;
+    if flags & !supported != 0 {
+        return Err(LINUX_EINVAL);
+    }
+    Ok(Pipe2Flags {
+        cloexec: flags & LINUX_O_CLOEXEC != 0,
+        nonblock: flags & LINUX_O_NONBLOCK != 0,
+    })
 }
 
 /// Join a directory-descriptor base path with a relative path into `out`.
@@ -448,6 +473,7 @@ pub enum Syscall {
     Unlinkat = 263,
     Renameat = 264,
     Dup3 = 292,
+    Pipe2 = 293,
     SetRobustList = 273,
     Prlimit64 = 302,
     Renameat2 = 316,
@@ -550,10 +576,21 @@ mod tests {
         assert_eq!(Syscall::Mkdir as u64, 83);
         assert_eq!(Syscall::Rmdir as u64, 84);
         assert_eq!(Syscall::Mkdirat as u64, 258);
+        // D67 pipes: legacy pipe and pipe2.
+        assert_eq!(Syscall::Pipe as u64, 22);
+        assert_eq!(Syscall::Pipe2 as u64, 293);
+        assert_eq!(LINUX_S_IFIFO, 0o010000);
         // D65 per-process cwd: getcwd/chdir/fchdir.
         assert_eq!(Syscall::Getcwd as u64, 79);
         assert_eq!(Syscall::Chdir as u64, 80);
         assert_eq!(Syscall::Fchdir as u64, 81);
+        // D68 fork first slice: fork/getpid/getppid; clone, vfork
+        // and wait4 numbers exist but stay ENOSYS until D69+.
+        assert_eq!(Syscall::Getpid as u64, 39);
+        assert_eq!(Syscall::Fork as u64, 57);
+        assert_eq!(Syscall::Vfork as u64, 58);
+        assert_eq!(Syscall::Wait4 as u64, 61);
+        assert_eq!(Syscall::Getppid as u64, 110);
     }
     #[test]
     fn linux_l3_open_mode_contract_matches_x86_64() {
@@ -725,6 +762,34 @@ mod tests {
         assert_eq!(encode_getcwd(b"/EFI", 4, &mut out), Err(LINUX_ERANGE));
         assert_eq!(encode_getcwd(b"/EFI", 0, &mut out), Err(LINUX_EINVAL));
         assert_eq!(LINUX_ERANGE, 34);
+    }
+
+    #[test]
+    fn d67_pipe2_flag_contract() {
+        assert_eq!(
+            parse_pipe2_flags(0),
+            Ok(Pipe2Flags {
+                cloexec: false,
+                nonblock: false
+            })
+        );
+        assert_eq!(
+            parse_pipe2_flags(LINUX_O_CLOEXEC | LINUX_O_NONBLOCK),
+            Ok(Pipe2Flags {
+                cloexec: true,
+                nonblock: true
+            })
+        );
+        // Packet mode (O_DIRECT), access-mode bits, and unknown bits
+        // are rejected, never silently ignored.
+        for flags in [
+            LINUX_O_DIRECT,
+            LINUX_O_WRONLY | LINUX_O_CLOEXEC,
+            LINUX_O_APPEND,
+            1 << 40,
+        ] {
+            assert_eq!(parse_pipe2_flags(flags), Err(LINUX_EINVAL), "{flags:#x}");
+        }
     }
 
     #[test]

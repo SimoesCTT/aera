@@ -14,6 +14,39 @@
 
 ### Added
 
+- D68 fork first slice: `fork` (syscall 57) duplicates the
+  current Linux process with a deep-copied address space (no
+  copy-on-write; leaf flags replicated exactly, including
+  `PROT_NONE`), an exact descriptor-table copy with fresh
+  child-PID capabilities so file offsets and pipe ends are
+  shared with the parent (shared-offset/`F_SETFL` updates now
+  span every process table), inherited cwd/brk/mmap cursor/FS
+  base/live FPU image, and a recorded parent PID reported by
+  the new `getppid` (110). The child resumes Ready at the
+  SYSCALL return address with RAX 0; the parent returns the
+  child PID. Table-full/PID exhaustion is `EAGAIN` before
+  allocating, capability exhaustion `EMFILE` with rollback,
+  address-space copy failure `ENOMEM`; no partial child is
+  published. `clone`/`vfork`/`wait4` stay `ENOSYS` and child
+  exit status is lost until D69. Host-tested (kernel workspace
+  173/173); no QEMU run claimed. See
+  `kernel/doc/LINUX-L3-D68-FORK.md`.
+- D67 pipes: `pipe2` (syscall 293, plus legacy `pipe` 22)
+  creates a bounded 16 KiB in-kernel pipe whose read/write ends
+  are ordinary descriptors — `dup`/`dup2`/`dup3`, `fcntl`,
+  `close`, execve `O_CLOEXEC`, and teardown semantics apply,
+  with open-end counts derived from the descriptor tables. EOF
+  when every write end closes, `EPIPE` when every read end
+  closes (no `SIGPIPE` yet), `PIPE_BUF`-atomic writes, partial
+  writes past `PIPE_BUF`, invalid flags `EINVAL`, bad output
+  pointer `EFAULT` and fewer than two free descriptors
+  `EMFILE`, both creating nothing. A read/write that cannot
+  progress returns `EAGAIN` with or without `O_NONBLOCK`: a
+  dispatcher wait would deadlock, since no interrupt produces
+  pipe data and the counterpart process cannot be scheduled
+  while the frame waits. Host-tested (kernel workspace
+  165/165); no QEMU run claimed. See
+  `kernel/doc/LINUX-L3-D67-PIPES.md`.
 - D66 console stdin: `read` on fd 0 (and duplicates) returns
   canonical lines from the PS/2 keyboard queue instead of
   `EBADF`, through a fixed line discipline with serial echo —

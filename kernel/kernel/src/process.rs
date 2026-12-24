@@ -155,6 +155,14 @@ enum LinuxFdKind {
     Stdio,
     File,
     Directory,
+    /// Read end of a D67 pipe (`pipe_id` names the pipe; readable,
+    /// never writable). Duplicates share the open file description
+    /// as usual, and the number of open ends is counted from the
+    /// descriptor tables, so dup/close/exec/teardown need no
+    /// separate reference count.
+    PipeRead,
+    /// Write end of a D67 pipe (writable, never readable).
+    PipeWrite,
 }
 
 /// One process descriptor-table entry. Entries created by dup/dup2/dup3/
@@ -169,6 +177,8 @@ struct LinuxFileDescriptor {
     path_len: u16,
     offset: u64,
     object_id: u64,
+    /// D67 pipe id for PipeRead/PipeWrite descriptors; 0 otherwise.
+    pipe_id: u64,
     capability: u64,
     kind: LinuxFdKind,
     access_mode: u64,
@@ -187,6 +197,7 @@ impl LinuxFileDescriptor {
             path_len: 0,
             offset: 0,
             object_id: 0,
+            pipe_id: 0,
             capability: 0,
             kind: LinuxFdKind::Stdio,
             access_mode: 0,
@@ -280,6 +291,62 @@ fn linux_lowest_free_fd(
     (minimum..LINUX_FD_CAPACITY).find(|&index| fds[index].is_none())
 }
 
+/// The two lowest free descriptor slots, for `pipe2`: both ends are
+/// reserved before a pipe is allocated, so EMFILE never leaks one.
+fn linux_two_lowest_free_fds(
+    fds: &[Option<LinuxFileDescriptor>; LINUX_FD_CAPACITY],
+) -> Option<(usize, usize)> {
+    let first = linux_lowest_free_fd(fds, 0)?;
+    let second = linux_lowest_free_fd(fds, first + 1)?;
+    Some((first, second))
+}
+
+/// Open (read, write) ends of one pipe in a single descriptor table.
+/// Every descriptor entry counts, including duplicates: EOF/EPIPE
+/// only happen when the last entry of an end is gone, however it
+/// goes (close, dup2 replacement, execve CLOEXEC, teardown).
+fn linux_pipe_counts_in_table(
+    fds: &[Option<LinuxFileDescriptor>; LINUX_FD_CAPACITY],
+    pipe_id: u64,
+) -> (usize, usize) {
+    let mut counts = (0usize, 0usize);
+    for descriptor in fds.iter().flatten() {
+        if descriptor.pipe_id == pipe_id {
+            match descriptor.kind {
+                LinuxFdKind::PipeRead => counts.0 += 1,
+                LinuxFdKind::PipeWrite => counts.1 += 1,
+                _ => {}
+            }
+        }
+    }
+    counts
+}
+
+/// Build one pipe-end descriptor (capability granted by the caller).
+/// The read end is O_RDONLY, the write end O_WRONLY, as on Linux;
+/// O_CLOEXEC/O_NONBLOCK from `pipe2` apply to both ends.
+fn linux_pipe_descriptor(
+    kind: LinuxFdKind,
+    pipe_id: u64,
+    object_id: u64,
+    flags: aera_linux_abi::Pipe2Flags,
+) -> LinuxFileDescriptor {
+    let mut descriptor = LinuxFileDescriptor::empty();
+    descriptor.object_id = object_id;
+    descriptor.pipe_id = pipe_id;
+    descriptor.kind = kind;
+    descriptor.access_mode = if kind == LinuxFdKind::PipeRead {
+        aera_linux_abi::LINUX_O_RDONLY
+    } else {
+        aera_linux_abi::LINUX_O_WRONLY
+    };
+    descriptor.readable = kind == LinuxFdKind::PipeRead;
+    descriptor.writable = kind == LinuxFdKind::PipeWrite;
+    descriptor.cloexec = flags.cloexec;
+    descriptor.nonblock = flags.nonblock;
+    descriptor
+}
+
 /// Apply F_SETFL mutable status flags to every descriptor sharing the open
 /// file description (`object_id`); independent opens are untouched.
 fn linux_apply_status_flags(
@@ -327,6 +394,143 @@ fn linux_take_cloexec_capabilities(
     capabilities
 }
 
+/// Apply a shared-offset update to every process descriptor table
+/// (D68 fork): after fork, parent and child entries with the same
+/// object_id are one open file description, so a read/write/lseek
+/// in either process must move the offset seen by both, exactly as
+/// Linux. Before D68 only duplicates within one table could share
+/// an object_id; the update now spans tables by construction.
+fn linux_set_shared_offset_all<'a>(
+    tables: impl Iterator<Item = &'a mut [Option<LinuxFileDescriptor>; LINUX_FD_CAPACITY]>,
+    object_id: u64,
+    offset: u64,
+) {
+    for table in tables {
+        linux_set_shared_offset(table, object_id, offset);
+    }
+}
+
+/// Apply F_SETFL status flags to every process descriptor table
+/// (D68 fork): O_APPEND/O_NONBLOCK belong to the shared open file
+/// description, which fork duplicates across processes.
+fn linux_apply_status_flags_all<'a>(
+    tables: impl Iterator<Item = &'a mut [Option<LinuxFileDescriptor>; LINUX_FD_CAPACITY]>,
+    object_id: u64,
+    append: bool,
+    nonblock: bool,
+) {
+    for table in tables {
+        linux_apply_status_flags(table, object_id, append, nonblock);
+    }
+}
+
+/// D68 fork descriptor inheritance: the child table is an exact
+/// copy of the parent's — same slots, object_id/pipe_id (so file
+/// offsets and pipe ends are shared, and pipe end counts rise by
+/// construction), path, offset, access mode, append/cloexec/
+/// nonblock/largefile. Capability handles are zeroed: authority is
+/// never copied, the caller grants a fresh capability per non-stdio
+/// descriptor bound to the child PID (stdio stays capability 0, as
+/// in dup), and rolls every grant back if one fails.
+fn linux_inherit_descriptors(
+    parent: &[Option<LinuxFileDescriptor>; LINUX_FD_CAPACITY],
+) -> [Option<LinuxFileDescriptor>; LINUX_FD_CAPACITY] {
+    let mut child = *parent;
+    for descriptor in child.iter_mut().flatten() {
+        descriptor.capability = 0;
+    }
+    child
+}
+
+/// General-purpose registers a Linux syscall frame carries into
+/// fork (D68). RAX is the syscall number/result, RCX the SYSRET
+/// return address, and R11 the saved RFLAGS; those three are
+/// handled separately in linux_fork_child_context.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct LinuxForkRegisters {
+    pub r15: u64,
+    pub r14: u64,
+    pub r13: u64,
+    pub r12: u64,
+    pub r10: u64,
+    pub r9: u64,
+    pub r8: u64,
+    pub rdi: u64,
+    pub rsi: u64,
+    pub rbp: u64,
+    pub rdx: u64,
+    pub rbx: u64,
+}
+
+/// Sanitise saved RFLAGS exactly as the SYSCALL exit stub does
+/// before SYSRET: clear TF, DF, IOPL (both bits), NT, RF, VM, AC
+/// and set the reserved bit plus IF (0x202), so a forked child
+/// resumes with the same flags the parent returns to Ring 3 with.
+fn linux_sanitise_sysret_rflags(rflags: u64) -> u64 {
+    let mut flags = rflags;
+    for bit in [8u32, 10, 12, 13, 14, 16, 17, 18] {
+        flags &= !(1u64 << bit);
+    }
+    flags | INITIAL_RFLAGS
+}
+
+/// Build the forked child's initial CPU context (D68): every
+/// general-purpose register is inherited, RAX is 0 (the child fork
+/// return value), RIP is the parent's SYSCALL return address, RSP
+/// is the parent's saved user stack pointer, RFLAGS is sanitised
+/// as on the SYSRET path, and RCX/R11 carry the return address and
+/// sanitised flags the SYSCALL instruction itself clobbers, exactly
+/// as the parent observes them after SYSRET. Selectors are the
+/// user code/data selectors every Ring-3 context uses.
+fn linux_fork_child_context(
+    registers: &LinuxForkRegisters,
+    return_rip: u64,
+    rflags: u64,
+    user_rsp: u64,
+) -> CpuContext {
+    let rflags = linux_sanitise_sysret_rflags(rflags);
+    CpuContext {
+        r15: registers.r15,
+        r14: registers.r14,
+        r13: registers.r13,
+        r12: registers.r12,
+        r11: rflags,
+        r10: registers.r10,
+        r9: registers.r9,
+        r8: registers.r8,
+        rdi: registers.rdi,
+        rsi: registers.rsi,
+        rbp: registers.rbp,
+        rdx: registers.rdx,
+        rcx: return_rip,
+        rbx: registers.rbx,
+        rax: 0,
+        rip: return_rip,
+        cs: USER_CODE_SELECTOR,
+        rflags,
+        rsp: user_rsp,
+        ss: USER_DATA_SELECTOR,
+    }
+}
+
+/// The parent PID getppid reports (D68): the recorded fork parent,
+/// or 1 for a process with no recorded parent (created directly by
+/// the kernel loader), matching Linux's init-parent convention.
+fn linux_reported_ppid(parent_pid: u64) -> u64 {
+    if parent_pid == 0 {
+        1
+    } else {
+        parent_pid
+    }
+}
+
+/// First free process-table slot for a forked child (D68), given
+/// each slot's occupancy. None is the table-full EAGAIN condition,
+/// decided before anything is allocated.
+fn linux_free_process_slot(occupied: &[bool; MAX_PROCESSES]) -> Option<usize> {
+    occupied.iter().position(|slot| !slot)
+}
+
 /// Per-process Linux working directory (D65): an absolute,
 /// normalised path on the persistent root (`/` at process creation,
 /// preserved across execve, as on Linux). Path-based like the
@@ -367,6 +571,9 @@ impl LinuxCwd {
 
 pub struct ProcessControlBlock {
     pub pid: u64,
+    /// D68 fork parent PID; 0 for a process created directly by the
+    /// kernel loader (getppid reports 1 for those).
+    pub parent_pid: u64,
     pub state: ProcessState,
     pub context: CpuContext,
     /// Number of delivered Ring-3 timer ticks charged to this process.
@@ -500,6 +707,7 @@ impl ProcessControlBlock {
         }
         Self {
             pid,
+            parent_pid: 0,
             state: ProcessState::Ready,
             context: CpuContext::new_user(entry, user_stack),
             scheduler_ticks: 0,
@@ -1000,6 +1208,76 @@ impl ProcessManager {
         }
     }
 
+    /// FIFO stat for pipe descriptors (D67). Both ends report the
+    /// same inode (the pipe id); size is 0 as on Linux, where the
+    /// buffered byte count is not exposed through stat.
+    fn linux_pipe_stat(descriptor: &LinuxFileDescriptor) -> aera_linux_abi::LinuxStat {
+        aera_linux_abi::LinuxStat {
+            st_dev: 2,
+            st_ino: descriptor.pipe_id,
+            st_nlink: 1,
+            st_mode: aera_linux_abi::LINUX_S_IFIFO | 0o600,
+            st_uid: 0,
+            st_gid: 0,
+            __pad0: 0,
+            st_rdev: 0,
+            st_size: 0,
+            st_blksize: crate::pipe::PIPE_BUF as i64,
+            st_blocks: 0,
+            st_atime: 0,
+            st_atime_nsec: 0,
+            st_mtime: 0,
+            st_mtime_nsec: 0,
+            st_ctime: 0,
+            st_ctime_nsec: 0,
+            __reserved: [0; 3],
+        }
+    }
+
+    /// Open (read, write) ends of `pipe_id` across every process.
+    fn linux_pipe_end_counts(&self, pipe_id: u64) -> (usize, usize) {
+        let mut counts = (0usize, 0usize);
+        for process in self.processes.iter().flatten() {
+            let table = linux_pipe_counts_in_table(&process.linux_fds, pipe_id);
+            counts.0 += table.0;
+            counts.1 += table.1;
+        }
+        counts
+    }
+
+    /// Move the shared offset of an open file description in every
+    /// process table (D68 fork sharing; see
+    /// linux_set_shared_offset_all).
+    fn linux_set_shared_offset_everywhere(&mut self, object_id: u64, offset: u64) {
+        linux_set_shared_offset_all(
+            self.processes
+                .iter_mut()
+                .filter_map(Option::as_mut)
+                .map(|process| &mut process.linux_fds),
+            object_id,
+            offset,
+        );
+    }
+
+    /// Apply F_SETFL status flags to an open file description in
+    /// every process table (D68 fork sharing).
+    fn linux_apply_status_flags_everywhere(
+        &mut self,
+        object_id: u64,
+        append: bool,
+        nonblock: bool,
+    ) {
+        linux_apply_status_flags_all(
+            self.processes
+                .iter_mut()
+                .filter_map(Option::as_mut)
+                .map(|process| &mut process.linux_fds),
+            object_id,
+            append,
+            nonblock,
+        );
+    }
+
     /// Open a file or directory on the persistent AERA root VFS.
     /// D57 supports access mode plus O_APPEND/O_CLOEXEC/O_NONBLOCK/
     /// O_DIRECTORY/O_LARGEFILE and directory-relative lookup; D59 adds
@@ -1374,6 +1652,12 @@ impl ProcessManager {
             if !Self::validate_linux_descriptor(pid, &descriptor, descriptor.rights()) {
                 return Err(-9);
             }
+            if matches!(
+                descriptor.kind,
+                LinuxFdKind::PipeRead | LinuxFdKind::PipeWrite
+            ) {
+                return Ok(Self::linux_pipe_stat(&descriptor));
+            }
             return Self::linux_stat_path(descriptor.path()?);
         }
         if path.len() > LINUX_FD_PATH_MAX {
@@ -1402,6 +1686,12 @@ impl ProcessManager {
         }
         if !Self::validate_linux_descriptor(pid, &descriptor, descriptor.rights()) {
             return Err(-9);
+        }
+        if matches!(
+            descriptor.kind,
+            LinuxFdKind::PipeRead | LinuxFdKind::PipeWrite
+        ) {
+            return Ok(Self::linux_pipe_stat(&descriptor));
         }
         Self::linux_stat_path(descriptor.path()?)
     }
@@ -1506,8 +1796,7 @@ impl ProcessManager {
                 }
             }
         }
-        let process = self.get_mut(pid).ok_or(-3i64)?;
-        linux_set_shared_offset(&mut process.linux_fds, descriptor.object_id, entry_index as u64);
+        self.linux_set_shared_offset_everywhere(descriptor.object_id, entry_index as u64);
         Ok(written)
     }
 
@@ -1517,6 +1806,36 @@ impl ProcessManager {
         let descriptor = self.linux_descriptor(pid, index).ok_or(-9i64)?;
         if descriptor.kind == LinuxFdKind::Directory {
             return Err(-21); // EISDIR: use getdents64
+        }
+        if descriptor.kind == LinuxFdKind::PipeWrite {
+            return Err(-9); // EBADF: the write end is not readable
+        }
+        if descriptor.kind == LinuxFdKind::PipeRead {
+            // Pipe read (D67): buffered bytes return at once; an
+            // empty pipe is EOF (0) when no write end remains in any
+            // process, and EAGAIN otherwise — with O_NONBLOCK as on
+            // Linux, and without it as the documented D67 deviation
+            // (a dispatcher wait would deadlock; see pipe.rs).
+            if !descriptor.readable
+                || !Self::validate_linux_descriptor(pid, &descriptor, abi::CapRights::READ)
+            {
+                return Err(-9);
+            }
+            if buffer.is_empty() {
+                return Ok(0);
+            }
+            let (_, writers) = self.linux_pipe_end_counts(descriptor.pipe_id);
+            return crate::pipe::with_pipe(descriptor.pipe_id, |pipe| {
+                let count = pipe.read_into(buffer);
+                if count != 0 {
+                    Ok(count)
+                } else if writers == 0 {
+                    Ok(0) // EOF: every write end is closed
+                } else {
+                    Err(-11) // EAGAIN
+                }
+            })
+            .ok_or(-5)?; // EIO: descriptor references a freed pipe
         }
         if descriptor.kind == LinuxFdKind::Stdio {
             // Console stdin (D66): readable stdio descriptors (fd 0 and
@@ -1550,8 +1869,7 @@ impl ProcessManager {
         let count = crate::vfs::root_read(descriptor.path()?, descriptor.offset, buffer)
             .map_err(linux_fs_errno)?;
         let next = descriptor.offset.checked_add(count as u64).ok_or(-5i64)?;
-        let process = self.get_mut(pid).ok_or(-3i64)?;
-        linux_set_shared_offset(&mut process.linux_fds, descriptor.object_id, next);
+        self.linux_set_shared_offset_everywhere(descriptor.object_id, next);
         Ok(count)
     }
 
@@ -1561,6 +1879,35 @@ impl ProcessManager {
         let descriptor = self.linux_descriptor(pid, index).ok_or(-9i64)?;
         if descriptor.kind == LinuxFdKind::Directory {
             return Err(-21); // EISDIR
+        }
+        if descriptor.kind == LinuxFdKind::PipeRead {
+            return Err(-9); // EBADF: the read end is not writable
+        }
+        if descriptor.kind == LinuxFdKind::PipeWrite {
+            // Pipe write (D67): EPIPE when no read end remains in
+            // any process (no SIGPIPE yet — there are no signals).
+            // Writes of at most PIPE_BUF are atomic; larger writes
+            // are partial when space runs out. A write that cannot
+            // land is EAGAIN, with O_NONBLOCK as on Linux and
+            // without it as the documented D67 deviation (see
+            // pipe.rs). A zero-length write succeeds even with no
+            // readers, as on Linux.
+            if !descriptor.writable
+                || !Self::validate_linux_descriptor(pid, &descriptor, abi::CapRights::WRITE)
+            {
+                return Err(-9);
+            }
+            if buffer.is_empty() {
+                return Ok(0);
+            }
+            let (readers, _) = self.linux_pipe_end_counts(descriptor.pipe_id);
+            if readers == 0 {
+                return Err(-32); // EPIPE
+            }
+            return crate::pipe::with_pipe(descriptor.pipe_id, |pipe| {
+                pipe.write_from(buffer).ok_or(-11) // EAGAIN
+            })
+            .ok_or(-5)?; // EIO: descriptor references a freed pipe
         }
         if descriptor.kind == LinuxFdKind::Stdio {
             // Writable console descriptors are intercepted by the syscall
@@ -1591,8 +1938,7 @@ impl ProcessManager {
         };
         let count = crate::vfs::root_write(path, offset, buffer).map_err(linux_fs_errno)?;
         let next = offset.checked_add(count as u64).ok_or(-5i64)?;
-        let process = self.get_mut(pid).ok_or(-3i64)?;
-        linux_set_shared_offset(&mut process.linux_fds, descriptor.object_id, next);
+        self.linux_set_shared_offset_everywhere(descriptor.object_id, next);
         Ok(count)
     }
 
@@ -1638,8 +1984,11 @@ impl ProcessManager {
         let index = usize::try_from(fd).map_err(|_| -9i64)?;
         let pid = self.current_pid.ok_or(-3i64)?;
         let descriptor = self.linux_descriptor(pid, index).ok_or(-9i64)?;
-        if descriptor.kind == LinuxFdKind::Stdio {
-            return Err(-29); // ESPIPE: console descriptors are not seekable
+        if matches!(
+            descriptor.kind,
+            LinuxFdKind::Stdio | LinuxFdKind::PipeRead | LinuxFdKind::PipeWrite
+        ) {
+            return Err(-29); // ESPIPE: console and pipe descriptors are not seekable
         }
         if !Self::validate_linux_descriptor(pid, &descriptor, descriptor.rights()) {
             return Err(-9);
@@ -1672,8 +2021,7 @@ impl ProcessManager {
             return Err(-22);
         }
         let target = target as u64;
-        let process = self.get_mut(pid).ok_or(-3i64)?;
-        linux_set_shared_offset(&mut process.linux_fds, descriptor.object_id, target);
+        self.linux_set_shared_offset_everywhere(descriptor.object_id, target);
         Ok(target)
     }
 
@@ -1802,9 +2150,14 @@ impl ProcessManager {
             aera_linux_abi::LINUX_F_SETFL => {
                 let (append, nonblock) = aera_linux_abi::parse_setfl_flags(argument)
                     .map_err(|errno| -(errno as i64))?;
-                let process = self.get_mut(pid).ok_or(-3i64)?;
-                linux_apply_status_flags(
-                    &mut process.linux_fds,
+                // O_APPEND has no meaning on a pipe; accept and drop
+                // it rather than reporting it back through F_GETFL.
+                let append = append
+                    && !matches!(
+                        descriptor.kind,
+                        LinuxFdKind::PipeRead | LinuxFdKind::PipeWrite
+                    );
+                self.linux_apply_status_flags_everywhere(
                     descriptor.object_id,
                     append,
                     nonblock,
@@ -1834,8 +2187,11 @@ impl ProcessManager {
     pub(crate) fn linux_fsync_current(&mut self, fd: u64) -> Result<(), i64> {
         let pid = self.current_pid.ok_or(-3i64)?;
         let (_, descriptor) = self.linux_validated_descriptor(pid, fd)?;
-        if descriptor.kind == LinuxFdKind::Stdio {
-            return Err(-22); // EINVAL: console descriptors have no fsync
+        if matches!(
+            descriptor.kind,
+            LinuxFdKind::Stdio | LinuxFdKind::PipeRead | LinuxFdKind::PipeWrite
+        ) {
+            return Err(-22); // EINVAL: console and pipe descriptors have no fsync
         }
         crate::vfs::root_flush().map_err(linux_fs_errno)
     }
@@ -1858,6 +2214,236 @@ impl ProcessManager {
         }
         process.linux_fds[index] = None;
         Ok(())
+    }
+
+    /// Linux `pipe2` (D67; legacy `pipe` passes flags 0): create a
+    /// bounded in-kernel pipe and install its read/write ends as the
+    /// two lowest free descriptors. Both slots are reserved before
+    /// anything is allocated, so EMFILE never leaks a pipe; a full
+    /// pipe table is ENFILE. Slots whose ends have all closed (by
+    /// close, dup2 replacement, execve CLOEXEC, or teardown) are
+    /// reclaimed here, since end counts are derived from the
+    /// descriptor tables and need no other bookkeeping. On any
+    /// failure after allocation the pipe and any granted capability
+    /// are released, leaving the descriptor table untouched.
+    pub(crate) fn linux_pipe2_current(&mut self, flags: u64) -> Result<(u64, u64), i64> {
+        let flags =
+            aera_linux_abi::parse_pipe2_flags(flags).map_err(|errno| -(errno as i64))?;
+        let pid = self.current_pid.ok_or(-3i64)?;
+        let (read_slot, write_slot) = self
+            .get(pid)
+            .and_then(|process| linux_two_lowest_free_fds(&process.linux_fds))
+            .ok_or(-24i64)?; // EMFILE: fewer than two free descriptors
+        for id in crate::pipe::live_pipe_ids().into_iter().flatten() {
+            if self.linux_pipe_end_counts(id) == (0, 0) {
+                crate::pipe::free_pipe(id);
+            }
+        }
+        let pipe_id = crate::pipe::allocate_pipe().ok_or(-23i64)?; // ENFILE
+        let (Some(read_object), Some(write_object)) =
+            (next_linux_object_id(), next_linux_object_id())
+        else {
+            crate::pipe::free_pipe(pipe_id);
+            return Err(-24); // EMFILE: object-id space exhausted
+        };
+        let mut read_descriptor =
+            linux_pipe_descriptor(LinuxFdKind::PipeRead, pipe_id, read_object, flags);
+        let mut write_descriptor =
+            linux_pipe_descriptor(LinuxFdKind::PipeWrite, pipe_id, write_object, flags);
+        read_descriptor.capability = match crate::capability::grant_object(
+            pid,
+            crate::capability::ObjectType::File,
+            read_object,
+            read_descriptor.rights(),
+        ) {
+            Ok(capability) => capability,
+            Err(_) => {
+                crate::pipe::free_pipe(pipe_id);
+                return Err(-24); // EMFILE: capability table exhausted
+            }
+        };
+        write_descriptor.capability = match crate::capability::grant_object(
+            pid,
+            crate::capability::ObjectType::File,
+            write_object,
+            write_descriptor.rights(),
+        ) {
+            Ok(capability) => capability,
+            Err(_) => {
+                let _ = crate::capability::release(
+                    pid,
+                    read_descriptor.capability,
+                    crate::capability::ObjectType::File,
+                );
+                crate::pipe::free_pipe(pipe_id);
+                return Err(-24);
+            }
+        };
+        let process = self.get_mut(pid).ok_or(-3i64)?;
+        process.linux_fds[read_slot] = Some(read_descriptor);
+        process.linux_fds[write_slot] = Some(write_descriptor);
+        Ok((read_slot as u64, write_slot as u64))
+    }
+
+    /// Linux `getppid` (D68): the recorded fork parent, or 1 for a
+    /// process the kernel loader created directly.
+    pub(crate) fn linux_getppid_current(&self) -> Result<u64, i64> {
+        let pid = self.current_pid.ok_or(-3i64)?; // ESRCH
+        let process = self.get(pid).ok_or(-3i64)?;
+        Ok(linux_reported_ppid(process.parent_pid))
+    }
+
+    /// Linux `fork` (D68 first slice): duplicate the current
+    /// process. The child gets a deep-copied address space (no
+    /// copy-on-write), an exact descriptor-table copy with fresh
+    /// capabilities (shared object_id/pipe_id, so file offsets and
+    /// pipe ends are shared with the parent), the parent's cwd,
+    /// brk, mmap cursor, FS base, FPU image, and lifecycle-exit
+    /// state, and resumes at the parent's SYSCALL return address
+    /// with RAX 0; the parent returns the child PID. The child is
+    /// published Ready in a free process-table slot with its own
+    /// kernel stack, so the existing scheduler dispatches it like
+    /// any process (mark_running restores its FS base; activation
+    /// installs its CR3; the ISR FPU restore reads its PCB image).
+    ///
+    /// FPU: the syscall entry stub XSAVE/FXSAVEs the live user
+    /// extended state into the per-CPU scratch image before
+    /// dispatch, so the child copies that live image, not the
+    /// parent's stale PCB image from its last context switch.
+    ///
+    /// requires_scheduler_service is false for the child: that flag
+    /// gates the two-process scheduler benchmark acceptance check
+    /// at exit (ticks/dispatches/preemptions), and a short-lived
+    /// forked child must neither fail that gate nor be counted by
+    /// it, exactly like the exempt service processes.
+    ///
+    /// Errors, with no partial child ever published and nothing
+    /// leaked: no current process ESRCH, a full process table or
+    /// exhausted PID space EAGAIN (decided before allocating), a
+    /// non-user stack pointer EINVAL, capability exhaustion EMFILE
+    /// (as in dup/pipe2; already-granted child capabilities are
+    /// revoked), and address-space copy failure ENOMEM (granted
+    /// capabilities revoked, partial space destroyed inside
+    /// duplicate_user_half). clone/vfork stay ENOSYS and there is
+    /// no wait4/zombie retention yet: a child exit frees its slot
+    /// through the existing teardown and the status is lost (D69).
+    pub(crate) fn linux_fork_current(
+        &mut self,
+        registers: &LinuxForkRegisters,
+        return_rip: u64,
+        rflags: u64,
+        user_rsp: u64,
+    ) -> Result<u64, i64> {
+        const USER_LIMIT: u64 = 0x0000_8000_0000_0000;
+        if self.audit_table("fork-before").is_err() {
+            return Err(-11); // EAGAIN: table invariant failure, allocate nothing
+        }
+        let parent_pid = self.current_pid.ok_or(-3i64)?; // ESRCH
+        if user_rsp == 0 || user_rsp >= USER_LIMIT || return_rip >= USER_LIMIT {
+            // The child resumes through IRETQ; a non-canonical or
+            // kernel-range RIP/RSP would fault in the kernel return
+            // path instead of in the child. Linux would fault the
+            // child on first use; rejecting here keeps the failure
+            // in the parent's fork return.
+            return Err(-22); // EINVAL
+        }
+        let mut occupied = [false; MAX_PROCESSES];
+        for (index, entry) in self.processes.iter().enumerate() {
+            occupied[index] = entry.is_some();
+        }
+        let slot = linux_free_process_slot(&occupied).ok_or(-11i64)?; // EAGAIN: table full
+        let child_pid = self.next_pid;
+        let next_pid = child_pid.checked_add(1).ok_or(-11i64)?; // EAGAIN: PID space
+        // Snapshot every inherited field before allocating anything.
+        let (mut child_fds, cwd, brk, mmap_cursor, fs_base, lifecycle_exit) = {
+            let parent = self.get(parent_pid).ok_or(-3i64)?;
+            (
+                linux_inherit_descriptors(&parent.linux_fds),
+                parent.linux_cwd,
+                parent.linux_brk,
+                parent.linux_mmap_cursor,
+                parent.linux_fs_base,
+                parent.linux_lifecycle_exit,
+            )
+        };
+        // Live FPU image from the syscall-entry scratch save.
+        let fpu_state = match crate::cpu::interrupt_fpu_scratch_ptr() {
+            Ok(scratch) => unsafe { core::ptr::read(scratch) },
+            Err(_) => return Err(-11), // EAGAIN: no live image to copy
+        };
+        // Fresh authority for the child: the graphics-service grant
+        // every created process receives, plus one capability per
+        // non-stdio descriptor for the same open file description,
+        // exactly as linux_dup_into_slot grants. Any failure revokes
+        // everything granted for the unpublished child PID.
+        let grant_result = (|| -> Result<(), i64> {
+            crate::capability::grant(child_pid, abi::CapRights::GRAPHICS_SUBMIT)
+                .map_err(|_| -24i64)?; // EMFILE
+            for descriptor in child_fds.iter_mut().flatten() {
+                if descriptor.kind != LinuxFdKind::Stdio {
+                    descriptor.capability = crate::capability::grant_object(
+                        child_pid,
+                        crate::capability::ObjectType::File,
+                        descriptor.object_id,
+                        descriptor.rights(),
+                    )
+                    .map_err(|_| -24i64)?; // EMFILE
+                }
+            }
+            Ok(())
+        })();
+        if let Err(errno) = grant_result {
+            crate::capability::revoke_owner(child_pid);
+            return Err(errno);
+        }
+        // Deep-copy the address space. The parent CR3 is active and
+        // interrupts are disabled (SYSCALL FMASK plus the manager
+        // guard); the copy walks the HHDM in the shared kernel half.
+        let child_space = {
+            let parent = self.get(parent_pid).ok_or(-3i64)?;
+            match parent.address_space.duplicate_user_half() {
+                Ok(space) => space,
+                Err(error) => {
+                    crate::kprintln!(
+                        "[LINUX-ABI] fork address-space copy failed for PID {}: {}",
+                        parent_pid, error
+                    );
+                    crate::capability::revoke_owner(child_pid);
+                    return Err(-12); // ENOMEM
+                }
+            }
+        };
+        // Publish the child Ready in its own slot/kernel stack.
+        // Scheduler counters start at zero and sleep/IPC wait state
+        // is cleared by construction; the parent keeps running.
+        reset_process_kernel_stack(slot);
+        let mut child = ProcessControlBlock::new(
+            child_pid,
+            slot,
+            child_space,
+            return_rip,
+            user_rsp,
+        );
+        child.parent_pid = parent_pid;
+        child.context = linux_fork_child_context(registers, return_rip, rflags, user_rsp);
+        child.requires_scheduler_service = false;
+        child.fpu_state = fpu_state;
+        child.linux_mmap_cursor = mmap_cursor;
+        child.linux_brk = brk;
+        child.linux_fs_base = fs_base;
+        child.linux_fds = child_fds;
+        child.linux_cwd = cwd;
+        child.linux_lifecycle_exit = lifecycle_exit;
+        self.processes[slot] = Some(child);
+        self.next_pid = next_pid;
+        if let Err(error) = self.audit_table("fork-after") {
+            crate::kprintln!("[PCB-TRACE] FORK audit failed: {}", error);
+        }
+        crate::kprintln!(
+            "[LINUX-ABI] fork: parent PID {} -> child PID {} (slot {}).",
+            parent_pid, child_pid, slot
+        );
+        Ok(child_pid)
     }
 
     /// Linux x86-64 anonymous private mmap. File-backed mappings, MAP_FIXED,
@@ -4370,5 +4956,254 @@ mod d65_cwd_tests {
         // Relative paths are never stored as a cwd.
         assert_eq!(cwd.set("BOOT"), Err(-22)); // EINVAL
         assert_eq!(cwd.as_str(), "/EFI");
+    }
+}
+
+#[cfg(test)]
+mod d67_pipe_descriptor_tests {
+    use super::{
+        linux_pipe_counts_in_table, linux_pipe_descriptor, linux_take_cloexec_capabilities,
+        linux_two_lowest_free_fds, LinuxFdKind, LinuxFileDescriptor, LINUX_FD_CAPACITY,
+    };
+
+    fn occupied() -> LinuxFileDescriptor {
+        let mut descriptor = LinuxFileDescriptor::empty();
+        descriptor.kind = LinuxFdKind::Stdio;
+        descriptor
+    }
+
+    #[test]
+    fn pipe2_reserves_two_slots_or_fails_without_allocating() {
+        let mut fds = [None; LINUX_FD_CAPACITY];
+        assert_eq!(linux_two_lowest_free_fds(&fds), Some((0, 1)));
+        // Standard descriptors occupy 0/1/2 in a fresh process.
+        fds[0] = Some(occupied());
+        fds[1] = Some(occupied());
+        fds[2] = Some(occupied());
+        assert_eq!(linux_two_lowest_free_fds(&fds), Some((3, 4)));
+        // One free slot is EMFILE for pipe2, however it is placed.
+        for index in 3..LINUX_FD_CAPACITY - 1 {
+            fds[index] = Some(occupied());
+        }
+        assert_eq!(linux_two_lowest_free_fds(&fds), None);
+        fds[LINUX_FD_CAPACITY - 1] = Some(occupied());
+        assert_eq!(linux_two_lowest_free_fds(&fds), None);
+    }
+
+    #[test]
+    fn end_counts_follow_descriptor_entries_including_duplicates() {
+        let flags = aera_linux_abi::Pipe2Flags::default();
+        let mut fds = [None; LINUX_FD_CAPACITY];
+        fds[3] = Some(linux_pipe_descriptor(LinuxFdKind::PipeRead, 9, 30, flags));
+        fds[4] = Some(linux_pipe_descriptor(LinuxFdKind::PipeWrite, 9, 31, flags));
+        // A duplicate of the read end (same object_id) is another
+        // open end; another pipe's ends do not count here.
+        fds[5] = Some(linux_pipe_descriptor(LinuxFdKind::PipeRead, 9, 30, flags));
+        fds[6] = Some(linux_pipe_descriptor(LinuxFdKind::PipeWrite, 10, 32, flags));
+        assert_eq!(linux_pipe_counts_in_table(&fds, 9), (2, 1));
+        assert_eq!(linux_pipe_counts_in_table(&fds, 10), (0, 1));
+        // Closing the only write end is the EOF condition; closing
+        // one of two read ends is not the EPIPE condition.
+        fds[4] = None;
+        assert_eq!(linux_pipe_counts_in_table(&fds, 9), (2, 0));
+        fds[3] = None;
+        assert_eq!(linux_pipe_counts_in_table(&fds, 9), (1, 0));
+        fds[5] = None;
+        assert_eq!(linux_pipe_counts_in_table(&fds, 9), (0, 0));
+    }
+
+    #[test]
+    fn pipe_ends_carry_access_mode_flags_and_cloexec() {
+        let flags = aera_linux_abi::Pipe2Flags {
+            cloexec: true,
+            nonblock: true,
+        };
+        let mut read = linux_pipe_descriptor(LinuxFdKind::PipeRead, 9, 30, flags);
+        read.capability = 111;
+        let mut write = linux_pipe_descriptor(LinuxFdKind::PipeWrite, 9, 31, flags);
+        write.capability = 222;
+        assert!(read.readable && !read.writable);
+        assert!(write.writable && !write.readable);
+        assert_eq!(
+            read.status_flags(),
+            aera_linux_abi::LINUX_O_RDONLY | aera_linux_abi::LINUX_O_NONBLOCK
+        );
+        assert_eq!(
+            write.status_flags(),
+            aera_linux_abi::LINUX_O_WRONLY | aera_linux_abi::LINUX_O_NONBLOCK
+        );
+        // O_CLOEXEC pipe ends close on execve and their capabilities
+        // are returned for release, exactly like file descriptors.
+        let mut fds = [None; LINUX_FD_CAPACITY];
+        fds[3] = Some(read);
+        fds[4] = Some(write);
+        let capabilities = linux_take_cloexec_capabilities(&mut fds);
+        assert!(fds[3].is_none() && fds[4].is_none());
+        assert_eq!(capabilities[3], Some(111));
+        assert_eq!(capabilities[4], Some(222));
+    }
+}
+
+#[cfg(test)]
+mod d68_fork_tests {
+    use super::{
+        linux_apply_status_flags_all, linux_fork_child_context, linux_free_process_slot,
+        linux_inherit_descriptors, linux_pipe_counts_in_table, linux_pipe_descriptor,
+        linux_reported_ppid, linux_sanitise_sysret_rflags, linux_set_shared_offset_all,
+        LinuxFdKind, LinuxFileDescriptor, LinuxForkRegisters, LINUX_FD_CAPACITY, MAX_PROCESSES,
+        USER_CODE_SELECTOR, USER_DATA_SELECTOR,
+    };
+
+    fn descriptor(object_id: u64, kind: LinuxFdKind) -> LinuxFileDescriptor {
+        let mut descriptor = LinuxFileDescriptor::empty();
+        descriptor.object_id = object_id;
+        descriptor.capability = object_id + 1000;
+        descriptor.kind = kind;
+        descriptor.access_mode = aera_linux_abi::LINUX_O_RDWR;
+        descriptor.readable = true;
+        descriptor.writable = true;
+        descriptor
+    }
+
+    #[test]
+    fn fork_child_context_returns_zero_at_parent_return_address() {
+        let registers = LinuxForkRegisters {
+            r15: 15,
+            r14: 14,
+            r13: 13,
+            r12: 12,
+            r10: 10,
+            r9: 9,
+            r8: 8,
+            rdi: 7,
+            rsi: 6,
+            rbp: 5,
+            rdx: 4,
+            rbx: 3,
+        };
+        // TF/DF/IOPL/NT/RF/VM/AC set plus CF/ZF: only the sanitised
+        // form may reach the child, exactly as SYSRET gives the parent.
+        let dirty_rflags = 0x202
+            | (1 << 0)
+            | (1 << 6)
+            | (1 << 8)
+            | (1 << 10)
+            | (3 << 12)
+            | (1 << 14)
+            | (1 << 16)
+            | (1 << 17)
+            | (1 << 18);
+        let context = linux_fork_child_context(&registers, 0x40_1234, dirty_rflags, 0x7fff_0000);
+        assert_eq!(context.rax, 0); // child fork return value
+        assert_eq!(context.rip, 0x40_1234);
+        assert_eq!(context.rcx, 0x40_1234); // SYSCALL clobber, as parent sees
+        assert_eq!(context.rsp, 0x7fff_0000);
+        assert_eq!(context.cs, USER_CODE_SELECTOR);
+        assert_eq!(context.ss, USER_DATA_SELECTOR);
+        assert_eq!(context.rflags, 0x202 | (1 << 0) | (1 << 6));
+        assert_eq!(context.r11, context.rflags);
+        // Every other general-purpose register is inherited.
+        assert_eq!(
+            (
+                context.r15, context.r14, context.r13, context.r12, context.r10, context.r9,
+                context.r8, context.rdi, context.rsi, context.rbp, context.rdx, context.rbx,
+            ),
+            (15, 14, 13, 12, 10, 9, 8, 7, 6, 5, 4, 3)
+        );
+    }
+
+    #[test]
+    fn sysret_rflags_sanitisation_matches_entry_stub() {
+        assert_eq!(linux_sanitise_sysret_rflags(0), 0x202);
+        assert_eq!(linux_sanitise_sysret_rflags(u64::MAX) & 0x202, 0x202);
+        for bit in [8u32, 10, 12, 13, 14, 16, 17, 18] {
+            assert_eq!(linux_sanitise_sysret_rflags(1u64 << bit) & (1u64 << bit), 0);
+        }
+        // Ordinary status flags survive.
+        assert_eq!(linux_sanitise_sysret_rflags(0x8d5), 0x8d5 | 0x202);
+    }
+
+    #[test]
+    fn fork_inherits_descriptors_with_shared_identity() {
+        let mut parent = [None; LINUX_FD_CAPACITY];
+        parent[0] = Some(descriptor(1, LinuxFdKind::Stdio));
+        let mut file = descriptor(7, LinuxFdKind::File);
+        file.offset = 42;
+        file.cloexec = true;
+        file.nonblock = true;
+        file.path[..5].copy_from_slice(b"/DATA");
+        file.path_len = 5;
+        parent[3] = Some(file);
+        let flags = aera_linux_abi::Pipe2Flags {
+            cloexec: false,
+            nonblock: true,
+        };
+        let mut write_end = linux_pipe_descriptor(LinuxFdKind::PipeWrite, 9, 31, flags);
+        write_end.capability = 222;
+        parent[4] = Some(write_end);
+
+        let child = linux_inherit_descriptors(&parent);
+        // Holes and slots are preserved; identity is shared so
+        // offsets and pipe ends are the same open descriptions.
+        assert!(child[1].is_none() && child[2].is_none());
+        let inherited_file = child[3].unwrap();
+        assert_eq!(inherited_file.object_id, 7);
+        assert_eq!(inherited_file.offset, 42);
+        assert!(inherited_file.cloexec && inherited_file.nonblock);
+        assert_eq!(inherited_file.path().unwrap(), "/DATA");
+        let inherited_pipe = child[4].unwrap();
+        assert_eq!(inherited_pipe.pipe_id, 9);
+        assert_eq!(inherited_pipe.object_id, 31);
+        assert!(inherited_pipe.nonblock && !inherited_pipe.cloexec);
+        // Authority is never copied: every capability is zeroed for
+        // fresh child-PID grants (stdio stays 0).
+        assert!(child.iter().flatten().all(|entry| entry.capability == 0));
+        // Pipe end counts now span both tables: closing the parent
+        // write end still leaves the child's, so no EOF yet.
+        assert_eq!(linux_pipe_counts_in_table(&parent, 9), (0, 1));
+        assert_eq!(linux_pipe_counts_in_table(&child, 9), (0, 1));
+    }
+
+    #[test]
+    fn shared_offset_and_status_span_forked_tables() {
+        let mut parent = [None; LINUX_FD_CAPACITY];
+        parent[3] = Some(descriptor(7, LinuxFdKind::File));
+        parent[5] = Some(descriptor(8, LinuxFdKind::File));
+        let child = linux_inherit_descriptors(&parent);
+        let mut tables = [parent, child];
+        // A read/write/lseek in one process moves the offset both
+        // observe; an independent open (object 8) is untouched.
+        linux_set_shared_offset_all(tables.iter_mut(), 7, 99);
+        assert_eq!(tables[0][3].unwrap().offset, 99);
+        assert_eq!(tables[1][3].unwrap().offset, 99);
+        assert_eq!(tables[0][5].unwrap().offset, 0);
+        assert_eq!(tables[1][5].unwrap().offset, 0);
+        // F_SETFL in the child is visible in the parent.
+        linux_apply_status_flags_all(tables.iter_mut(), 7, true, true);
+        assert!(tables[0][3].unwrap().append && tables[0][3].unwrap().nonblock);
+        assert!(tables[1][3].unwrap().append && tables[1][3].unwrap().nonblock);
+        assert!(!tables[0][5].unwrap().append);
+    }
+
+    #[test]
+    fn getppid_reports_recorded_parent_or_init() {
+        assert_eq!(linux_reported_ppid(0), 1); // loader-created process
+        assert_eq!(linux_reported_ppid(1), 1);
+        assert_eq!(linux_reported_ppid(42), 42); // forked child
+    }
+
+    #[test]
+    fn fork_slot_decision_is_first_free_or_table_full() {
+        let mut occupied = [false; MAX_PROCESSES];
+        assert_eq!(linux_free_process_slot(&occupied), Some(0));
+        occupied[0] = true;
+        occupied[1] = true;
+        assert_eq!(linux_free_process_slot(&occupied), Some(2));
+        // A hole left by a reaped process is reused first.
+        occupied[1] = false;
+        assert_eq!(linux_free_process_slot(&occupied), Some(1));
+        // Full table is the EAGAIN condition, decided up front.
+        occupied = [true; MAX_PROCESSES];
+        assert_eq!(linux_free_process_slot(&occupied), None);
     }
 }

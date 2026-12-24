@@ -499,10 +499,46 @@ extern "C" fn linux_syscall_dispatch(frame: *mut LinuxSyscallFrame) {
                             }
                             break count as i64;
                         }
+                        // A pipe read's EAGAIN (D67) is final here:
+                        // waiting would deadlock, since no interrupt
+                        // produces pipe data and the writer cannot be
+                        // scheduled while this frame waits (pipe.rs).
                         Ok(Err(-11)) if console_blocking => wait_for_console_input(),
                         Ok(Err(errno)) => break errno,
                         Err(_) => break -11,
                     }
+                }
+            }
+        }
+        number if number == aera_linux_abi::Syscall::Pipe as u64
+            || number == aera_linux_abi::Syscall::Pipe2 as u64 =>
+        {
+            // pipe/pipe2 (D67): validate the two-int output array
+            // before creating anything, so EFAULT never leaks a pipe
+            // or descriptors. Legacy pipe is pipe2 with flags 0.
+            if !validate_user_write(frame.rdi, 2 * core::mem::size_of::<i32>()) {
+                -14 // EFAULT
+            } else {
+                let flags = if number == aera_linux_abi::Syscall::Pipe2 as u64 {
+                    frame.rsi
+                } else {
+                    0
+                };
+                match crate::process::with_process_manager(|manager| {
+                    manager.linux_pipe2_current(flags)
+                }) {
+                    Ok(Ok((read_fd, write_fd))) => {
+                        let ends = [read_fd as i32, write_fd as i32];
+                        unsafe {
+                            core::ptr::write_unaligned(
+                                frame.rdi as *mut [i32; 2],
+                                ends,
+                            );
+                        }
+                        0
+                    }
+                    Ok(Err(errno)) => errno,
+                    Err(_) => -11,
                 }
             }
         }
@@ -620,6 +656,43 @@ extern "C" fn linux_syscall_dispatch(frame: *mut LinuxSyscallFrame) {
             match crate::process::current_pid() {
                 Ok(pid) => pid as i64,
                 Err(_) => -3, // ESRCH
+            }
+        }
+        number if number == aera_linux_abi::Syscall::Getppid as u64 => {
+            match crate::process::with_process_manager(|m| m.linux_getppid_current()) {
+                Ok(Ok(ppid)) => ppid as i64,
+                Ok(Err(errno)) => errno,
+                Err(_) => -11, // EAGAIN
+            }
+        }
+        number if number == aera_linux_abi::Syscall::Fork as u64 => {
+            // D68 fork first slice. RCX is the SYSRET return address
+            // and R11 the saved RFLAGS; the entry stub saved the
+            // parent user RSP in the per-CPU record. The child is
+            // published Ready and resumes there with RAX 0; this
+            // parent returns the child PID. clone/vfork remain
+            // ENOSYS in the default arm.
+            let registers = crate::process::LinuxForkRegisters {
+                r15: frame.r15,
+                r14: frame.r14,
+                r13: frame.r13,
+                r12: frame.r12,
+                r10: frame.r10,
+                r9: frame.r9,
+                r8: frame.r8,
+                rdi: frame.rdi,
+                rsi: frame.rsi,
+                rbp: frame.rbp,
+                rdx: frame.rdx,
+                rbx: frame.rbx,
+            };
+            let user_rsp = crate::cpu::linux_user_rsp();
+            match crate::process::with_process_manager(|manager| {
+                manager.linux_fork_current(&registers, frame.rcx, frame.r11, user_rsp)
+            }) {
+                Ok(Ok(child_pid)) => child_pid as i64,
+                Ok(Err(errno)) => errno,
+                Err(_) => -11, // EAGAIN
             }
         }
         number if number == aera_linux_abi::Syscall::Mmap as u64 => {

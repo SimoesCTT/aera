@@ -796,6 +796,14 @@ pub fn current_kernel_thread_id() -> u64 {
     current().current_kernel_thread.load(Ordering::Acquire)
 }
 
+/// User RSP captured by the Linux SYSCALL entry stub before it loads
+/// RSP0 (D68 fork: the child's initial user stack pointer). Only
+/// meaningful inside a Linux syscall dispatch on this CPU; the entry
+/// stub rewrites it on every SYSCALL and the exit path restores it.
+pub(crate) fn linux_user_rsp() -> u64 {
+    current().linux_user_rsp.load(Ordering::Acquire)
+}
+
 /// Verify the CPU-local scheduler identity and TSS.RSP0 mirror as one tuple.
 pub fn validate_execution_context(
     process_id: u64,

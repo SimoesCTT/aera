@@ -496,4 +496,65 @@ and D51 drain/idle/IRQ regressions.
   `LINUX-L3-D66-CONSOLE-STDIN.md`); bare-metal release build
   passed (nightly-2026-11-21, x86_64-unknown-none), ISO/QEMU
   not run in the D66 environment.
-- [ ] Next: pipes, then fork/clone, for a shell.
+- [x] Next: pipes — done as D67 below. Fork/clone remains.
+
+### D67 — pipes (2026-12-23)
+
+- [x] `pipe2` (293, plus legacy `pipe` 22) creates a bounded
+  16 KiB in-kernel pipe (`kernel/src/pipe.rs`, at most 16 pipes)
+  whose read/write ends are ordinary descriptors: `dup` family,
+  `fcntl` (`O_NONBLOCK` shared per description, `O_APPEND`
+  dropped), `close`, execve `O_CLOEXEC`, and teardown all apply,
+  with open-end counts derived from the descriptor tables. EOF
+  when every write end closes, `EPIPE` when every read end
+  closes (no `SIGPIPE` — no signals yet), `PIPE_BUF`-atomic
+  writes, partial writes past `PIPE_BUF`, invalid flags
+  `EINVAL` (including packet-mode `O_DIRECT`), bad output
+  pointer `EFAULT` creating nothing, fewer than two free
+  descriptors `EMFILE` allocating nothing, full pipe table
+  `ENFILE`. Blocking policy: a dispatcher wait would deadlock
+  (no interrupt produces pipe data and the counterpart cannot be
+  scheduled while the frame waits), so a read/write that cannot
+  progress returns `EAGAIN` with or without `O_NONBLOCK` — a
+  documented deviation until syscall frames can park.
+- [x] Host verification: 165/165 kernel workspace tests
+  including ten new pipe/descriptor/flag tests.
+- [ ] QEMU guest acceptance for D67 (checklist in
+  `LINUX-L3-D67-PIPES.md`); bare-metal release build passed
+  (nightly-2026-11-21, x86_64-unknown-none), ISO/QEMU not run in
+  the D67 environment.
+- [x] Next: fork — done as D68 below. Clone/vfork remain ENOSYS.
+
+### D68 — fork first slice (2026-12-24)
+
+- [x] `fork` (57) duplicates the current Linux process with a
+  deep-copied address space (no copy-on-write; every reachable
+  table/data frame copied through the HHDM under the
+  address-space lock, leaf flags replicated exactly including
+  PROT_NONE, parent pre-validated, partial child destroyed on
+  failure), an exact descriptor-table copy with fresh child-PID
+  capabilities (shared object_id/pipe_id, so file offsets, pipe
+  ends, and F_SETFL status are shared across parent/child;
+  shared-offset/status updates now span every process table),
+  inherited cwd/brk/mmap cursor/FS base/live FPU image/
+  lifecycle state, recorded parent PID, and a Ready child
+  resuming at the SYSCALL return address with RAX 0 while the
+  parent returns the child PID. `getppid` (110) reports the
+  recorded parent or 1. Errors: table full/PID exhaustion
+  EAGAIN before allocating, capability exhaustion EMFILE with
+  rollback, copy failure ENOMEM, no partial child published.
+  The child's scheduler-service flag is false so short-lived
+  children neither fail nor count toward the scheduler
+  benchmark gate.
+- [x] Host verification: 173/173 kernel workspace tests
+  including eight new fork tests (entry-flag replication,
+  child context/RFLAGS sanitisation, descriptor inheritance,
+  cross-table shared offset/status, getppid, table-full
+  decision). The page-table deep copy is bare-metal-only.
+- [ ] QEMU guest acceptance for D68 (checklist in
+  `LINUX-L3-D68-FORK.md`); bare-metal release build passed
+  (nightly-2026-11-21, x86_64-unknown-none), ISO/QEMU not run in
+  the D68 environment.
+- [ ] Next: D69 wait4/zombie retention plus syscall-frame
+  parking for true blocking pipe/console semantics; clone/vfork
+  and signals after that.

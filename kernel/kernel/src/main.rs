@@ -35,6 +35,7 @@ mod paging;
 mod pci;
 mod percpu_scheduler;
 mod pic;
+mod pipe;
 mod process;
 mod serial;
 mod smp;

@@ -582,6 +582,124 @@ impl AddressSpace {
         Ok(())
     }
 
+    /// D68 fork: deep-copy the private user half into a fresh
+    /// kernel-rooted address space. There is no copy-on-write: every
+    /// reachable intermediate table and data page gets a new frame,
+    /// its contents are copied through the HHDM, and the parent entry
+    /// flags are replicated exactly (including a clear leaf U/S bit
+    /// for PROT_NONE, writable, and NX). Unmapped frames retained in
+    /// the parent's ownership list are not copied. The parent tree
+    /// is fully validated before anything is allocated, so the child
+    /// frame need is bounded by the parent's reachable frame count,
+    /// itself at most MAX_OWNED_FRAMES. On any failure the partial
+    /// child is destroyed and the parent is untouched; no partial
+    /// space is ever returned.
+    ///
+    /// Locking/CR3: the copy runs under ADDRESS_SPACE_LOCK (rank 5;
+    /// the PMM rank-10 lock nests beneath it, as in destroy). The
+    /// caller runs with the parent's CR3 active (Linux syscall
+    /// entry) and interrupts disabled; every table and data frame is
+    /// reached through the HHDM in the shared kernel half, which is
+    /// identical in the parent, child, and permanent kernel roots,
+    /// so no CR3 switch is needed for the copy itself. The child has
+    /// never been active, so no TLB invalidation is required, and
+    /// parent entries are never written. Rollback uses
+    /// destroy_inactive after the copy lock is released, which
+    /// temporarily selects the permanent kernel root and restores
+    /// the caller's CR3.
+    pub(crate) fn duplicate_user_half(&self) -> Result<AddressSpace, &'static str> {
+        let mut child = {
+            let _guard = ADDRESS_SPACE_LOCK.lock_irqsave()?;
+            // Pre-validate before allocating: a malformed or cyclic
+            // parent tree fails here with nothing allocated.
+            self.validate_private_tree(kernel_root()?)?;
+            let mut child = Self::create_kernel_locked()?;
+            let child_root = child.root_physical;
+            match self.copy_user_table(&mut child, self.root_physical, child_root, 0) {
+                Ok(()) => child,
+                Err(error) => {
+                    // Destroy the partial child below, outside the
+                    // copy lock (destroy_inactive takes it again).
+                    drop(_guard);
+                    if let Err(destroy_error) = child.destroy_inactive() {
+                        crate::kprintln!(
+                            "[LINUX-ABI] WARN: fork partial address-space rollback failed: {}",
+                            destroy_error
+                        );
+                    }
+                    return Err(error);
+                }
+            }
+        };
+        // The finished child must satisfy the same private-tree
+        // invariants as any other space before it is published.
+        let validation = {
+            let _guard = ADDRESS_SPACE_LOCK.lock_irqsave()?;
+            child.validate_private_tree(kernel_root()?)
+        };
+        if let Err(error) = validation {
+            if let Err(destroy_error) = child.destroy_inactive() {
+                crate::kprintln!(
+                    "[LINUX-ABI] WARN: fork invalid child address-space rollback failed: {}",
+                    destroy_error
+                );
+            }
+            return Err(error);
+        }
+        Ok(child)
+    }
+
+    /// Recursively copy one page-table level (0=PML4 user half,
+    /// 1=PDPT, 2=PD, 3=PT leaves) from the parent into the child.
+    /// The caller holds ADDRESS_SPACE_LOCK and has already validated
+    /// the parent tree, so every present entry names an owned frame
+    /// and no huge pages exist above the leaf level.
+    fn copy_user_table(
+        &self,
+        child: &mut AddressSpace,
+        parent_table: u64,
+        child_table: u64,
+        level: usize,
+    ) -> Result<(), &'static str> {
+        let entries = if level == 0 { 256 } else { 512 };
+        for index in 0..entries {
+            let parent_entry =
+                unsafe { core::ptr::read_volatile(Self::entry_ptr(parent_table, index)?) };
+            if parent_entry & PRESENT == 0 {
+                continue;
+            }
+            let parent_frame = parent_entry & ADDRESS_MASK;
+            let child_frame = vm::allocate_zeroed_frame()?;
+            if let Err(error) = child.record_frame(child_frame) {
+                // Never leak a frame that ownership recording refused.
+                let _ = memory::free_frame(child_frame);
+                return Err(error);
+            }
+            let child_pointer = Self::entry_ptr(child_table, index)?;
+            unsafe {
+                core::ptr::write_volatile(
+                    child_pointer,
+                    copied_entry(parent_entry, child_frame),
+                );
+            }
+            if level == 3 {
+                // Leaf data page: copy the full frame contents.
+                let source = hhdm::phys_to_virt(parent_frame).ok_or("HHDM unavailable")?;
+                let destination = hhdm::phys_to_virt(child_frame).ok_or("HHDM unavailable")?;
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        source,
+                        destination,
+                        PAGE_SIZE as usize,
+                    );
+                }
+            } else {
+                self.copy_user_table(child, parent_frame, child_frame, level + 1)?;
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) const fn root_physical(&self) -> u64 {
         self.root_physical
     }
@@ -1115,5 +1233,48 @@ impl AddressSpace {
         self.owned_frames[self.owned_count] = 0;
 
         Ok(frame)
+    }
+}
+
+/// D68 fork entry replication: the child entry names the new frame
+/// and carries every parent flag bit exactly — present, writable,
+/// user (clear for a PROT_NONE leaf), accessed/dirty, PAT/global
+/// positions, and NX. Only the frame-address field changes.
+fn copied_entry(parent_entry: u64, child_frame: u64) -> u64 {
+    (parent_entry & !ADDRESS_MASK) | (child_frame & ADDRESS_MASK)
+}
+
+#[cfg(test)]
+mod d68_fork_copy_tests {
+    use super::{copied_entry, ADDRESS_MASK, NX, PRESENT, USER, WRITABLE};
+
+    #[test]
+    fn copied_leaf_replicates_flags_exactly() {
+        // Writable, user, NX data page (typical heap/stack leaf).
+        let parent = 0x0012_3000 | PRESENT | WRITABLE | USER | NX;
+        let child = copied_entry(parent, 0x0045_6000);
+        assert_eq!(child & ADDRESS_MASK, 0x0045_6000);
+        assert_eq!(child & !ADDRESS_MASK, parent & !ADDRESS_MASK);
+        // Executable read-only leaf (typical text page): no writable,
+        // no NX, still user.
+        let text = 0x0012_3000 | PRESENT | USER;
+        let child = copied_entry(text, 0x0045_6000);
+        assert_eq!(child, 0x0045_6000 | PRESENT | USER);
+    }
+
+    #[test]
+    fn copied_prot_none_leaf_keeps_user_bit_clear() {
+        // PROT_NONE is a present leaf with U/S clear; the copy must
+        // not silently become user-accessible.
+        let parent = 0x0012_3000 | PRESENT | NX;
+        let child = copied_entry(parent, 0x0045_6000);
+        assert_eq!(child & USER, 0);
+        assert_eq!(child, 0x0045_6000 | PRESENT | NX);
+        // Intermediate table entries keep present/writable/user.
+        let table = 0x0012_3000 | PRESENT | WRITABLE | USER;
+        assert_eq!(
+            copied_entry(table, 0x0045_6000),
+            0x0045_6000 | PRESENT | WRITABLE | USER
+        );
     }
 }

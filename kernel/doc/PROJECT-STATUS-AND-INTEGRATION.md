@@ -234,5 +234,33 @@ line per read). Blocking reads wait in the syscall dispatcher
 with `sti; hlt; cli` outside the process-manager lock (the
 reader stays Running on the BSP; Linux syscall frames cannot be
 parked yet), and `O_NONBLOCK` reads return `EAGAIN`. No termios
-or signals yet. See `LINUX-L3-D66-CONSOLE-STDIN.md`. Next
-focus: pipes and fork/clone for a shell.
+or signals yet. See `LINUX-L3-D66-CONSOLE-STDIN.md`.
+
+D67 (2026-12-23, host-tested source milestone; no QEMU run
+claimed) adds pipes, the second terminal/shell slice: `pipe2`
+(plus legacy `pipe`) creates a bounded 16 KiB in-kernel pipe
+whose ends are ordinary descriptors (dup/fcntl/close/execve
+CLOEXEC/teardown semantics, open-end counts derived from the
+descriptor tables), with EOF when every write end closes,
+`EPIPE` when every read end closes (no `SIGPIPE` yet),
+`PIPE_BUF`-atomic writes, and `EAGAIN` for a read/write that
+cannot progress — with or without `O_NONBLOCK`, a documented
+deviation because a dispatcher wait would deadlock while the
+counterpart process cannot be scheduled. See
+`LINUX-L3-D67-PIPES.md`.
+
+D68 (2026-12-24, host-tested source milestone; no QEMU run
+claimed) adds fork, the third terminal/shell slice: `fork`
+deep-copies the address space (no copy-on-write), inherits the
+descriptor table with fresh child-PID capabilities so file
+offsets and pipe ends are shared with the parent, inherits
+cwd/brk/mmap cursor/FS base/live FPU image, records the parent
+PID for `getppid`, and publishes a Ready child returning 0 at
+the SYSCALL return address while the parent returns the child
+PID. Table-full is `EAGAIN` before allocating, capability
+exhaustion `EMFILE` with rollback, copy failure `ENOMEM`; no
+partial child is published. `clone`/`vfork` stay `ENOSYS`, and
+child exit status is lost until wait4/zombie retention. See
+`LINUX-L3-D68-FORK.md`. Next focus: D69 wait4/zombie retention
+plus syscall-frame parking for true blocking pipe/console
+semantics.

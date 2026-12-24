@@ -749,8 +749,21 @@ console stdin — canonical line discipline on fd 0 from the
 keyboard queue, with echo, Ctrl-C/D/U/W editing, and
 blocking/`O_NONBLOCK` reads — host-tested at 155/155 workspace
 tests with no QEMU run claimed; see
-`doc/LINUX-L3-D66-CONSOLE-STDIN.md`. Pipes and fork/clone for a
-shell remain next.
+`doc/LINUX-L3-D66-CONSOLE-STDIN.md`. D67 (2026-12-23) adds
+pipes — `pipe2`/legacy `pipe` with a bounded 16 KiB in-kernel
+buffer, descriptor-integrated ends, EOF/`EPIPE`, `PIPE_BUF`
+atomicity, and `EAGAIN` instead of a deadlocking dispatcher
+wait — host-tested at 165/165 workspace tests with no QEMU run
+claimed; see `doc/LINUX-L3-D67-PIPES.md`. D68 (2026-12-24) adds
+fork — deep-copied address space with no copy-on-write, exact
+descriptor inheritance with fresh child capabilities so file
+offsets and pipe ends are shared, inherited cwd/FS base/live
+FPU image, recorded parent for `getppid`, table-full `EAGAIN`,
+capability-exhaustion `EMFILE`, copy-failure `ENOMEM`, no
+partial child published — host-tested at 173/173 workspace
+tests with no QEMU run claimed; see `doc/LINUX-L3-D68-FORK.md`.
+Wait4/zombie retention plus syscall-frame parking remain next;
+clone/vfork stay `ENOSYS`.
 
 
 ## Unified project package
