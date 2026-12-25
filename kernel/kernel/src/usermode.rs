@@ -743,7 +743,9 @@ fn request_input_clients_shutdown_if_only_services_remain() {
     kprintln!("[INPUT-LIFECYCLE] D51 requested client shutdown after all non-input processes were reaped; clients={}; broker remains active until client teardown.", clients);
 }
 
-/// Called only after a process has been detached, terminated and reaped.
+/// Called only after a process has been detached and terminated
+/// (its slot reaped, or retained as a D69 zombie for wait4; either
+/// way its resources and input subscriptions are already gone).
 /// Client records are retired first. If the active broker exits during the
 /// one-shot lifecycle probe, a fresh Ring-3 broker is created and every
 /// remaining client receives a newly delegated READ-only endpoint handle.

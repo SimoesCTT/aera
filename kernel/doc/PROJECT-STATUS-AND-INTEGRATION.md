@@ -259,8 +259,20 @@ PID for `getppid`, and publishes a Ready child returning 0 at
 the SYSCALL return address while the parent returns the child
 PID. Table-full is `EAGAIN` before allocating, capability
 exhaustion `EMFILE` with rollback, copy failure `ENOMEM`; no
-partial child is published. `clone`/`vfork` stay `ENOSYS`, and
-child exit status is lost until wait4/zombie retention. See
-`LINUX-L3-D68-FORK.md`. Next focus: D69 wait4/zombie retention
-plus syscall-frame parking for true blocking pipe/console
+partial child is published. `clone`/`vfork` stay `ENOSYS`. See
+`LINUX-L3-D68-FORK.md`.
+
+D69 (2026-12-25, host-tested source milestone; no QEMU run
+claimed) adds wait4/zombie retention, the fourth terminal/shell
+slice: `exit`/`exit_group` record the masked exit status, a
+child with a live parent is retained as a zombie (resources and
+descriptors already released, slot held, never schedulable)
+until `wait4` reaps it by specific PID or any child, with
+`WNOHANG`, `ECHILD`, pointer validation before reaping
+(`EFAULT` retains the zombie), and a zeroed `rusage`. Orphans
+free immediately and an exiting process frees its zombie
+children (no reparenting yet). Blocking wait is `EAGAIN`, the
+D67 deviation; syscall-frame parking is deferred. See
+`LINUX-L3-D69-WAIT4-ZOMBIE.md`. Next focus: D70 syscall-frame
+parking/wait queues for true blocking pipe, console, and wait4
 semantics.

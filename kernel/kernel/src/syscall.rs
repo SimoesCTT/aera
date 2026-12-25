@@ -671,7 +671,7 @@ extern "C" fn linux_syscall_dispatch(frame: *mut LinuxSyscallFrame) {
             // parent user RSP in the per-CPU record. The child is
             // published Ready and resumes there with RAX 0; this
             // parent returns the child PID. clone/vfork remain
-            // ENOSYS in the default arm.
+            // ENOSYS in the default arm; wait4 is D69 below.
             let registers = crate::process::LinuxForkRegisters {
                 r15: frame.r15,
                 r14: frame.r14,
@@ -691,6 +691,52 @@ extern "C" fn linux_syscall_dispatch(frame: *mut LinuxSyscallFrame) {
                 manager.linux_fork_current(&registers, frame.rcx, frame.r11, user_rsp)
             }) {
                 Ok(Ok(child_pid)) => child_pid as i64,
+                Ok(Err(errno)) => errno,
+                Err(_) => -11, // EAGAIN
+            }
+        }
+        number if number == aera_linux_abi::Syscall::Wait4 as u64 => {
+            // D69 wait4 first slice: reap a zombie child retained
+            // at its exit. Pointers are validated here, before the
+            // manager frees any slot; the manager consults the
+            // validation only when a zombie would be reaped, so a
+            // bad pointer is EFAULT with the zombie retained while
+            // ECHILD/WNOHANG-0/EAGAIN ignore it, as on Linux.
+            // rusage is written zeroed (no per-child accounting
+            // yet). Blocking waits return EAGAIN until syscall
+            // frames can park (D70); see linux_wait4_current.
+            let status_writable = frame.rsi == 0
+                || validate_user_write(frame.rsi, core::mem::size_of::<i32>());
+            let rusage_writable = frame.r10 == 0
+                || validate_user_write(
+                    frame.r10,
+                    core::mem::size_of::<aera_linux_abi::LinuxRusage>(),
+                );
+            match crate::process::with_process_manager(|manager| {
+                manager.linux_wait4_current(
+                    frame.rdi as i64,
+                    frame.rdx,
+                    status_writable,
+                    rusage_writable,
+                )
+            }) {
+                Ok(Ok(Some((child_pid, status)))) => {
+                    if frame.rsi != 0 {
+                        unsafe {
+                            core::ptr::write_unaligned(frame.rsi as *mut i32, status);
+                        }
+                    }
+                    if frame.r10 != 0 {
+                        unsafe {
+                            core::ptr::write_unaligned(
+                                frame.r10 as *mut aera_linux_abi::LinuxRusage,
+                                aera_linux_abi::LinuxRusage::default(),
+                            );
+                        }
+                    }
+                    child_pid as i64
+                }
+                Ok(Ok(None)) => 0, // WNOHANG, child still running
                 Ok(Err(errno)) => errno,
                 Err(_) => -11, // EAGAIN
             }
@@ -898,8 +944,19 @@ extern "C" fn linux_syscall_dispatch(frame: *mut LinuxSyscallFrame) {
                 } // EAGAIN
             }
         }
-        number if number == aera_linux_abi::Syscall::Exit as u64 => {
+        number if number == aera_linux_abi::Syscall::Exit as u64
+            || number == aera_linux_abi::Syscall::ExitGroup as u64 =>
+        {
+            // exit_group is exit here: there are no threads yet, so
+            // the group is the single process (D69). Record the
+            // status before the finalizer redirect so a zombie
+            // retained at teardown carries it; a finalizer exiting
+            // again overwrites it with the final code.
             let exit_code = frame.rdi;
+            if crate::process::record_linux_exit(exit_code).is_err() {
+                frame.rax = (-3i64) as u64; // ESRCH
+                return;
+            }
             match crate::process::claim_linux_lifecycle_exit() {
                 Ok(Some((manifest, finalizer_entry))) => {
                     crate::kprintln!(
@@ -2059,6 +2116,10 @@ pub(crate) fn dispatch(frame: &mut crate::idt::ExceptionFrame) -> *mut crate::id
     // Native AERA exit remains a direct kernel cleanup transition. Linux
     // dynamic-image finalization is handled by linux_syscall_dispatch above.
     if number == SYS_EXIT {
+        // D69: a forked child leaving through the native path is
+        // retained as a zombie like a Linux exit, with arg0 as its
+        // exit code.
+        let _ = crate::process::record_linux_exit(args.arg0);
         match crate::process::exit_target() {
             Ok((stack_top, trampoline)) => {
                 frame.rdi = stack_top;

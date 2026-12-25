@@ -86,12 +86,15 @@ neither frames nor capabilities nor a process slot.
 ## Limits (unchanged boundaries)
 
 - No `clone`/`vfork` (still `ENOSYS`), no threads or TID
-  semantics, and no `set_tid_address` interaction. No
-  `wait4`/`waitid` and no zombie retention: a child exit frees
-  its slot through the existing teardown and the exit status is
-  lost until D69, there is no `SIGCHLD` (no signals at all yet),
-  and a child whose parent exits first keeps reporting the dead
-  parent's PID from `getppid` — no reparenting to init yet.
+  semantics, and no `set_tid_address` interaction.
+  ~~No `wait4`/`waitid` and no zombie retention: a child exit
+  frees its slot through the existing teardown and the exit
+  status is lost until D69~~ — superseded by D69
+  (`LINUX-L3-D69-WAIT4-ZOMBIE.md`): child exits are retained as
+  zombies and `wait4` reaps them. There is still no `SIGCHLD`
+  (no signals at all yet), and a child whose parent exits first
+  keeps reporting the dead parent's PID from `getppid` — no
+  reparenting to init yet.
 - No syscall-frame parking, so the D67 blocking deviation
   stands: a pipe read/write that cannot progress returns
   `EAGAIN` with or without `O_NONBLOCK`, and console reads still
@@ -169,4 +172,5 @@ verify, in one boot, with serial markers:
 - [ ] Filling the 8-process table makes the next `fork` return
       `EAGAIN` with the parent unaffected, and a child exit frees
       a slot so a later fork succeeds again.
-- [ ] `clone`, `vfork`, and `wait4` still return `ENOSYS`.
+- [ ] `clone` and `vfork` still return `ENOSYS`. (`wait4` was
+      implemented by D69; see its checklist.)

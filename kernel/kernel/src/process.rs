@@ -39,6 +39,14 @@ pub enum ProcessState {
     Running,
     Blocked,
     Terminated,
+    /// D69: exited child retained for its parent's `wait4`. The
+    /// address space, descriptors, capabilities, and kernel stack
+    /// are already released; only the PID, parent PID, and encoded
+    /// exit status remain, and the slot is not reusable until the
+    /// parent reaps it (or the parent itself exits). A zombie is
+    /// never schedulable: selection requires Ready, exactly as for
+    /// Terminated.
+    Zombie,
 }
 
 #[repr(C)]
@@ -379,6 +387,16 @@ fn linux_set_shared_offset(
 /// Close every O_CLOEXEC descriptor for execve, returning the capability
 /// handles the caller must release. Non-CLOEXEC entries are preserved
 /// exactly, including offsets.
+/// Close every descriptor in a table at process teardown (D69
+/// naming of the existing teardown step): file, directory, stdio,
+/// and pipe ends all close, so derived pipe open-end counts drop
+/// immediately when a process exits, zombie or not.
+fn linux_teardown_descriptors(
+    table: &mut [Option<LinuxFileDescriptor>; LINUX_FD_CAPACITY],
+) {
+    *table = [None; LINUX_FD_CAPACITY];
+}
+
 fn linux_take_cloexec_capabilities(
     fds: &mut [Option<LinuxFileDescriptor>; LINUX_FD_CAPACITY],
 ) -> [Option<u64>; LINUX_FD_CAPACITY] {
@@ -531,6 +549,154 @@ fn linux_free_process_slot(occupied: &[bool; MAX_PROCESSES]) -> Option<usize> {
     occupied.iter().position(|slot| !slot)
 }
 
+/// One process-table entry as the D69 wait/zombie decisions see it:
+/// identity, recorded parent, state, and the encoded exit status a
+/// zombie retains. The manager snapshots the table into these
+/// records so every decision below is a pure function the host
+/// tests can drive without a live PCB.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LinuxChildRecord {
+    pid: u64,
+    parent_pid: u64,
+    state: ProcessState,
+    exit_status: Option<i32>,
+}
+
+/// A parent can still `wait4` only while it is a live process: a
+/// zombie or terminated parent will never wait, so its children
+/// must not be retained for it (D69; no reparenting to init yet).
+fn linux_parent_can_wait(state: ProcessState) -> bool {
+    matches!(
+        state,
+        ProcessState::Ready | ProcessState::Running | ProcessState::Blocked
+    )
+}
+
+/// Whether an exiting process is retained as a zombie (D69): only
+/// when it has a recorded parent that is still live in the table.
+/// A loader-created process (parent 0), an orphan whose parent is
+/// gone, and a child of a zombie/terminated parent are freed
+/// immediately, exactly as before D69, so no slot can leak waiting
+/// for a `wait4` that can never come.
+fn linux_retain_as_zombie(
+    records: &[Option<LinuxChildRecord>; MAX_PROCESSES],
+    pid: u64,
+    parent_pid: u64,
+) -> bool {
+    if parent_pid == 0 || parent_pid == pid {
+        return false;
+    }
+    records.iter().flatten().any(|record| {
+        record.pid == parent_pid && linux_parent_can_wait(record.state)
+    })
+}
+
+/// Slots holding zombie children of a process that is itself
+/// exiting (D69): the dying parent can never reap them and there
+/// is no reparenting to init yet, so they are freed with it rather
+/// than leaking their slots. Live children are untouched; their
+/// `getppid` keeps reporting the dead parent (existing limit) and
+/// their own exit later frees immediately, because by then the
+/// parent is gone or a zombie.
+fn linux_zombie_child_slots(
+    records: &[Option<LinuxChildRecord>; MAX_PROCESSES],
+    dying_pid: u64,
+) -> [bool; MAX_PROCESSES] {
+    let mut slots = [false; MAX_PROCESSES];
+    for (slot, record) in records.iter().enumerate() {
+        if let Some(record) = record {
+            if record.parent_pid == dying_pid
+                && record.state == ProcessState::Zombie
+            {
+                slots[slot] = true;
+            }
+        }
+    }
+    slots
+}
+
+/// Outcome of a `wait4` that matched at least one child (D69).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LinuxWaitDecision {
+    /// Reap this zombie slot; return its PID and encoded status.
+    Reap { slot: usize, pid: u64, status: i32 },
+    /// A matching child is still running and `WNOHANG` was given:
+    /// return 0, reaping nothing.
+    StillRunning,
+}
+
+/// Decide a `wait4(requested, ..., options)` for `parent_pid`
+/// against a table snapshot (D69). `requested > 0` waits for that
+/// specific child, `requested == -1` for any child; process-group
+/// forms (`0`, `< -1`) are EINVAL because AERA has no process
+/// groups yet. `status_writable`/`rusage_writable` carry the
+/// dispatcher's user-pointer validation (true for a null or
+/// validated pointer): when a zombie would be reaped and either
+/// is false the result is EFAULT and nothing is reaped, while
+/// ECHILD/WNOHANG/EAGAIN outcomes ignore the pointers, as on
+/// Linux. No matching child — none at all, a PID that is not
+/// this parent's child, or one already reaped — is ECHILD. A
+/// matching live child with no zombie is `StillRunning` under
+/// `WNOHANG` and EAGAIN without it: the syscall frame cannot be
+/// parked yet (the D67 deviation, deferred to D70), and a
+/// dispatcher wait would monopolise the BSP so the child could
+/// never run to exit — returning EAGAIN lets the parent retry
+/// after preemption has run the child. A terminated-but-not-zombie
+/// entry is mid-teardown and matches nothing. When several zombies
+/// match, the lowest slot is reaped first, deterministically.
+fn linux_wait4_decision(
+    records: &[Option<LinuxChildRecord>; MAX_PROCESSES],
+    parent_pid: u64,
+    requested: i64,
+    wnohang: bool,
+    status_writable: bool,
+    rusage_writable: bool,
+) -> Result<LinuxWaitDecision, i64> {
+    if requested == 0 || requested < -1 {
+        return Err(-22); // EINVAL: no process groups yet
+    }
+    let mut live_child = false;
+    for (slot, record) in records.iter().enumerate() {
+        let Some(record) = record else {
+            continue;
+        };
+        if record.parent_pid != parent_pid {
+            continue;
+        }
+        if requested > 0 && record.pid != requested as u64 {
+            continue;
+        }
+        match record.state {
+            ProcessState::Zombie => {
+                if !status_writable || !rusage_writable {
+                    return Err(-14); // EFAULT: zombie retained
+                }
+                return Ok(LinuxWaitDecision::Reap {
+                    slot,
+                    pid: record.pid,
+                    // A zombie always carries the status its exit
+                    // recorded; 0 is the defensive default for a
+                    // termination path that recorded none.
+                    status: record.exit_status.unwrap_or(0),
+                });
+            }
+            ProcessState::Ready | ProcessState::Running | ProcessState::Blocked => {
+                live_child = true;
+            }
+            ProcessState::Terminated => {}
+        }
+    }
+    if live_child {
+        if wnohang {
+            Ok(LinuxWaitDecision::StillRunning)
+        } else {
+            Err(-11) // EAGAIN: blocking wait cannot park yet (D70)
+        }
+    } else {
+        Err(-10) // ECHILD
+    }
+}
+
 /// Per-process Linux working directory (D65): an absolute,
 /// normalised path on the persistent root (`/` at process creation,
 /// preserved across execve, as on Linux). Path-based like the
@@ -600,6 +766,12 @@ pub struct ProcessControlBlock {
     linux_fds: [Option<LinuxFileDescriptor>; LINUX_FD_CAPACITY],
     /// D65 per-process working directory; AT_FDCWD resolves here.
     linux_cwd: LinuxCwd,
+    /// D69 encoded wait status recorded by `exit`/`exit_group`
+    /// (code masked to its low byte, `WEXITSTATUS` form), retained
+    /// in the zombie PCB until the parent reaps it. None until an
+    /// exit syscall records one; a fresh fork child and a fresh
+    /// execve image both start with None.
+    linux_exit_status: Option<i32>,
     /// D53 Ring-3 lifecycle finalization is claimed exactly once per image.
     linux_lifecycle_exit: LinuxLifecycleExit,
     address_space: AddressSpace,
@@ -724,6 +896,7 @@ impl ProcessControlBlock {
             linux_fs_base: 0,
             linux_fds,
             linux_cwd: LinuxCwd::root(),
+            linux_exit_status: None,
             linux_lifecycle_exit: LinuxLifecycleExit::EMPTY,
             address_space,
             kernel_stack_slot,
@@ -779,8 +952,12 @@ impl ProcessControlBlock {
             .map_err(|_| "Process teardown could not close owned IPC endpoints")?;
         // Descriptor capabilities are revoked by revoke_owner below; clear
         // the table first so a reused PCB slot can never observe stale
-        // descriptors from the terminated image.
-        self.linux_fds = [None; LINUX_FD_CAPACITY];
+        // descriptors from the terminated image. Clearing the table is
+        // also what closes this process's pipe ends (D67 counts are
+        // derived from the tables), so a zombie retained by D69 holds
+        // no descriptors and pipe EOF/EPIPE are not delayed until the
+        // parent waits.
+        linux_teardown_descriptors(&mut self.linux_fds);
         self.linux_cwd = LinuxCwd::root();
         let revoked = crate::capability::revoke_owner(self.pid);
         if revoked == 0 {
@@ -879,7 +1056,7 @@ impl ProcessManager {
                 pcb_start.saturating_add(core::mem::size_of::<ProcessControlBlock>() as u64);
             let stack_start = process.kernel_stack_base();
             let stack_end = process.kernel_stack_top();
-            if process.pid == 0 || raw_state > ProcessState::Terminated as u8 {
+            if process.pid == 0 || raw_state > ProcessState::Zombie as u8 {
                 crate::kprintln!(
                     "[PCB-TRACE] CORRUPT phase={} slot={} pid={} raw_state={} pcb={:#018x} stack={:#018x}..{:#018x}",
                     phase, slot, process.pid, raw_state, pcb_start, stack_start, stack_end
@@ -1049,6 +1226,9 @@ impl ProcessManager {
         process.linux_fs_base = 0;
         // The working directory survives execve, as on Linux (D65).
         process.linux_lifecycle_exit = lifecycle_exit;
+        // A fresh image has not exited: drop any status an earlier
+        // exit claim recorded before finalizers ran (D69).
+        process.linux_exit_status = None;
         // execve closes O_CLOEXEC descriptors and releases their file
         // capabilities; every other descriptor (including stdio and shared
         // offsets) survives the image replacement.
@@ -2293,6 +2473,155 @@ impl ProcessManager {
         Ok(linux_reported_ppid(process.parent_pid))
     }
 
+    /// Snapshot the table for the pure D69 wait/zombie decisions.
+    fn linux_child_records(
+        &self,
+    ) -> [Option<LinuxChildRecord>; MAX_PROCESSES] {
+        let mut records = [None; MAX_PROCESSES];
+        for (slot, entry) in self.processes.iter().enumerate() {
+            if let Some(process) = entry {
+                records[slot] = Some(LinuxChildRecord {
+                    pid: process.pid,
+                    parent_pid: process.parent_pid,
+                    state: process.state,
+                    exit_status: process.linux_exit_status,
+                });
+            }
+        }
+        records
+    }
+
+    /// Record the current process's exit status (D69), called by
+    /// the `exit`/`exit_group` dispatch (and the native exit path)
+    /// before any finalizer redirect or cleanup trampoline, so the
+    /// zombie retained at teardown carries it. A finalizer that
+    /// exits again with a final code overwrites it, as the last
+    /// exit argument is the one Linux reports; a finalizer fault
+    /// keeps the originally recorded status (no signal statuses
+    /// exist yet).
+    pub(crate) fn linux_record_exit_current(
+        &mut self,
+        exit_code: u64,
+    ) -> Result<(), i64> {
+        let pid = self.current_pid.ok_or(-3i64)?; // ESRCH
+        let process = self.get_mut(pid).ok_or(-3i64)?;
+        process.linux_exit_status =
+            Some(aera_linux_abi::encode_wait_exit_status(exit_code));
+        Ok(())
+    }
+
+    /// Linux `wait4` (D69 first slice): reap a zombie child of the
+    /// current process. `requested > 0` waits for that child,
+    /// `-1` for any child; process-group forms are EINVAL (no
+    /// process groups yet). Only `WNOHANG` is a supported option;
+    /// anything else is EINVAL. `status_writable`/`rusage_writable`
+    /// are the dispatcher's user-pointer validation (true when the
+    /// pointer is null or validated): a bad pointer is EFAULT and
+    /// the zombie is retained, because validation is consulted
+    /// before the slot is freed — but only when a zombie would
+    /// actually be reaped, so ECHILD/WNOHANG-0/EAGAIN outcomes are
+    /// unaffected by a bad pointer, as on Linux. Returns
+    /// `Ok(Some((pid, status)))` on reap (slot freed),
+    /// `Ok(None)` for WNOHANG with a live child (return 0), and
+    /// ECHILD when no matching child exists. A blocking wait with
+    /// only live children is EAGAIN, the D67 documented deviation:
+    /// the syscall frame cannot park yet (D70), and waiting in the
+    /// dispatcher would starve the child of the BSP. No SIGCHLD
+    /// exists yet; parents poll with WNOHANG or retry.
+    pub(crate) fn linux_wait4_current(
+        &mut self,
+        requested: i64,
+        options: u64,
+        status_writable: bool,
+        rusage_writable: bool,
+    ) -> Result<Option<(u64, i32)>, i64> {
+        let wnohang = aera_linux_abi::parse_wait4_options(options)
+            .map_err(|errno| -(errno as i64))?;
+        let parent_pid = self.current_pid.ok_or(-3i64)?; // ESRCH
+        let records = self.linux_child_records();
+        match linux_wait4_decision(
+            &records,
+            parent_pid,
+            requested,
+            wnohang,
+            status_writable,
+            rusage_writable,
+        )? {
+            LinuxWaitDecision::StillRunning => Ok(None),
+            LinuxWaitDecision::Reap { slot, pid, status } => {
+                self.clear_slot(slot);
+                crate::kprintln!(
+                    "[LINUX-ABI] wait4: PID {} reaped zombie child PID {} (status {:#x}).",
+                    parent_pid, pid, status
+                );
+                Ok(Some((pid, status)))
+            }
+        }
+    }
+
+    /// Free one process-table slot and zero its kernel stack
+    /// before reuse. The caller has already established the slot
+    /// is not executing (reap checks the active stack; a zombie's
+    /// stack was released at zombification and its parent runs on
+    /// its own).
+    fn clear_slot(&mut self, slot: usize) {
+        self.processes[slot] = None;
+        reset_process_kernel_stack(slot);
+    }
+
+    /// Finish an exit teardown (D69), called from the exit cleanup
+    /// after `terminate` has destroyed the address space, closed
+    /// every descriptor (pipe ends included), and revoked every
+    /// capability: free this process's zombie children (it can
+    /// never reap them and there is no reparenting yet), then
+    /// retain this process as a zombie when a live parent remains
+    /// to `wait4` it, or free its slot immediately when it has no
+    /// live parent. Returns whether the zombie was retained. The
+    /// retained PCB holds only PID, parent PID, and exit status;
+    /// its kernel stack is zeroed here, at zombification, not at
+    /// reap.
+    fn linux_retain_zombie_or_reap(
+        &mut self,
+        pid: u64,
+    ) -> Result<bool, &'static str> {
+        let records = self.linux_child_records();
+        let zombie_children = linux_zombie_child_slots(&records, pid);
+        for (slot, free) in zombie_children.iter().enumerate() {
+            if *free {
+                if let Some(child) = &self.processes[slot] {
+                    crate::kprintln!(
+                        "[LINUX-ABI] PID {} exiting: freeing unreaped zombie child PID {} (no reparenting yet).",
+                        pid, child.pid
+                    );
+                }
+                self.clear_slot(slot);
+            }
+        }
+        let parent_pid = self
+            .get(pid)
+            .ok_or("Exiting process disappeared before zombie decision")?
+            .parent_pid;
+        if linux_retain_as_zombie(&records, pid, parent_pid) {
+            let slot = self
+                .slot_index(pid)
+                .ok_or("Exiting process has no process-table slot")?;
+            let process = self
+                .get_mut(pid)
+                .ok_or("Exiting process disappeared before zombification")?;
+            process.state = ProcessState::Zombie;
+            reset_process_kernel_stack(slot);
+            crate::kprintln!(
+                "[LINUX-ABI] PID {} exited; retained as zombie for parent PID {} (status {:?}).",
+                pid, parent_pid, process.linux_exit_status
+            );
+            self.audit_table("zombie-retained")?;
+            Ok(true)
+        } else {
+            self.reap(pid)?;
+            Ok(false)
+        }
+    }
+
     /// Linux `fork` (D68 first slice): duplicate the current
     /// process. The child gets a deep-copied address space (no
     /// copy-on-write), an exact descriptor-table copy with fresh
@@ -2324,9 +2653,11 @@ impl ProcessManager {
     /// (as in dup/pipe2; already-granted child capabilities are
     /// revoked), and address-space copy failure ENOMEM (granted
     /// capabilities revoked, partial space destroyed inside
-    /// duplicate_user_half). clone/vfork stay ENOSYS and there is
-    /// no wait4/zombie retention yet: a child exit frees its slot
-    /// through the existing teardown and the status is lost (D69).
+    /// duplicate_user_half). clone/vfork stay ENOSYS. Since D69 a
+    /// child exit is retained as a zombie (status recorded, slot
+    /// held) until this parent reaps it with wait4, so a table
+    /// full of unreaped zombies is the same EAGAIN as a table full
+    /// of live processes.
     pub(crate) fn linux_fork_current(
         &mut self,
         registers: &LinuxForkRegisters,
@@ -2777,7 +3108,10 @@ impl ProcessManager {
 
         let process = self.get_mut(pid).ok_or("Process does not exist")?;
 
-        if process.state == ProcessState::Terminated {
+        if matches!(
+            process.state,
+            ProcessState::Terminated | ProcessState::Zombie
+        ) {
             return Err("Process is already terminated");
         }
 
@@ -2809,11 +3143,10 @@ impl ProcessManager {
             self.processes[slot].as_ref().unwrap() as *const ProcessControlBlock as u64,
             self.count()
         );
-        self.processes[slot] = None;
         // Reaping runs on PROCESS_EXIT_STACK, after the exiting stack is no
-        // longer active. Zero its independent storage before this slot can
-        // be reused by a new process.
-        reset_process_kernel_stack(slot);
+        // longer active. clear_slot zeroes its independent storage before
+        // this slot can be reused by a new process.
+        self.clear_slot(slot);
         crate::kprintln!(
             "[PCB-TRACE] REAP cleared slot={} pid={} count={}",
             slot,
@@ -2847,7 +3180,7 @@ impl ProcessManager {
                 continue;
             };
             let raw_state = Self::raw_state(process);
-            if process.pid == 0 || raw_state > ProcessState::Terminated as u8 {
+            if process.pid == 0 || raw_state > ProcessState::Zombie as u8 {
                 crate::kprintln!(
                     "[PCB-TRACE] SELECT-FAULT path=first-ready slot={} pid={} raw_state={} pcb={:#018x}",
                     slot, process.pid, raw_state, process as *const ProcessControlBlock as u64
@@ -2873,7 +3206,7 @@ impl ProcessManager {
             .filter_map(|(slot, entry)| {
                 let process = entry.as_ref()?;
                 let raw_state = Self::raw_state(process);
-                if process.pid == 0 || raw_state > ProcessState::Terminated as u8 {
+                if process.pid == 0 || raw_state > ProcessState::Zombie as u8 {
                     crate::kprintln!(
                         "[PCB-TRACE] SELECT-FAULT path=has-sleepers slot={} pid={} raw_state={}",
                         slot,
@@ -2897,7 +3230,7 @@ impl ProcessManager {
 
             if let Some(process) = self.processes[slot].as_ref() {
                 let raw_state = Self::raw_state(process);
-                if process.pid == 0 || raw_state > ProcessState::Terminated as u8 {
+                if process.pid == 0 || raw_state > ProcessState::Zombie as u8 {
                     crate::kprintln!(
                         "[PCB-TRACE] SELECT-FAULT path=next-ready slot={} pid={} raw_state={} pcb={:#018x}",
                         slot, process.pid, raw_state, process as *const ProcessControlBlock as u64
@@ -4228,6 +4561,13 @@ pub(crate) fn claim_linux_lifecycle_exit(
     with_process_manager(|manager| manager.claim_linux_lifecycle_exit_current())?
 }
 
+/// Record the current process's exit status for D69 zombie
+/// retention; see `linux_record_exit_current`.
+pub(crate) fn record_linux_exit(exit_code: u64) -> Result<(), i64> {
+    with_process_manager(|manager| manager.linux_record_exit_current(exit_code))
+        .map_err(|_| -3i64)?
+}
+
 /// True only while a dynamic image is executing its one-shot Ring-3 finalizer.
 pub(crate) fn linux_lifecycle_finalizer_active() -> bool {
     with_process_manager(|manager| {
@@ -4367,7 +4707,7 @@ pub extern "C" fn aera_process_exit_cleanup() -> ! {
     );
 
     let result = with_process_manager(
-        |manager| -> Result<(u64, Option<*mut ExceptionFrame>), &'static str> {
+        |manager| -> Result<(u64, Option<*mut ExceptionFrame>, bool), &'static str> {
             let pid = manager
                 .current_pid()
                 .ok_or("No current process during exit")?;
@@ -4420,7 +4760,12 @@ pub extern "C" fn aera_process_exit_cleanup() -> ! {
 
             manager.detach_current(pid)?;
             manager.terminate(pid)?;
-            manager.reap(pid)?;
+            // D69: teardown above already released the address
+            // space, descriptors (pipe ends included), and
+            // capabilities. Retain the PCB as a zombie when a live
+            // parent remains to wait4 it; free the slot (and any
+            // zombie children of the exiting process) otherwise.
+            let retained_zombie = manager.linux_retain_zombie_or_reap(pid)?;
 
             let Some(next_pid) = manager.next_ready_after_slot(current_slot) else {
                 if manager.has_armed_sleepers() {
@@ -4431,9 +4776,9 @@ pub extern "C" fn aera_process_exit_cleanup() -> ! {
                     }
                     crate::cpu::validate_execution_context(0, 0, idle_stack_top())?;
                     crate::cpu::record_idle_entry();
-                    return Ok((pid, Some(build_idle_frame())));
+                    return Ok((pid, Some(build_idle_frame()), retained_zombie));
                 }
-                return Ok((pid, None));
+                return Ok((pid, None, retained_zombie));
             };
 
             manager.mark_running(next_pid)?;
@@ -4458,12 +4803,12 @@ pub extern "C" fn aera_process_exit_cleanup() -> ! {
                 build_interrupt_frame(next)
             };
 
-            Ok((pid, Some(next_frame)))
+            Ok((pid, Some(next_frame), retained_zombie))
         },
     );
 
     match result {
-        Ok(Ok((pid, Some(next_frame)))) => {
+        Ok(Ok((pid, Some(next_frame), retained_zombie))) => {
             crate::usermode::on_process_reaped(pid);
             let (next_pid, next_kernel_stack) = with_process_manager(|manager| {
                 let next_pid = manager.current_pid();
@@ -4486,10 +4831,17 @@ pub extern "C" fn aera_process_exit_cleanup() -> ! {
                 next.rflags,
                 next_kernel_stack
             );
-            crate::kprintln!(
-                "[PROCESS] PID {} exited and was reaped; scheduling next runnable context.",
-                pid
-            );
+            if retained_zombie {
+                crate::kprintln!(
+                    "[PROCESS] PID {} exited and is retained as a zombie for wait4; scheduling next runnable context.",
+                    pid
+                );
+            } else {
+                crate::kprintln!(
+                    "[PROCESS] PID {} exited and was reaped; scheduling next runnable context.",
+                    pid
+                );
+            }
 
             if let Err(error) = crate::fpu::select_restore_for_frame(next_frame) {
                 crate::kprintln!(
@@ -4506,7 +4858,7 @@ pub extern "C" fn aera_process_exit_cleanup() -> ! {
                 aera_resume_frame(next_frame);
             }
         }
-        Ok(Ok((pid, None))) => {
+        Ok(Ok((pid, None, retained_zombie))) => {
             crate::usermode::on_process_reaped(pid);
             let summary = crate::syscall::test_summary();
             let graphics_summary = crate::syscall::graphics_summary();
@@ -4526,10 +4878,17 @@ pub extern "C" fn aera_process_exit_cleanup() -> ! {
             let process_table_drained =
                 remaining_processes == 0 && current_process.is_none() && !has_ready_process;
 
-            crate::kprintln!(
-                "[PROCESS] PASS: PID {} address space destroyed and PCB reaped.",
-                pid
-            );
+            if retained_zombie {
+                crate::kprintln!(
+                    "[PROCESS] PID {} address space destroyed; PCB retained as a zombie for wait4.",
+                    pid
+                );
+            } else {
+                crate::kprintln!(
+                    "[PROCESS] PASS: PID {} address space destroyed and PCB reaped.",
+                    pid
+                );
+            }
             crate::kprintln!(
                 "[SCHED-D51] Drain snapshot: process_slots={}, current_pid={:?}, ready_process={}, broker_pid={}, registered_clients={}, broker_restarts={}, shutdown_requested={}",
                 remaining_processes,
@@ -5205,5 +5564,299 @@ mod d68_fork_tests {
         // Full table is the EAGAIN condition, decided up front.
         occupied = [true; MAX_PROCESSES];
         assert_eq!(linux_free_process_slot(&occupied), None);
+    }
+}
+
+#[cfg(test)]
+mod d69_wait4_zombie_tests {
+    use super::{
+        linux_free_process_slot, linux_parent_can_wait, linux_pipe_counts_in_table,
+        linux_pipe_descriptor, linux_retain_as_zombie, linux_teardown_descriptors,
+        linux_wait4_decision, linux_zombie_child_slots, LinuxChildRecord, LinuxFdKind,
+        LinuxWaitDecision, ProcessState, LINUX_FD_CAPACITY, MAX_PROCESSES,
+    };
+
+    fn record(
+        pid: u64,
+        parent_pid: u64,
+        state: ProcessState,
+        exit_code: Option<u64>,
+    ) -> Option<LinuxChildRecord> {
+        Some(LinuxChildRecord {
+            pid,
+            parent_pid,
+            state,
+            exit_status: exit_code.map(aera_linux_abi::encode_wait_exit_status),
+        })
+    }
+
+    fn table(
+        entries: &[(usize, Option<LinuxChildRecord>)],
+    ) -> [Option<LinuxChildRecord>; MAX_PROCESSES] {
+        let mut records = [None; MAX_PROCESSES];
+        for (slot, entry) in entries {
+            records[*slot] = *entry;
+        }
+        records
+    }
+
+    // Parent PID 10 in slot 0 throughout, unless stated otherwise.
+    fn parent() -> Option<LinuxChildRecord> {
+        record(10, 0, ProcessState::Running, None)
+    }
+
+    #[test]
+    fn zombie_retained_only_for_live_recorded_parent() {
+        // Live parent in any schedulable/blocked state: retain.
+        for state in [
+            ProcessState::Ready,
+            ProcessState::Running,
+            ProcessState::Blocked,
+        ] {
+            let records = table(&[(0, record(10, 0, state, None))]);
+            assert!(linux_parent_can_wait(state));
+            assert!(linux_retain_as_zombie(&records, 11, 10), "{state:?}");
+        }
+        // Loader-created process (no recorded parent): free at once.
+        let records = table(&[(0, parent())]);
+        assert!(!linux_retain_as_zombie(&records, 10, 0));
+        // Orphan: parent already gone from the table.
+        assert!(!linux_retain_as_zombie(&records, 11, 99));
+        // Parent itself a zombie or mid-teardown: it will never
+        // wait, so the child frees immediately instead of leaking.
+        for state in [ProcessState::Zombie, ProcessState::Terminated] {
+            let records = table(&[(0, record(10, 0, state, Some(0)))]);
+            assert!(!linux_parent_can_wait(state));
+            assert!(!linux_retain_as_zombie(&records, 11, 10), "{state:?}");
+        }
+        // A process is never its own parent for retention.
+        assert!(!linux_retain_as_zombie(&records, 10, 10));
+    }
+
+    #[test]
+    fn wait4_reaps_zombie_with_masked_status_and_frees_slot() {
+        // Child exited with 0x1ab: WEXITSTATUS is the low byte.
+        let mut records = table(&[
+            (0, parent()),
+            (1, record(11, 10, ProcessState::Zombie, Some(0x1ab))),
+        ]);
+        let decision =
+            linux_wait4_decision(&records, 10, -1, false, true, true).unwrap();
+        assert_eq!(
+            decision,
+            LinuxWaitDecision::Reap {
+                slot: 1,
+                pid: 11,
+                status: 0xab << 8,
+            }
+        );
+        // The manager clears the reaped slot: it becomes reusable
+        // and a second wait is ECHILD (already reaped).
+        records[1] = None;
+        assert_eq!(
+            linux_wait4_decision(&records, 10, -1, false, true, true),
+            Err(-10) // ECHILD
+        );
+        assert_eq!(
+            linux_wait4_decision(&records, 10, 11, true, true, true),
+            Err(-10)
+        );
+    }
+
+    #[test]
+    fn wait4_specific_pid_vs_any_child() {
+        let records = table(&[
+            (0, parent()),
+            (1, record(11, 10, ProcessState::Zombie, Some(1))),
+            (2, record(12, 10, ProcessState::Zombie, Some(2))),
+            (3, record(13, 10, ProcessState::Ready, None)),
+        ]);
+        // Any-child reaps the lowest zombie slot deterministically.
+        assert_eq!(
+            linux_wait4_decision(&records, 10, -1, false, true, true),
+            Ok(LinuxWaitDecision::Reap {
+                slot: 1,
+                pid: 11,
+                status: 1 << 8,
+            })
+        );
+        // Specific PID reaps that zombie, not the earlier one.
+        assert_eq!(
+            linux_wait4_decision(&records, 10, 12, false, true, true),
+            Ok(LinuxWaitDecision::Reap {
+                slot: 2,
+                pid: 12,
+                status: 2 << 8,
+            })
+        );
+        // Specific live child does not reap a sibling zombie.
+        assert_eq!(
+            linux_wait4_decision(&records, 10, 13, true, true, true),
+            Ok(LinuxWaitDecision::StillRunning)
+        );
+        assert_eq!(
+            linux_wait4_decision(&records, 10, 13, false, true, true),
+            Err(-11) // EAGAIN
+        );
+    }
+
+    #[test]
+    fn wait4_live_child_wnohang_zero_blocking_eagain() {
+        let records = table(&[
+            (0, parent()),
+            (1, record(11, 10, ProcessState::Blocked, None)),
+        ]);
+        // WNOHANG: return 0, reap nothing.
+        assert_eq!(
+            linux_wait4_decision(&records, 10, -1, true, true, true),
+            Ok(LinuxWaitDecision::StillRunning)
+        );
+        // Blocking: EAGAIN deviation until frames can park (D70),
+        // so the parent retries after the child has run.
+        assert_eq!(
+            linux_wait4_decision(&records, 10, -1, false, true, true),
+            Err(-11)
+        );
+        assert_eq!(
+            linux_wait4_decision(&records, 10, 11, false, true, true),
+            Err(-11)
+        );
+    }
+
+    #[test]
+    fn wait4_echild_and_process_group_einval() {
+        // No children at all.
+        let records = table(&[(0, parent())]);
+        assert_eq!(
+            linux_wait4_decision(&records, 10, -1, false, true, true),
+            Err(-10) // ECHILD
+        );
+        assert_eq!(
+            linux_wait4_decision(&records, 10, -1, true, true, true),
+            Err(-10)
+        );
+        // A PID that exists but is not this parent's child, and a
+        // zombie belonging to another parent, are both ECHILD.
+        let records = table(&[
+            (0, parent()),
+            (1, record(11, 99, ProcessState::Zombie, Some(3))),
+            (2, record(12, 0, ProcessState::Ready, None)),
+        ]);
+        assert_eq!(
+            linux_wait4_decision(&records, 10, 11, false, true, true),
+            Err(-10)
+        );
+        assert_eq!(
+            linux_wait4_decision(&records, 10, -1, false, true, true),
+            Err(-10)
+        );
+        // Mid-teardown (Terminated, not yet zombie) matches nothing.
+        let records = table(&[
+            (0, parent()),
+            (1, record(11, 10, ProcessState::Terminated, Some(0))),
+        ]);
+        assert_eq!(
+            linux_wait4_decision(&records, 10, -1, true, true, true),
+            Err(-10)
+        );
+        // Process-group forms are EINVAL: no process groups yet.
+        for requested in [0i64, -2, -100] {
+            assert_eq!(
+                linux_wait4_decision(&records, 10, requested, false, true, true),
+                Err(-22),
+                "{requested}"
+            );
+        }
+    }
+
+    #[test]
+    fn wait4_bad_pointer_efault_retains_zombie() {
+        let records = table(&[
+            (0, parent()),
+            (1, record(11, 10, ProcessState::Zombie, Some(7))),
+        ]);
+        // Bad status or rusage pointer: EFAULT, and the decision
+        // reaps nothing, so the zombie stays for a corrected call.
+        assert_eq!(
+            linux_wait4_decision(&records, 10, -1, false, false, true),
+            Err(-14) // EFAULT
+        );
+        assert_eq!(
+            linux_wait4_decision(&records, 10, -1, false, true, false),
+            Err(-14)
+        );
+        assert_eq!(
+            linux_wait4_decision(&records, 10, -1, false, true, true),
+            Ok(LinuxWaitDecision::Reap {
+                slot: 1,
+                pid: 11,
+                status: 7 << 8,
+            })
+        );
+        // A bad pointer does not mask ECHILD or WNOHANG-0 when no
+        // zombie would be reaped, as on Linux.
+        let live = table(&[
+            (0, parent()),
+            (1, record(11, 10, ProcessState::Ready, None)),
+        ]);
+        assert_eq!(
+            linux_wait4_decision(&live, 10, -1, true, false, false),
+            Ok(LinuxWaitDecision::StillRunning)
+        );
+        let none = table(&[(0, parent())]);
+        assert_eq!(
+            linux_wait4_decision(&none, 10, -1, false, false, false),
+            Err(-10)
+        );
+    }
+
+    #[test]
+    fn parent_exit_frees_zombie_children_not_live_ones() {
+        let records = table(&[
+            (0, parent()),
+            (1, record(11, 10, ProcessState::Zombie, Some(1))),
+            (2, record(12, 10, ProcessState::Ready, None)),
+            (3, record(13, 10, ProcessState::Zombie, Some(2))),
+            // Grandchild zombie and another parent's zombie stay.
+            (4, record(14, 11, ProcessState::Zombie, Some(3))),
+            (5, record(15, 99, ProcessState::Zombie, Some(4))),
+        ]);
+        let free = linux_zombie_child_slots(&records, 10);
+        assert_eq!(&free[..6], &[false, true, false, true, false, false]);
+        assert!(free[6..].iter().all(|slot| !slot));
+        // No zombie children: nothing freed.
+        let records = table(&[(0, parent())]);
+        assert_eq!(linux_zombie_child_slots(&records, 10), [false; MAX_PROCESSES]);
+    }
+
+    #[test]
+    fn zombie_holds_slot_and_is_never_schedulable() {
+        // A zombie is not Ready, so mark_running/first_ready (which
+        // require Ready) can never select it.
+        assert_ne!(ProcessState::Zombie, ProcessState::Ready);
+        assert_ne!(ProcessState::Zombie, ProcessState::Running);
+        // Its slot stays occupied: a full table of zombies is the
+        // fork EAGAIN condition until the parent reaps.
+        let mut occupied = [true; MAX_PROCESSES];
+        assert_eq!(linux_free_process_slot(&occupied), None);
+        occupied[3] = false; // one zombie reaped
+        assert_eq!(linux_free_process_slot(&occupied), Some(3));
+    }
+
+    #[test]
+    fn zombification_closes_pipe_ends_for_eof() {
+        // Child holds the only pipe write end; parent the read end.
+        let flags = aera_linux_abi::Pipe2Flags::default();
+        let mut child_fds = [None; LINUX_FD_CAPACITY];
+        child_fds[4] = Some(linux_pipe_descriptor(LinuxFdKind::PipeWrite, 9, 31, flags));
+        let mut parent_fds = [None; LINUX_FD_CAPACITY];
+        parent_fds[3] = Some(linux_pipe_descriptor(LinuxFdKind::PipeRead, 9, 30, flags));
+        assert_eq!(linux_pipe_counts_in_table(&child_fds, 9), (0, 1));
+        // Teardown (which precedes zombification) closes every
+        // descriptor, so EOF is not delayed until the parent waits.
+        linux_teardown_descriptors(&mut child_fds);
+        assert!(child_fds.iter().all(Option::is_none));
+        assert_eq!(linux_pipe_counts_in_table(&child_fds, 9), (0, 0));
+        assert_eq!(linux_pipe_counts_in_table(&parent_fds, 9), (1, 0));
     }
 }

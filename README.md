@@ -20,12 +20,13 @@ If you need a finished desktop to install and use today, AERA is **not for
 you yet** — see the honest maturity note below. Come back when the
 terminal/shell/userspace work lands, or stay and help build it.
 
-> **Honest maturity (D68, 2026-12-24):** bootable research software, **not
+> **Honest maturity (D69, 2026-12-25):** bootable research software, **not
 > a finished desktop OS and not physical-PC certified**. The kernel boots
 > via **Limine** (UEFI) in QEMU; **FerriFirm**, the companion Rust firmware,
-> does not yet hand off to the kernel. D57–D68 (process file handles, FAT32
+> does not yet hand off to the kernel. D57–D69 (process file handles, FAT32
 > growth, create/truncate, unlink, rename, mkdir/rmdir, directory
-> rename, long-name creation, per-process cwd, console stdin, pipes, fork) are
+> rename, long-name creation, per-process cwd, console stdin, pipes, fork,
+> wait4/zombie retention) are
 > host-tested
 > with no QEMU run claimed for those increments. See
 > `kernel/doc/PROJECT-STATUS-AND-INTEGRATION.md` for the verified state and
@@ -37,11 +38,11 @@ Tests are the receipt. Current recorded state:
 
 | Check | Result | Scope |
 |---|---|---|
-| Kernel workspace host tests | **173/173** | D68 fork increment, 2026-12-24 |
+| Kernel workspace host tests | **185/185** | D69 wait4/zombie increment, 2026-12-25 |
 | Galvin host tests | **3/3** | Package format / installer |
 | FerriFirm host subcrates | **51/51** | Firmware SEC/PEI/DXE components |
 | D56 consolidation verifier | **PASS** | Single-tree integrity |
-| QEMU guest runtime | D55 accepted (98/98 at that scope) | **No QEMU run claimed for D57–D68** |
+| QEMU guest runtime | D55 accepted (98/98 at that scope) | **No QEMU run claimed for D57–D69** |
 
 Reproduce the host side yourself — see [Build & verify](#build--verify)
 below. A passing host test is not QEMU acceptance, and QEMU acceptance is
@@ -124,12 +125,14 @@ console stdin (canonical line discipline on fd 0 from the
 keyboard queue, with echo, Ctrl-C/D/U/W editing, and
 blocking/`O_NONBLOCK` reads), D67 pipes (`pipe2` with a
 bounded in-kernel buffer, descriptor-integrated ends,
-EOF/`EPIPE`, and `PIPE_BUF` atomicity), and D68 fork
+EOF/`EPIPE`, and `PIPE_BUF` atomicity), D68 fork
 (deep-copied address space, shared descriptors/offsets/pipe
-ends, `getppid`),
-all host-tested (173/173 kernel workspace tests) with no QEMU run
-claimed. The next implementation focus is wait4/zombie
-retention plus syscall-frame parking for true blocking I/O. See
+ends, `getppid`), and D69 wait4/zombie retention (exit status
+retained until the parent reaps, `WNOHANG`/`ECHILD`, blocking
+wait `EAGAIN` until frames can park),
+all host-tested (185/185 kernel workspace tests) with no QEMU run
+claimed. The next implementation focus is syscall-frame parking
+for true blocking I/O. See
 [`kernel/doc/CONSOLIDATED-ROADMAP.md`](kernel/doc/CONSOLIDATED-ROADMAP.md).
 
 ## More from SimoesCTT

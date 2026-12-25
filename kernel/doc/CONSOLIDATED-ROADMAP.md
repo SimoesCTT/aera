@@ -555,6 +555,38 @@ and D51 drain/idle/IRQ regressions.
   `LINUX-L3-D68-FORK.md`); bare-metal release build passed
   (nightly-2026-11-21, x86_64-unknown-none), ISO/QEMU not run in
   the D68 environment.
-- [ ] Next: D69 wait4/zombie retention plus syscall-frame
-  parking for true blocking pipe/console semantics; clone/vfork
-  and signals after that.
+- [x] Next: wait4/zombie retention — done as D69 below
+  (syscall-frame parking deferred to D70). Clone/vfork and
+  signals after that.
+
+### D69 — wait4 and zombie retention (2026-12-25)
+
+- [x] `exit`/`exit_group` (231, as exit; no threads yet) record
+  the masked exit status before any finalizer redirect; at
+  teardown (address space, descriptors including pipe ends, and
+  capabilities already released) a child with a live recorded
+  parent is retained as a zombie (`ProcessState::Zombie`, PID/
+  parent/status only, kernel stack zeroed, never schedulable,
+  slot held against fork), while loader-created, orphan, and
+  zombie-parent children free immediately and an exiting
+  process frees its zombie children (no reparenting yet).
+  `wait4` (61) reaps by specific PID or any child (lowest
+  zombie slot), writes the `WEXITSTATUS` status and a zeroed
+  144-byte `rusage`, validates both pointers before freeing
+  (bad pointer `EFAULT`, zombie retained), supports `WNOHANG`
+  only (other options `EINVAL`), process-group forms `EINVAL`,
+  no matching child `ECHILD`. Blocking wait with only live
+  children is `EAGAIN` — the D67 deviation; syscall-frame
+  parking is deferred to D70. No `SIGCHLD` yet.
+- [x] Host verification: 185/185 kernel workspace tests
+  including twelve new wait/zombie tests (option/status/rusage
+  contracts in linux-abi; retention, reap, selection, ECHILD/
+  EINVAL/EFAULT, parent-exit freeing, slot holding, pipe-EOF
+  teardown in the kernel).
+- [ ] QEMU guest acceptance for D69 (checklist in
+  `LINUX-L3-D69-WAIT4-ZOMBIE.md`); bare-metal release build
+  passed (nightly-2026-11-21, x86_64-unknown-none), ISO/QEMU not
+  run in the D69 environment.
+- [ ] Next: D70 syscall-frame parking/wait queues for true
+  blocking pipe, console, and wait4 semantics; clone/vfork,
+  signals, and a shell after that.

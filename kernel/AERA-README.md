@@ -762,8 +762,15 @@ FPU image, recorded parent for `getppid`, table-full `EAGAIN`,
 capability-exhaustion `EMFILE`, copy-failure `ENOMEM`, no
 partial child published — host-tested at 173/173 workspace
 tests with no QEMU run claimed; see `doc/LINUX-L3-D68-FORK.md`.
-Wait4/zombie retention plus syscall-frame parking remain next;
-clone/vfork stay `ENOSYS`.
+D69 (2026-12-25) adds wait4/zombie retention — exit status
+recorded at `exit`/`exit_group`, zombie children retained
+(resources/descriptors already released, slot held) until the
+parent reaps them, `WNOHANG`/`ECHILD`/`EFAULT`-retains-zombie,
+orphans freed immediately, blocking wait `EAGAIN` until
+syscall-frame parking — host-tested at 185/185 workspace tests
+with no QEMU run claimed; see `doc/LINUX-L3-D69-WAIT4-ZOMBIE.md`.
+Syscall-frame parking remains next (D70); clone/vfork stay
+`ENOSYS`.
 
 
 ## Unified project package

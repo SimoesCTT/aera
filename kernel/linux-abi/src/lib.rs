@@ -33,6 +33,9 @@ pub const LINUX_O_SYNC: u64 = 0o4010000;
 pub const LINUX_O_PATH: u64 = 0o10000000;
 
 /// Errno values (positive) used by the pure helpers in this crate.
+pub const LINUX_ECHILD: u64 = 10;
+pub const LINUX_EAGAIN: u64 = 11;
+pub const LINUX_EFAULT: u64 = 14;
 pub const LINUX_EINVAL: u64 = 22;
 pub const LINUX_ERANGE: u64 = 34;
 pub const LINUX_ENAMETOOLONG: u64 = 36;
@@ -291,6 +294,72 @@ pub const fn parse_pipe2_flags(flags: u64) -> Result<Pipe2Flags, u64> {
         cloexec: flags & LINUX_O_CLOEXEC != 0,
         nonblock: flags & LINUX_O_NONBLOCK != 0,
     })
+}
+
+/// `wait4` option flags (D69). Only `WNOHANG` is implemented;
+/// `WUNTRACED`/`WCONTINUED` are named so the kernel can reject them
+/// explicitly with EINVAL instead of silently ignoring a request it
+/// cannot honour (there are no stopped/continued states yet: no
+/// signals, no job control).
+pub const LINUX_WNOHANG: u64 = 1;
+pub const LINUX_WUNTRACED: u64 = 2;
+pub const LINUX_WCONTINUED: u64 = 8;
+
+/// Parse `wait4` options. Returns whether `WNOHANG` was requested.
+/// Every other bit — including `WUNTRACED`, `WCONTINUED`, and the
+/// internal `__WALL`/`__WCLONE` bits — is EINVAL.
+pub const fn parse_wait4_options(options: u64) -> Result<bool, u64> {
+    if options & !LINUX_WNOHANG != 0 {
+        return Err(LINUX_EINVAL);
+    }
+    Ok(options & LINUX_WNOHANG != 0)
+}
+
+/// Encode a normal-exit wait status (D69): `WIFEXITED(status)` is
+/// true and `WEXITSTATUS(status)` is the low byte of the exit code,
+/// exactly as Linux masks the `exit`/`exit_group` argument.
+pub const fn encode_wait_exit_status(exit_code: u64) -> i32 {
+    ((exit_code & 0xff) << 8) as i32
+}
+
+/// `WIFEXITED`: the child terminated normally (low seven bits zero).
+/// Signal statuses do not exist yet, so every status AERA reports
+/// satisfies this; the predicate is the Linux one regardless.
+pub const fn wait_exited(status: i32) -> bool {
+    status & 0x7f == 0
+}
+
+/// `WEXITSTATUS`: the exit code byte of a normal-exit status.
+pub const fn wait_exit_code(status: i32) -> u64 {
+    ((status >> 8) & 0xff) as u64
+}
+
+/// Linux x86-64 `struct rusage` layout (144 bytes), written by
+/// `wait4` when the caller passes a non-null rusage pointer. AERA
+/// does not yet account per-child resource usage, so the kernel
+/// writes the zeroed structure; the layout is exact so callers can
+/// read every field safely.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LinuxRusage {
+    pub ru_utime_sec: i64,
+    pub ru_utime_usec: i64,
+    pub ru_stime_sec: i64,
+    pub ru_stime_usec: i64,
+    pub ru_maxrss: i64,
+    pub ru_ixrss: i64,
+    pub ru_idrss: i64,
+    pub ru_isrss: i64,
+    pub ru_minflt: i64,
+    pub ru_majflt: i64,
+    pub ru_nswap: i64,
+    pub ru_inblock: i64,
+    pub ru_oublock: i64,
+    pub ru_msgsnd: i64,
+    pub ru_msgrcv: i64,
+    pub ru_nsignals: i64,
+    pub ru_nvcsw: i64,
+    pub ru_nivcsw: i64,
 }
 
 /// Join a directory-descriptor base path with a relative path into `out`.
@@ -584,8 +653,9 @@ mod tests {
         assert_eq!(Syscall::Getcwd as u64, 79);
         assert_eq!(Syscall::Chdir as u64, 80);
         assert_eq!(Syscall::Fchdir as u64, 81);
-        // D68 fork first slice: fork/getpid/getppid; clone, vfork
-        // and wait4 numbers exist but stay ENOSYS until D69+.
+        // D68 fork first slice: fork/getpid/getppid; clone and
+        // vfork numbers exist but stay ENOSYS. D69 implements
+        // wait4 (zombie retention) on the number asserted here.
         assert_eq!(Syscall::Getpid as u64, 39);
         assert_eq!(Syscall::Fork as u64, 57);
         assert_eq!(Syscall::Vfork as u64, 58);
@@ -790,6 +860,59 @@ mod tests {
         ] {
             assert_eq!(parse_pipe2_flags(flags), Err(LINUX_EINVAL), "{flags:#x}");
         }
+    }
+
+    #[test]
+    fn d69_wait4_option_contract() {
+        assert_eq!(LINUX_WNOHANG, 1);
+        assert_eq!(LINUX_WUNTRACED, 2);
+        assert_eq!(LINUX_WCONTINUED, 8);
+        assert_eq!(LINUX_ECHILD, 10);
+        assert_eq!(LINUX_EAGAIN, 11);
+        assert_eq!(LINUX_EFAULT, 14);
+        assert_eq!(parse_wait4_options(0), Ok(false));
+        assert_eq!(parse_wait4_options(LINUX_WNOHANG), Ok(true));
+        // Stopped/continued reporting and unknown bits are rejected,
+        // never silently ignored.
+        for options in [
+            LINUX_WUNTRACED,
+            LINUX_WCONTINUED,
+            LINUX_WNOHANG | LINUX_WUNTRACED,
+            0x4000_0000, // __WALL
+            1 << 40,
+        ] {
+            assert_eq!(parse_wait4_options(options), Err(LINUX_EINVAL), "{options:#x}");
+        }
+    }
+
+    #[test]
+    fn d69_wait_status_encoding_masks_exit_code() {
+        // WEXITSTATUS is the low byte of the exit argument.
+        assert_eq!(encode_wait_exit_status(0), 0);
+        assert_eq!(encode_wait_exit_status(1), 0x100);
+        assert_eq!(encode_wait_exit_status(42), 42 << 8);
+        assert_eq!(encode_wait_exit_status(255), 255 << 8);
+        assert_eq!(encode_wait_exit_status(256), 0);
+        assert_eq!(encode_wait_exit_status(0x1ab), 0xab << 8);
+        assert_eq!(encode_wait_exit_status(u64::MAX), 255 << 8);
+        for code in [0u64, 1, 42, 127, 255, 256, 511] {
+            let status = encode_wait_exit_status(code);
+            assert!(wait_exited(status), "{code}");
+            assert_eq!(wait_exit_code(status), code & 0xff, "{code}");
+        }
+        // A signal-style status (low bits nonzero) is not WIFEXITED.
+        assert!(!wait_exited(9)); // killed by SIGKILL encoding
+        assert!(!wait_exited(0x7f)); // stopped encoding
+    }
+
+    #[test]
+    fn d69_rusage_layout_matches_x86_64_abi() {
+        assert_eq!(core::mem::size_of::<LinuxRusage>(), 144);
+        assert_eq!(core::mem::offset_of!(LinuxRusage, ru_utime_sec), 0);
+        assert_eq!(core::mem::offset_of!(LinuxRusage, ru_stime_sec), 16);
+        assert_eq!(core::mem::offset_of!(LinuxRusage, ru_maxrss), 32);
+        assert_eq!(core::mem::offset_of!(LinuxRusage, ru_nivcsw), 136);
+        assert_eq!(LinuxRusage::default().ru_maxrss, 0);
     }
 
     #[test]

@@ -938,6 +938,8 @@ fn exception_dispatch_inner(
     // failed finalization, not a reason to halt the entire kernel. The process
     // manager guard was claimed before entering Ring 3, so redirect directly
     // to the existing process-exit trampoline; it cannot re-enter callbacks.
+    // D69: the exit status recorded by the original exit syscall is
+    // retained for the parent's wait4; no signal status exists yet.
     if frame.cs & 0x03 == 3
         && !matches!(frame.vector, 2 | 8 | 18)
         && crate::process::linux_lifecycle_finalizer_active()

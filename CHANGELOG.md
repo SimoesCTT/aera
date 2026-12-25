@@ -14,6 +14,23 @@
 
 ### Added
 
+- D69 wait4 and zombie retention: `exit`/`exit_group` (231, as
+  exit; no threads yet) record the masked exit status before any
+  finalizer redirect, and a child with a live recorded parent is
+  retained as a zombie at teardown — address space, descriptors
+  (pipe ends included, so EOF is not delayed), capabilities, and
+  kernel stack already released, slot held against fork, never
+  schedulable — until `wait4` (61) reaps it by specific PID or
+  any child, writing the `WEXITSTATUS` status and a zeroed
+  144-byte `rusage`. Only `WNOHANG` is supported (other options
+  and process-group PIDs are `EINVAL`), no matching child is
+  `ECHILD`, a bad status/rusage pointer is `EFAULT` with the
+  zombie retained, orphans free immediately, and an exiting
+  process frees its zombie children (no reparenting yet).
+  Blocking wait with only live children returns `EAGAIN`, the
+  D67 deviation; syscall-frame parking is deferred to D70.
+  Host-tested (kernel workspace 185/185); no QEMU run claimed.
+  See `kernel/doc/LINUX-L3-D69-WAIT4-ZOMBIE.md`.
 - D68 fork first slice: `fork` (syscall 57) duplicates the
   current Linux process with a deep-copied address space (no
   copy-on-write; leaf flags replicated exactly, including
