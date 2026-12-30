@@ -30,6 +30,10 @@ struct ParsedElf {
     entry: u64,
     phoff: usize,
     phnum: usize,
+    /// In-memory address of the program-header table when a PT_LOAD
+    /// segment covers it in the file (the usual layout), for
+    /// AT_PHDR; zero when it is not covered and AT_PHDR is omitted.
+    phdr_address: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -212,6 +216,7 @@ fn parse(image: &[u8]) -> Result<ParsedElf, &'static str> {
 
     let mut load_count = 0usize;
     let mut entry_is_executable = false;
+    let mut phdr_address = 0u64;
 
     for i in 0..phnum {
         let ph = read_phdr(image, phoff, i)?;
@@ -246,6 +251,12 @@ fn parse(image: &[u8]) -> Result<ParsedElf, &'static str> {
             entry_is_executable = true;
         }
 
+        if ph.offset <= phoff as u64
+            && phoff as u64 + phnum as u64 * PHDR_SIZE as u64 <= ph.offset + ph.filesz
+        {
+            phdr_address = ph.vaddr + (phoff as u64 - ph.offset);
+        }
+
         load_count += 1;
     }
 
@@ -257,6 +268,7 @@ fn parse(image: &[u8]) -> Result<ParsedElf, &'static str> {
         entry,
         phoff,
         phnum,
+        phdr_address,
     })
 }
 
@@ -330,6 +342,24 @@ fn load_segments(
 }
 
 pub(crate) fn load(image: &[u8]) -> Result<LoadedProgram, &'static str> {
+    load_inner(image, None)
+}
+
+/// Load a static image for execve, packing argv/envp and the auxv
+/// values this loader genuinely knows (AT_PHDR/AT_PHENT/AT_PHNUM
+/// when the phdr table is mapped, AT_PAGESZ, AT_ENTRY) onto the
+/// initial stack per the Linux x86-64 ABI (D74).
+pub(crate) fn load_exec(
+    image: &[u8],
+    args: &aera_linux_abi::ExecArgs,
+) -> Result<LoadedProgram, &'static str> {
+    load_inner(image, Some(args))
+}
+
+fn load_inner(
+    image: &[u8],
+    exec_args: Option<&aera_linux_abi::ExecArgs>,
+) -> Result<LoadedProgram, &'static str> {
     let parsed = parse(image)?;
     let mut space = AddressSpace::create_kernel()?;
 
@@ -347,18 +377,47 @@ pub(crate) fn load(image: &[u8]) -> Result<LoadedProgram, &'static str> {
         let stack =
             hhdm::phys_to_virt(stack_frame).ok_or("User stack frame has no HHDM mapping")?;
 
-        let stack_bytes = core::mem::size_of_val(&STACK_WORDS);
-        let stack_pointer = STACK_TOP - stack_bytes as u64;
-
-        unsafe {
-            core::ptr::copy_nonoverlapping(
-                STACK_WORDS.as_ptr(),
-                stack
-                    .add((stack_pointer - STACK_PAGE) as usize)
-                    .cast::<u64>(),
-                STACK_WORDS.len(),
-            );
-        }
+        let stack_pointer = match exec_args {
+            Some(args) => {
+                let page =
+                    unsafe { core::slice::from_raw_parts_mut(stack, PAGE as usize) };
+                let mut auxv = [(0u64, 0u64); 5];
+                let mut auxv_len = 0usize;
+                if parsed.phdr_address != 0 {
+                    auxv[auxv_len] = (aera_linux_abi::LINUX_AT_PHDR, parsed.phdr_address);
+                    auxv[auxv_len + 1] =
+                        (aera_linux_abi::LINUX_AT_PHENT, PHDR_SIZE as u64);
+                    auxv[auxv_len + 2] =
+                        (aera_linux_abi::LINUX_AT_PHNUM, parsed.phnum as u64);
+                    auxv_len += 3;
+                }
+                auxv[auxv_len] = (aera_linux_abi::LINUX_AT_PAGESZ, PAGE);
+                auxv[auxv_len + 1] = (aera_linux_abi::LINUX_AT_ENTRY, parsed.entry);
+                auxv_len += 2;
+                aera_linux_abi::pack_exec_stack(
+                    STACK_TOP,
+                    args,
+                    &auxv[..auxv_len],
+                    aera_linux_abi::EXEC_STACK_RESERVE,
+                    page,
+                )
+                .map_err(|_| "execve argument block exceeds the initial stack page")?
+            }
+            None => {
+                let stack_bytes = core::mem::size_of_val(&STACK_WORDS);
+                let stack_pointer = STACK_TOP - stack_bytes as u64;
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        STACK_WORDS.as_ptr(),
+                        stack
+                            .add((stack_pointer - STACK_PAGE) as usize)
+                            .cast::<u64>(),
+                        STACK_WORDS.len(),
+                    );
+                }
+                stack_pointer
+            }
+        };
 
         Ok((segments, stack_pointer, code_frame))
     })();
@@ -714,13 +773,12 @@ const INTERPRETER_BASE: u64 = 0x4000_0000;
 const DEPENDENCY_BASE: u64 = 0x5000_0000;
 const MAX_D47_DEPENDENCIES: usize = 4;
 const D47_DEPENDENCY_SLOT_SIZE: u64 = 0x0100_0000;
-const AT_NULL: u64 = 0;
-const AT_PHDR: u64 = 3;
-const AT_PHENT: u64 = 4;
-const AT_PHNUM: u64 = 5;
-const AT_PAGESZ: u64 = 6;
-const AT_BASE: u64 = 7;
-const AT_ENTRY: u64 = 9;
+const AT_PHDR: u64 = aera_linux_abi::LINUX_AT_PHDR;
+const AT_PHENT: u64 = aera_linux_abi::LINUX_AT_PHENT;
+const AT_PHNUM: u64 = aera_linux_abi::LINUX_AT_PHNUM;
+const AT_PAGESZ: u64 = aera_linux_abi::LINUX_AT_PAGESZ;
+const AT_BASE: u64 = aera_linux_abi::LINUX_AT_BASE;
+const AT_ENTRY: u64 = aera_linux_abi::LINUX_AT_ENTRY;
 const AT_AERA_LIFECYCLE: u64 = 0x6fff_0001;
 const D53_LIFECYCLE_MANIFEST_ADDRESS: u64 = 0x0000_7fff_ffff_d000;
 const MAX_INTERP_PATH: usize = 96;
@@ -1745,26 +1803,32 @@ fn load_segments_biased(image: &[u8], phoff: usize, phnum: usize, entry: u64, bi
 }
 
 fn install_interpreter_stack(space: &mut AddressSpace, main: &DynamicMain,
-                             interpreter_base: u64, lifecycle_manifest: u64) -> Result<u64, &'static str> {
+                             interpreter_base: u64, lifecycle_manifest: u64,
+                             args: &aera_linux_abi::ExecArgs) -> Result<u64, &'static str> {
     let frame = space.map_zeroed_user_page(STACK_PAGE, UserPageFlags { writable: true, executable: false })?;
     let stack = hhdm::phys_to_virt(frame).ok_or("User stack frame has no HHDM mapping")?;
-    // argc, argv[0], argv terminator, envp terminator, then Linux x86-64 auxv.
-    let words: [u64; 20] = [
-        0, 0, 0,
-        AT_PHDR, main.phdr_address,
-        AT_PHENT, PHDR_SIZE as u64,
-        AT_PHNUM, main.phnum as u64,
-        AT_PAGESZ, PAGE,
-        AT_BASE, interpreter_base,
-        AT_ENTRY, main.entry,
-        AT_AERA_LIFECYCLE, lifecycle_manifest,
-        AT_NULL, 0, 0,
+    // D74: argc/argv/envp from execve, then the Linux x86-64 auxv
+    // values this loader knows, AT_NULL terminated by the packer.
+    // The interpreter fixture walks the vectors generically; it no
+    // longer assumes argc=0 at a fixed auxv offset.
+    let auxv: [(u64, u64); 7] = [
+        (AT_PHDR, main.phdr_address),
+        (AT_PHENT, PHDR_SIZE as u64),
+        (AT_PHNUM, main.phnum as u64),
+        (AT_PAGESZ, PAGE),
+        (AT_BASE, interpreter_base),
+        (AT_ENTRY, main.entry),
+        (AT_AERA_LIFECYCLE, lifecycle_manifest),
     ];
-    let bytes = core::mem::size_of_val(&words);
-    let rsp = STACK_TOP - bytes as u64;
-    if rsp & 15 != 0 { return Err("Interpreter initial stack alignment invariant failed"); }
-    unsafe { core::ptr::copy_nonoverlapping(words.as_ptr(), stack.add((rsp-STACK_PAGE) as usize).cast::<u64>(), words.len()); }
-    Ok(rsp)
+    let page = unsafe { core::slice::from_raw_parts_mut(stack, PAGE as usize) };
+    aera_linux_abi::pack_exec_stack(
+        STACK_TOP,
+        args,
+        &auxv,
+        aera_linux_abi::EXEC_STACK_RESERVE,
+        page,
+    )
+    .map_err(|_| "execve argument block exceeds the initial stack page")
 }
 
 fn with_vfs_exec_image<T>(path: &str, f: impl FnOnce(&[u8]) -> Result<T, &'static str>) -> Result<T, &'static str> {
@@ -2062,7 +2126,10 @@ fn apply_d48_dependency_relocations(image: &[u8], phoff: usize, phnum: usize,
     Ok((relative_count, symbol_count))
 }
 
-pub(crate) fn load_linux_exec_image(path: &str) -> Result<LoadedProgram, &'static str> {
+pub(crate) fn load_linux_exec_image(
+    path: &str,
+    args: &aera_linux_abi::ExecArgs,
+) -> Result<LoadedProgram, &'static str> {
     let filesystem_path = match path {
         "/bin/aera-l2b-child" => "/L2BCHLD.ELF",
         "/bin/aera-d45-dynamic-test" => "/D45MAIN.ELF",
@@ -2090,7 +2157,7 @@ pub(crate) fn load_linux_exec_image(path: &str) -> Result<LoadedProgram, &'stati
             }
             Err(_) => {
                 let image_len = image.len();
-                let loaded = load(image)?;
+                let loaded = load_exec(image, args)?;
                 kprintln!("[LINUX-ABI] PASS: execve loaded {} bytes from persistent VFS path {}.", image_len, filesystem_path);
                 Ok(Some(loaded))
             }
@@ -2302,7 +2369,7 @@ pub(crate) fn load_linux_exec_image(path: &str) -> Result<LoadedProgram, &'stati
         return Err(error);
     }
     let stack_pointer = match install_interpreter_stack(
-        &mut space, &main, INTERPRETER_BASE, lifecycle_manifest_address,
+        &mut space, &main, INTERPRETER_BASE, lifecycle_manifest_address, args,
     ) {
         Ok(value) => value,
         Err(error) => {

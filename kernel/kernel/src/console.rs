@@ -5,8 +5,13 @@
 //! canonical mode: input is not readable until a line is completed with
 //! Enter (or flushed with Ctrl-D), Backspace/Ctrl-U/Ctrl-W edit the
 //! pending line, and Ctrl-C discards it. There is no termios yet, so the
-//! discipline is fixed; there are no signals yet, so Ctrl-C cannot
-//! interrupt a reader — it only flushes the edit buffer and echoes `^C`.
+//! discipline is fixed. Since D72 the reader's drain also
+//! generates `SIGINT` to the reading process on Ctrl-C (there
+//! is no foreground process group; see the D72 doc): the
+//! discipline here still only flushes the edit buffer and
+//! echoes `^C`, and `process::linux_read_current` decides the
+//! signal action. Ctrl-backslash (`SIGQUIT`) and Ctrl-Z (`SIGTSTP`)
+//! are not generated yet.
 //!
 //! The state is a single global console, matching the single PS/2
 //! keyboard. It is only touched from `process::linux_read_current`,
@@ -104,8 +109,9 @@ impl ConsoleInput {
                 ConsoleEcho::None
             }
             0x03 => {
-                // Ctrl-C with no signal delivery yet: discard the line
-                // being edited; completed lines stay readable.
+                // Ctrl-C: discard the line being edited;
+                // completed lines stay readable. The caller
+                // generates SIGINT to the reader (D72).
                 self.len = self.ready;
                 ConsoleEcho::Interrupt
             }

@@ -595,6 +595,13 @@ pub fn next_event() -> Option<KeyEvent> {
     EVENTS.pop()
 }
 
+/// Events queued by IRQ1 and not yet drained (D70: the timer
+/// scan wakes parked console readers when this is nonzero; the
+/// IRQ1 top half itself takes no locks).
+pub fn pending_events() -> usize {
+    EVENTS.len()
+}
+
 pub fn dropped_events() -> u64 {
     EVENTS.dropped()
 }

@@ -587,6 +587,215 @@ and D51 drain/idle/IRQ regressions.
   `LINUX-L3-D69-WAIT4-ZOMBIE.md`); bare-metal release build
   passed (nightly-2026-11-21, x86_64-unknown-none), ISO/QEMU not
   run in the D69 environment.
-- [ ] Next: D70 syscall-frame parking/wait queues for true
-  blocking pipe, console, and wait4 semantics; clone/vfork,
-  signals, and a shell after that.
+- [x] Next: D70 syscall-frame parking/wait queues — done as
+  D70 below. Clone/vfork, signals, and a shell after that.
+
+### D70 — syscall-frame parking / wait queues (2026-12-26)
+
+- [x] A blocking Linux syscall that cannot progress parks the
+  process (`ProcessState::Blocked` + `LinuxWaitReason`:
+  `ChildWait`, `PipeRead`, `PipeWrite`, `ConsoleRead`) and
+  retries the whole `syscall` instruction when the counterpart
+  event wakes it, retiring the D67/D69 `EAGAIN` deviation and
+  the D66 dispatcher console wait. Blocking `wait4` wakes on a
+  matching child's zombification (specific-PID waits are not
+  woken by siblings); pipe readers wake on data or last-writer
+  close (EOF), writers on space or last-reader close (`EPIPE`);
+  console readers park and wake via the IRQ0 scan once
+  keyboard input is queued. `O_NONBLOCK`/`WNOHANG` unchanged.
+  Exactly one wait mechanism (sleep/IPC/Linux) may be armed,
+  audit-enforced; fork/execve/teardown clear wait state;
+  last-runnable exit with blocked waiters idles instead of
+  reporting a drained workload, and an unsatisfiable waiter
+  deadlocks in idle as on Linux. No signals/`EINTR` yet.
+- [x] Host verification: 192/192 kernel workspace tests
+  including seven new parking tests (wake matching, pipe/
+  console park-vs-`EAGAIN` decisions, blocked-wait validation,
+  retry context). The live park switch/retry is bare-metal-only.
+- [ ] QEMU guest acceptance for D70 (checklist in
+  `LINUX-L3-D70-SYSCALL-PARKING.md`); bare-metal release build
+  passed (nightly-2026-11-21, x86_64-unknown-none), ISO/QEMU not
+  run in the D70 environment.
+- [x] Next: clone/vfork — done as D71 below. Signals and a
+  shell after that.
+
+### D71 — clone (fork-equivalent) and vfork (2026-12-27)
+
+- [x] `clone` (56) creates the exact D68 fork child
+  (deep-copied address space, shared descriptors/offsets/pipe
+  ends, inherited cwd/brk/mmap cursor/FPU, `wait4`/zombie
+  retention) with an optional child stack, `CLONE_SETTLS` FS
+  base, `CLONE_PARENT_SETTID`/`CLONE_CHILD_SETTID` PID writes
+  (pointers validated before publication, child write into
+  the copied space via the HHDM), `CLONE_CHILD_CLEARTID`
+  clearing at teardown before the space is destroyed (no
+  futex wake yet), and a recorded exit signal (0/`SIGCHLD`,
+  no delivery yet; 0-signal children still retained for
+  `wait4`). Sharing/thread/namespace flags, `CLONE_VFORK`,
+  other exit signals, and unknown bits are `EINVAL`, no child.
+- [x] `vfork` (58) creates the same deep-copy child (not a
+  shared address space — stronger than Linux, since the
+  parked parent cannot observe it) and parks the parent in
+  `VforkWait` until the child execve's successfully or
+  exits/tears down (kernel-internal terminate included; a
+  failed execve keeps it parked). The parent resumes after
+  the syscall with RAX = child PID, never retrying; wake
+  matching is exact to the named child; a pre-commit park
+  failure returns the child PID unparked, logged.
+- [x] Host verification: 200/200 kernel workspace tests
+  including eight new D71 tests (clone flag parsing, vfork
+  wake precision, resume context, stack/FS-base overrides,
+  child context, clear-child-tid decision, blocked-wait
+  audit). The deep copy, tid writes, park switch, and wake
+  delivery are bare-metal-only.
+- [ ] QEMU guest acceptance for D71 (checklist in
+  `LINUX-L3-D71-CLONE-VFORK.md`); bare-metal release build
+  passed (nightly-2026-11-21, x86_64-unknown-none), ISO/QEMU
+  not run in the D71 environment.
+- [x] Next: signals first slice — done as D72 below
+  (without EINTR: no handlers yet). A shell after that.
+
+### D72 — signals first slice (2026-12-28)
+
+- [x] Per-process signal state (pending/blocked masks,
+  dispositions, stopped flag) with Linux fork inheritance
+  (blocked/dispositions inherited, pending empty) and
+  execve reset (blocked/pending preserved, `SIG_IGN` stays,
+  other dispositions reset to `SIG_DFL`).
+  `rt_sigaction` (13) and `rt_sigprocmask` (14) accept only
+  `SIG_DFL`/`SIG_IGN`: a handler address is `EINVAL`, never
+  stored, because handler-frame delivery with
+  `rt_sigreturn` is not implemented yet and accepting a
+  handler that is never called would be worse than
+  refusing. `sigsetsize` must be 8; pointers are validated
+  before anything changes; `SIGKILL`/`SIGSTOP` cannot be
+  caught, blocked, or ignored.
+- [x] `kill` (62) for `pid > 0` and signal 0–31 (0 is the
+  existence check); process-group/broadcast forms are
+  `EINVAL` (no process groups), unknown PID is `ESRCH`, a
+  zombie discards the signal, and there is no `EPERM`
+  (single-user). The Linux default-action table for 1–31
+  applies, including core signals terminating with no
+  `WCOREDUMP` bit (no core dumps) and a minimal stopped
+  state: stopped processes are never selected, a parked
+  process retries its syscall only after `SIGCONT`, a
+  self-stop parks resuming after the syscall, and
+  `SIGCONT` always resumes (even blocked/ignored) and then
+  acts on signals queued while stopped. No `WUNTRACED`
+  job-control reporting yet.
+- [x] Generated signals: `SIGCHLD` at child exit honouring
+  the recorded clone exit signal (0 generates nothing and
+  the child is still retained for `wait4`; a
+  `SIG_IGN`/`SA_NOCLDWAIT` parent auto-reaps), `SIGPIPE` on
+  a readerless pipe write (default kills the writer,
+  `SIG_IGN`/blocked returns `EPIPE`), and console Ctrl-C
+  `SIGINT` to the reading process (no foreground group).
+  Signal deaths report `WIFSIGNALED`/`WTERMSIG` through
+  `wait4`. Blocked/ignored/default-ignore signals never
+  wake a parked process; there is no `EINTR` without
+  handlers.
+- [x] Host verification: 211/211 kernel workspace tests
+  including eleven new D72 tests (signal table/mask/status
+  contracts, sigaction/sigprocmask validation and delivery,
+  generation decisions, kill targeting, fork/exec
+  inheritance, SIGCHLD/SIGPIPE/SIGINT decisions, stop-park
+  wake precision, pending ordering, signal-death reap).
+  Live teardown/park/selection paths are bare-metal-only.
+- [ ] QEMU guest acceptance for D72 (checklist in
+  `LINUX-L3-D72-SIGNALS.md`); bare-metal release build
+  passed (nightly-2026-11-21, x86_64-unknown-none), ISO/QEMU
+  not run in the D72 environment.
+- [x] Next: handler delivery — done as D73 below. execve
+  argv/envp stack packing after that, then a shell.
+
+### D73 — signal handler delivery (2026-12-29)
+
+- [x] `rt_sigaction` accepts handler dispositions carrying
+  `SA_RESTORER` with a user-range restorer (Linux x86-64
+  requires it; glibc/musl always supply one). Supported
+  flags each have their Linux effect (`SA_RESTART`,
+  `SA_NODEFER`, `SA_RESETHAND`, `SA_SIGINFO`,
+  `SA_NOCLDWAIT`; `SA_NOCLDSTOP` stored, no observable
+  effect without `WUNTRACED`); `SA_ONSTACK` and unknown
+  bits are `EINVAL`, never silently ignored. The D72
+  handler limit is superseded.
+- [x] Delivery builds the real Linux-layout 560-byte
+  `rt_sigframe` (pretcode restorer, `ucontext`/`gregs`,
+  `uc_sigmask`, `siginfo` with recorded `si_pid`) below
+  the red zone, written through the target address space
+  with all pages validated first. Delivery points:
+  syscall return for the running process, dispatch
+  (`mark_running`) for a Ready/parked/preempted process —
+  the preemption-return point — and parked-syscall wake
+  at generation time. Lowest-numbered pending caught
+  signal first; signal blocked during the handler unless
+  `SA_NODEFER`, plus `sa_mask`. FPU/SIMD preserved
+  kernel-side on a bounded depth-4 PCB stash, never
+  restored from a user image.
+- [x] `rt_sigreturn` (15) validates the user frame before
+  resuming it: user-range mapped-executable RIP, writable
+  stack, RFLAGS sanitised to arithmetic flags plus IF,
+  blocked mask sanitised, selectors never read from the
+  frame. A forged/unreadable frame, or a frame that
+  cannot be built on the syscall-return path, terminates
+  the process with `SIGSEGV`; at dispatch the signal
+  stays pending.
+- [x] `EINTR` vs `SA_RESTART`: a blocking wait4/pipe/
+  console call interrupted by a caught signal returns
+  `EINTR` after the handler, or retries the `syscall`
+  instruction under `SA_RESTART`, re-deciding the call
+  with nothing transferred or reaped twice. Caught
+  `SIGCHLD`/`SIGPIPE`/`SIGINT`/`SIGCONT`/stop signals all
+  deliver; a vfork parent is not woken early and a
+  stopped process waits for `SIGCONT`. Fork inherits
+  handlers, execve resets them to `SIG_DFL`.
+- [x] Host verification: 219/219 kernel workspace tests
+  including eight new D73 tests (sigaction validation,
+  frame layout/round trip, sigreturn forged-frame
+  validation, caught generation, delivery selection/mask/
+  resethand, EINTR vs restart, fork/exec inheritance).
+  Live frame construction, redirection, FPU stash, and
+  parked wake are bare-metal-only.
+- [ ] QEMU guest acceptance for D73 (checklist in
+  `LINUX-L3-D73-SIGNAL-HANDLERS.md`); bare-metal release
+  build passed (nightly-2026-11-21, x86_64-unknown-none),
+  ISO/QEMU not run in the D73 environment.
+- [x] Next: execve argv/envp stack packing — done as D74
+  below. Then a shell; synchronous fault signals and
+  `sigaltstack` after that.
+
+### D74 — execve argv/envp stack packing (2026-12-30)
+
+- [x] `execve` copies argv/envp out of the old address
+  space into bounded kernel staging before loading, so a
+  bad pointer is `EFAULT` and an over-cap vector (64 argv /
+  64 envp entries, 1536 total string bytes) is `E2BIG`,
+  both leaving the old image intact. NULL/empty argv
+  becomes `argc == 1`, `argv[0] == ""`, as on current
+  Linux; NULL envp is an empty environment.
+- [x] The initial stack is the Linux x86-64 layout: argc,
+  argv pointers + NULL, envp pointers + NULL, auxv,
+  zero padding, strings at the top; entry `rsp` 16-byte
+  aligned, with a 1024-byte reserve below it on the one
+  stack page. Auxv carries only known values: static
+  `AT_PHDR`/`AT_PHENT`/`AT_PHNUM` (when the phdr table is
+  mapped), `AT_PAGESZ`, `AT_ENTRY`; dynamic images keep
+  their existing set including `AT_BASE` and the private
+  lifecycle tag. No uid/`AT_RANDOM`/`AT_PLATFORM` entries
+  are invented. The D45/D55 interpreter fixtures walk the
+  vectors generically instead of assuming auxv at
+  `rsp+24`; their `.bin` fixtures were regenerated.
+- [x] Host verification: 226/226 kernel workspace tests
+  including seven new D74 tests (layout/alignment/
+  termination, empty-argv insertion, caps at the boundary,
+  oversize rejection, padding/non-UTF-8, fits/pack
+  agreement). Live copy-out and stack installation are
+  bare-metal-only.
+- [ ] QEMU guest acceptance for D74 (checklist in
+  `LINUX-L3-D74-EXECVE-ARGV-ENVP.md`); bare-metal release
+  build passed (nightly-2026-11-21, x86_64-unknown-none),
+  ISO/QEMU not run in the D74 environment.
+- [ ] Next: a shell first slice (console line, fork/
+  execve/wait4 with split argv, built-in `cd`/`exit`);
+  synchronous fault signals, `sigaltstack`, and a
+  growable stack (lifting the D74 caps) after that.

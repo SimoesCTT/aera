@@ -9,24 +9,19 @@
 //! all adjust the counts by construction and cannot desynchronise a
 //! reference count. This module owns only the buffered bytes and the
 //! slot table; EOF (`read` returns 0 when no write end remains) and
-//! `EPIPE` (write when no read end remains, no `SIGPIPE` yet — there
-//! are no signals) are decided by the caller from those counts.
+//! `SIGPIPE`/`EPIPE` (write when no read end remains, D72) are
+//! decided by the caller from those counts.
 //!
-//! Blocking policy, decided against the scheduler: a Linux syscall
-//! frame cannot be parked yet, and the D66 dispatcher wait
-//! (`sti; hlt; cli` outside the process-manager lock) only helps when
-//! an interrupt produces the awaited data, as the keyboard IRQ does
-//! for console stdin. No interrupt produces pipe data, and the
-//! process holding the other end cannot be scheduled while the
-//! waiting frame monopolises the BSP (timer preemption only switches
-//! Ring-3 frames), so waiting in the dispatcher would deadlock, not
-//! block. D67 therefore returns `EAGAIN` for a pipe read/write that
-//! cannot make progress immediately, whether or not `O_NONBLOCK` is
-//! set — a documented deviation from Linux. Returning to Ring 3 lets
-//! timer preemption run the counterpart process, so a retrying caller
-//! can still make progress. Parking Linux syscall frames on a wait
-//! queue (the fork/clone gate) is the proper fix and will restore
-//! true blocking semantics.
+//! Blocking policy: D67 originally returned `EAGAIN` for a pipe
+//! read/write that could not progress immediately, because a
+//! Linux syscall frame could not be parked and a dispatcher wait
+//! would deadlock (no interrupt produces pipe data, and the
+//! counterpart cannot be scheduled while the waiting frame
+//! monopolises the BSP). D70 syscall-frame parking retired that
+//! deviation: a blocking reader/writer now parks in the scheduler
+//! (`LinuxWaitReason::PipeRead`/`PipeWrite` in `process.rs`) and
+//! retries the whole syscall when data, space, or last-end close
+//! wakes it; only `O_NONBLOCK` is `EAGAIN`, as on Linux.
 //!
 //! The table is only touched from the Linux descriptor layer, which
 //! runs under the process-manager lock on the BSP, so no extra

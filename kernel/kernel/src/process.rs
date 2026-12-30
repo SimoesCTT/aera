@@ -20,6 +20,8 @@ static SLEEP_CALLS: AtomicUsize = AtomicUsize::new(0);
 static SLEEP_WAKEUPS: AtomicUsize = AtomicUsize::new(0);
 static IPC_WAIT_CALLS: AtomicUsize = AtomicUsize::new(0);
 static IPC_WAIT_WAKEUPS: AtomicUsize = AtomicUsize::new(0);
+static LINUX_PARK_CALLS: AtomicUsize = AtomicUsize::new(0);
+static LINUX_PARK_WAKEUPS: AtomicUsize = AtomicUsize::new(0);
 static IDLE_ACCEPTANCE_REPORTED: AtomicBool = AtomicBool::new(false);
 static D51_FINAL_IDLE_ARMED: AtomicBool = AtomicBool::new(false);
 static D51_FINAL_IDLE_IRQ_REPORTED: AtomicBool = AtomicBool::new(false);
@@ -615,7 +617,8 @@ fn linux_zombie_child_slots(
     slots
 }
 
-/// Outcome of a `wait4` that matched at least one child (D69).
+/// Outcome of a `wait4` that matched at least one child (D69;
+/// D70 adds `Park`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LinuxWaitDecision {
     /// Reap this zombie slot; return its PID and encoded status.
@@ -623,6 +626,1024 @@ enum LinuxWaitDecision {
     /// A matching child is still running and `WNOHANG` was given:
     /// return 0, reaping nothing.
     StillRunning,
+    /// A matching child is still running and the wait is blocking
+    /// (D70): park the caller on `ChildWait` and retry the whole
+    /// syscall when a matching child becomes a zombie.
+    Park,
+}
+
+/// Why a Linux process is parked in `ProcessState::Blocked`
+/// (D70 syscall-frame parking). Exactly one wait reason may be
+/// armed at a time across this, `sleep_armed`, and
+/// `ipc_wait_armed`; the table audit enforces that. A parked
+/// process is never schedulable (selection requires Ready) and
+/// retries its `syscall` instruction from the saved context when
+/// woken, so every condition is re-decided on retry and a
+/// spurious or overtaken wakeup simply re-parks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LinuxWaitReason {
+    None,
+    /// Blocking `wait4`: `requested` is the pid argument
+    /// (`-1` any child, `> 0` that child).
+    ChildWait { requested: i64 },
+    /// Blocking pipe read on an empty pipe with writers open.
+    PipeRead { pipe_id: u64 },
+    /// Blocking pipe write that cannot land yet.
+    PipeWrite { pipe_id: u64 },
+    /// Blocking console stdin read with no complete line.
+    ConsoleRead,
+    /// `vfork` parent parked until its child execve's
+    /// successfully or exits/tears down (D71). Unlike the D70
+    /// reasons the saved context does not retry the syscall:
+    /// it resumes after it with RAX = the child PID (see
+    /// `linux_park_resume_context`), because retrying `vfork`
+    /// would create another child.
+    VforkWait { child_pid: u64 },
+    /// Stopped by a default-stop signal sent to itself (D72:
+    /// `kill(getpid(), SIGSTOP/SIGTSTP/...)`, or unblocking a
+    /// pending stop signal). Like `VforkWait` the saved context
+    /// resumes after the syscall (RAX 0), never retrying it —
+    /// retrying `kill` would stop the process again. Only
+    /// `SIGCONT` wakes it. A process stopped by another process
+    /// keeps whatever state/reason it already had and is held
+    /// by the stopped flag in its signal state instead.
+    SignalStop,
+}
+
+/// Counterpart events that can wake a parked Linux process (D70).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LinuxWakeEvent {
+    /// A child became a zombie retained for `parent_pid`.
+    ChildZombie { parent_pid: u64, child_pid: u64 },
+    /// Bytes were written to a pipe.
+    PipeData { pipe_id: u64 },
+    /// Bytes were read from a pipe, freeing space.
+    PipeSpace { pipe_id: u64 },
+    /// The last write end of a pipe closed (readers see EOF).
+    PipeWritersClosed { pipe_id: u64 },
+    /// The last read end of a pipe closed (writers see EPIPE).
+    PipeReadersClosed { pipe_id: u64 },
+    /// Keyboard input is queued for the console line discipline.
+    ConsoleInput,
+    /// A child replaced its image with a successful `execve`
+    /// (D71): wakes only its `vfork` parent. A failed execve
+    /// issues no event, so the parent stays parked, as on Linux.
+    ChildExec { parent_pid: u64, child_pid: u64 },
+    /// A child's address space was torn down (D71): its exit
+    /// cleanup or a kernel-internal terminate destroyed the
+    /// space. Wakes only its `vfork` parent; the `ChildWait`
+    /// wake still follows zombie retention separately.
+    ChildTeardown { parent_pid: u64, child_pid: u64 },
+    /// `SIGCONT` was generated for `pid` (D72): wakes only that
+    /// process's self-stop park. `SIGCONT` resumes a stopped
+    /// process even when blocked or ignored, as on Linux.
+    SignalContinue { pid: u64 },
+}
+
+/// Whether `event` wakes a process parked for `reason` (D70).
+/// Matching is exact: a specific-PID `wait4` is not woken by a
+/// sibling's exit, and pipe waiters only wake for their own pipe
+/// and direction. `None` never wakes.
+fn linux_wait_wakes(waiter_pid: u64, reason: LinuxWaitReason, event: LinuxWakeEvent) -> bool {
+    match (reason, event) {
+        (
+            LinuxWaitReason::ChildWait { requested },
+            LinuxWakeEvent::ChildZombie {
+                parent_pid,
+                child_pid,
+            },
+        ) => {
+            parent_pid == waiter_pid
+                && (requested == -1
+                    || (requested > 0 && requested as u64 == child_pid))
+        }
+        (LinuxWaitReason::PipeRead { pipe_id }, LinuxWakeEvent::PipeData { pipe_id: event_pipe })
+        | (
+            LinuxWaitReason::PipeRead { pipe_id },
+            LinuxWakeEvent::PipeWritersClosed {
+                pipe_id: event_pipe,
+            },
+        )
+        | (
+            LinuxWaitReason::PipeWrite { pipe_id },
+            LinuxWakeEvent::PipeSpace { pipe_id: event_pipe },
+        )
+        | (
+            LinuxWaitReason::PipeWrite { pipe_id },
+            LinuxWakeEvent::PipeReadersClosed {
+                pipe_id: event_pipe,
+            },
+        ) => pipe_id == event_pipe,
+        (LinuxWaitReason::ConsoleRead, LinuxWakeEvent::ConsoleInput) => true,
+        // D71 vfork: only the named child's execve, teardown, or
+        // zombification wakes the parent. A sibling's events, and
+        // this child's pipe/console activity, never do, so a
+        // spurious wake cannot release the parent early; the
+        // zombie arm is belt-and-braces behind the teardown wake
+        // (whichever lands first clears the reason).
+        (
+            LinuxWaitReason::VforkWait { child_pid },
+            LinuxWakeEvent::ChildExec {
+                parent_pid,
+                child_pid: event_child,
+            },
+        )
+        | (
+            LinuxWaitReason::VforkWait { child_pid },
+            LinuxWakeEvent::ChildTeardown {
+                parent_pid,
+                child_pid: event_child,
+            },
+        )
+        | (
+            LinuxWaitReason::VforkWait { child_pid },
+            LinuxWakeEvent::ChildZombie {
+                parent_pid,
+                child_pid: event_child,
+            },
+        ) => parent_pid == waiter_pid && child_pid == event_child,
+        // D72: only SIGCONT for this exact process releases a
+        // self-stop park; SIGCONT to anyone else, and every
+        // other event, leaves it stopped.
+        (
+            LinuxWaitReason::SignalStop,
+            LinuxWakeEvent::SignalContinue { pid },
+        ) => pid == waiter_pid,
+        _ => false,
+    }
+}
+
+/// Blocked-state consistency (D70): an armed Linux wait reason
+/// requires the Blocked state, and at most one of the three wait
+/// mechanisms (sleep, IPC, Linux parking) may be armed at once.
+/// A Blocked process with nothing armed stays valid: the
+/// scheduler self-test parks one that way, and selection only
+/// requires Ready either way.
+fn linux_blocked_wait_valid(
+    state: ProcessState,
+    sleep_armed: bool,
+    ipc_wait_armed: bool,
+    linux_wait: LinuxWaitReason,
+) -> bool {
+    let armed = sleep_armed as usize
+        + ipc_wait_armed as usize
+        + (linux_wait != LinuxWaitReason::None) as usize;
+    armed <= 1
+        && (linux_wait == LinuxWaitReason::None || state == ProcessState::Blocked)
+}
+
+/// Outcome of a Linux read/write that reached the descriptor
+/// layer (D70): bytes transferred, or park and retry the whole
+/// syscall when the counterpart event wakes the caller.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LinuxIoResult {
+    Bytes(usize),
+    Park(LinuxWaitReason),
+    /// A synchronously generated signal (SIGPIPE on a pipe
+    /// write with no readers, SIGINT from console Ctrl-C)
+    /// terminates the caller with its default action (D72).
+    /// The dispatcher records the signal wait status and enters
+    /// the exit cleanup; the syscall never returns to Ring 3,
+    /// exactly as a default-action signal death on Linux.
+    SignalTerminate(u64),
+    /// A caught signal is deliverable and this blocking call
+    /// has transferred nothing (D73): the dispatcher does not
+    /// park. It returns `EINTR` after the handler runs, or
+    /// retries the syscall after the handler when the
+    /// disposition carries `SA_RESTART` — decided at delivery
+    /// on the syscall-return path, never by re-parking with a
+    /// deliverable signal pending.
+    Interrupted,
+}
+
+/// Outcome of `wait4` at the manager layer (D69/D70).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LinuxWait4Outcome {
+    Reaped { pid: u64, status: i32 },
+    StillRunning,
+    Park,
+    /// A caught signal is deliverable and no zombie was
+    /// reaped (D73): `EINTR` after the handler, or retry
+    /// under `SA_RESTART`, exactly as `LinuxIoResult`.
+    Interrupted,
+}
+
+/// Pure pipe-read decision (D67 semantics, D70 blocking): buffered
+/// bytes return at once, an empty pipe with no writers is EOF,
+/// and an empty pipe with writers parks a blocking reader and is
+/// `EAGAIN` only under `O_NONBLOCK`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LinuxPipeIoDecision {
+    Bytes(usize),
+    Eof,
+    Epipe,
+    Again,
+    Park,
+}
+
+fn linux_pipe_read_decision(count: usize, writers: usize, nonblock: bool) -> LinuxPipeIoDecision {
+    if count != 0 {
+        LinuxPipeIoDecision::Bytes(count)
+    } else if writers == 0 {
+        LinuxPipeIoDecision::Eof
+    } else if nonblock {
+        LinuxPipeIoDecision::Again
+    } else {
+        LinuxPipeIoDecision::Park
+    }
+}
+
+/// Pure pipe-write decision (D67 semantics, D70 blocking): no
+/// readers is `EPIPE` (the caller handles the zero-length write
+/// first, which succeeds even then), a landed write reports its
+/// count, and a write that cannot land parks a blocking writer
+/// and is `EAGAIN` only under `O_NONBLOCK`.
+fn linux_pipe_write_decision(
+    landed: Option<usize>,
+    readers: usize,
+    nonblock: bool,
+) -> LinuxPipeIoDecision {
+    if readers == 0 {
+        LinuxPipeIoDecision::Epipe
+    } else {
+        match landed {
+            Some(count) => LinuxPipeIoDecision::Bytes(count),
+            None if nonblock => LinuxPipeIoDecision::Again,
+            None => LinuxPipeIoDecision::Park,
+        }
+    }
+}
+
+/// Pure console-read decision (D66 semantics, D70 blocking): a
+/// WouldBlock console read parks a blocking reader and is
+/// `EAGAIN` only under `O_NONBLOCK`.
+fn linux_console_read_decision(nonblock: bool) -> LinuxPipeIoDecision {
+    if nonblock {
+        LinuxPipeIoDecision::Again
+    } else {
+        LinuxPipeIoDecision::Park
+    }
+}
+
+/// Registers of a Linux `syscall` frame, handed to
+/// `park_linux_syscall` so the parked context retries the
+/// `syscall` instruction (`rcx` is the return address, `r11` the
+/// saved RFLAGS, exactly as SYSCALL left them).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct LinuxSyscallRegs {
+    pub r15: u64,
+    pub r14: u64,
+    pub r13: u64,
+    pub r12: u64,
+    pub r11: u64,
+    pub r10: u64,
+    pub r9: u64,
+    pub r8: u64,
+    pub rdi: u64,
+    pub rsi: u64,
+    pub rbp: u64,
+    pub rdx: u64,
+    pub rcx: u64,
+    pub rbx: u64,
+    pub rax: u64,
+}
+
+/// Saved context for a parked Linux syscall (D70): resume two
+/// bytes before the SYSCALL return address so the `syscall`
+/// instruction re-executes with its original arguments, user
+/// stack, and sanitised RFLAGS (the same flag clearing the
+/// SYSRET epilogue applies, plus IF so the retried process can
+/// be preempted and woken by IRQs). Pure, so host tests cover
+/// the retry frame; the switch itself is bare-metal-only.
+fn linux_park_context(regs: &LinuxSyscallRegs, user_rsp: u64) -> CpuContext {
+    let rflags = linux_sanitise_sysret_rflags(regs.r11);
+    CpuContext {
+        r15: regs.r15,
+        r14: regs.r14,
+        r13: regs.r13,
+        r12: regs.r12,
+        r11: regs.r11,
+        r10: regs.r10,
+        r9: regs.r9,
+        r8: regs.r8,
+        rdi: regs.rdi,
+        rsi: regs.rsi,
+        rbp: regs.rbp,
+        rdx: regs.rdx,
+        rcx: regs.rcx,
+        rbx: regs.rbx,
+        rax: regs.rax,
+        rip: regs.rcx - 2,
+        cs: USER_CODE_SELECTOR,
+        rflags,
+        rsp: user_rsp,
+        ss: USER_DATA_SELECTOR,
+    }
+}
+
+/// Saved context for a `vfork` parent parked until its child
+/// execve's or exits (D71): resume at the SYSCALL return address
+/// itself — not two bytes before it — with RAX holding the child
+/// PID, so the parent observes a completed `vfork` return and
+/// can never re-execute the instruction and fork a second child.
+/// Every other register, the user stack, and the sanitised
+/// RFLAGS are exactly as the SYSRET epilogue would leave them;
+/// RCX/R11 carry the return address and the raw saved flags the
+/// SYSCALL instruction clobbered them with. Pure, so host tests
+/// cover the resume frame; the switch itself is bare-metal-only.
+fn linux_park_resume_context(
+    regs: &LinuxSyscallRegs,
+    user_rsp: u64,
+    result_rax: u64,
+) -> CpuContext {
+    CpuContext {
+        r15: regs.r15,
+        r14: regs.r14,
+        r13: regs.r13,
+        r12: regs.r12,
+        r11: regs.r11,
+        r10: regs.r10,
+        r9: regs.r9,
+        r8: regs.r8,
+        rdi: regs.rdi,
+        rsi: regs.rsi,
+        rbp: regs.rbp,
+        rdx: regs.rdx,
+        rcx: regs.rcx,
+        rbx: regs.rbx,
+        rax: result_rax,
+        rip: regs.rcx,
+        cs: USER_CODE_SELECTOR,
+        rflags: linux_sanitise_sysret_rflags(regs.r11),
+        rsp: user_rsp,
+        ss: USER_DATA_SELECTOR,
+    }
+}
+
+/// Child stack pointer for a D71 `clone`: a zero `stack`
+/// argument inherits the parent's user RSP exactly as `fork`
+/// does; a non-zero stack becomes the child's RSP verbatim
+/// (Linux takes it as the top of the child's stack). It is
+/// validated with the same range rule `fork` applies to the
+/// inherited RSP — non-zero and below the user limit, with no
+/// alignment requirement and no requirement that it name a
+/// mapped page (a stack top is normally one past the last
+/// mapped byte) — and anything else is EINVAL before any child
+/// is created.
+fn linux_clone_child_rsp(parent_rsp: u64, stack: u64) -> Result<u64, i64> {
+    const USER_LIMIT: u64 = 0x0000_8000_0000_0000;
+    if stack == 0 {
+        Ok(parent_rsp)
+    } else if stack < USER_LIMIT {
+        Ok(stack)
+    } else {
+        Err(-22) // EINVAL
+    }
+}
+
+/// Child FS base for a D71 `clone`: without `CLONE_SETTLS` the
+/// parent's FS base is inherited exactly as `fork` does; with
+/// it, the `tls` argument replaces it, validated with the same
+/// user-range rule `arch_prctl(ARCH_SET_FS)` applies (below the
+/// user limit, zero allowed), else EINVAL before any child is
+/// created.
+fn linux_clone_child_fs_base(
+    parent_fs_base: u64,
+    settls: bool,
+    tls: u64,
+) -> Result<u64, i64> {
+    const USER_LIMIT: u64 = 0x0000_8000_0000_0000;
+    if !settls {
+        Ok(parent_fs_base)
+    } else if tls < USER_LIMIT {
+        Ok(tls)
+    } else {
+        Err(-22) // EINVAL
+    }
+}
+
+/// Whether teardown must clear a stored `CLONE_CHILD_CLEARTID`
+/// pointer (D71): only a non-zero pointer recorded at clone
+/// time. A fork/vfork child and a clone without the flag store
+/// zero and clear nothing, and `execve` zeroes the stored
+/// pointer so a fresh image never has a stale address cleared
+/// into it. The clear itself is best-effort at teardown (the
+/// page may have been unmapped or made read-only since clone,
+/// exactly the case Linux ignores a failed put_user for); there
+/// is no futex wake yet.
+fn linux_clear_child_tid_target(stored: u64) -> Option<u64> {
+    if stored == 0 {
+        None
+    } else {
+        Some(stored)
+    }
+}
+
+/// D71 `clone` options beyond the fork-equivalent defaults,
+/// already flag-parsed by `aera_linux_abi::parse_clone_flags`
+/// and pointer-validated by the dispatcher where the parent's
+/// address space is concerned (`CLONE_PARENT_SETTID` is written
+/// by the dispatcher after a successful create, so it is not
+/// carried here). `fork` and `vfork` use the default: inherited
+/// stack and FS base, no tid pointers, `SIGCHLD` exit signal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LinuxCloneOptions {
+    /// Child stack top; 0 inherits the parent RSP.
+    pub child_stack: u64,
+    /// `CLONE_SETTLS` and its `tls` argument.
+    pub settls: bool,
+    pub tls: u64,
+    /// `CLONE_CHILD_SETTID` target in the child's space.
+    pub child_settid: Option<u64>,
+    /// `CLONE_CHILD_CLEARTID` target stored in the child PCB;
+    /// 0 stores nothing.
+    pub child_cleartid: u64,
+    /// Recorded exit signal: 0 or `SIGCHLD` (generated to the
+    /// parent at child exit since D72).
+    pub exit_signal: u64,
+}
+
+impl Default for LinuxCloneOptions {
+    fn default() -> Self {
+        Self {
+            child_stack: 0,
+            settls: false,
+            tls: 0,
+            child_settid: None,
+            child_cleartid: 0,
+            exit_signal: aera_linux_abi::LINUX_SIGCHLD,
+        }
+    }
+}
+
+/// Per-process Linux signal state (D72 first slice, D73
+/// handler delivery): pending and blocked masks, one
+/// disposition record per standard signal, the sender PID
+/// recorded for each pending signal, and the stopped flag.
+/// A disposition is `SIG_DFL`, `SIG_IGN`, or a validated
+/// user handler with `SA_RESTORER` (D73;
+/// `linux_validate_sigaction` decides at install time).
+///
+/// Invariant: a pending bit is set only while the signal
+/// cannot currently be acted on (blocked, stopped, or a
+/// caught signal awaiting its delivery point — the
+/// syscall-return path for the running process, dispatch
+/// for a Ready/parked one). Generation acts at once
+/// otherwise, and unblocking/`SIGCONT`/`rt_sigaction`
+/// re-scan the pending mask. Standard signals coalesce:
+/// repeated generation while pending is one pending bit,
+/// as on Linux, and the first recorded sender is kept.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LinuxSignalState {
+    pending: u64,
+    blocked: u64,
+    /// Indexed by signal number (1..=31 used); `SIG_DFL`,
+    /// `SIG_IGN`, or a validated handler address (D73).
+    handler: [u64; 32],
+    flags: [u64; 32],
+    restorer: [u64; 32],
+    mask: [u64; 32],
+    /// Sender PID recorded when the signal was queued
+    /// (D73, for `siginfo.si_pid`); 0 when unknown. Kept
+    /// with the pending bit and cleared on delivery.
+    sender: [u64; 32],
+    /// Stopped by a default-stop signal (D72 minimal job
+    /// control): a Ready process with this set is never
+    /// selected, a Blocked process keeps its wait reason and
+    /// retries its syscall only after `SIGCONT`, and a
+    /// self-stopped process additionally parks in
+    /// `LinuxWaitReason::SignalStop`. There is no
+    /// `WUNTRACED` reporting yet.
+    stopped: bool,
+}
+
+impl LinuxSignalState {
+    const fn new() -> Self {
+        Self {
+            pending: 0,
+            blocked: 0,
+            handler: [0; 32],
+            flags: [0; 32],
+            restorer: [0; 32],
+            mask: [0; 32],
+            sender: [0; 32],
+            stopped: false,
+        }
+    }
+
+    fn disposition(&self, signal: u64) -> aera_linux_abi::LinuxSigaction {
+        let index = signal as usize;
+        aera_linux_abi::LinuxSigaction {
+            handler: self.handler[index],
+            flags: self.flags[index],
+            restorer: self.restorer[index],
+            mask: self.mask[index],
+        }
+    }
+
+    /// Whether terminated children are auto-reaped instead of
+    /// retained as zombies: `SIGCHLD` disposition `SIG_IGN` or
+    /// `SA_NOCLDWAIT`, as on Linux.
+    fn sigchld_auto_reap(&self) -> bool {
+        let index = aera_linux_abi::LINUX_SIGCHLD as usize;
+        self.handler[index] == aera_linux_abi::LINUX_SIG_IGN
+            || self.flags[index] & aera_linux_abi::LINUX_SA_NOCLDWAIT != 0
+    }
+
+    /// Child state at fork/clone/vfork (D72), per Linux: the
+    /// blocked mask and every disposition are inherited, the
+    /// pending set is empty (pending signals are not inherited
+    /// — a `SIGINT` pending on the parent must not kill the
+    /// child), and the child is not stopped.
+    fn fork_child(&self) -> Self {
+        let mut child = *self;
+        child.pending = 0;
+        child.sender = [0; 32];
+        child.stopped = false;
+        child
+    }
+
+    /// Image replacement at `execve` (D72), per Linux: the
+    /// blocked mask and pending set are preserved, `SIG_IGN`
+    /// dispositions (with their flags) stay ignored, and every
+    /// other disposition resets to `SIG_DFL` with flags,
+    /// restorer, and mask cleared — the caught-handler reset
+    /// rule (D73 handlers included). The
+    /// stopped flag is untouched: a stopped process cannot
+    /// execve, so it is always clear here in practice.
+    fn exec_reset(&mut self) {
+        for signal in 1..=aera_linux_abi::LINUX_SIGNAL_MAX as usize {
+            if self.handler[signal] != aera_linux_abi::LINUX_SIG_IGN {
+                self.handler[signal] = aera_linux_abi::LINUX_SIG_DFL;
+                self.flags[signal] = 0;
+                self.restorer[signal] = 0;
+                self.mask[signal] = 0;
+            }
+        }
+    }
+}
+
+/// What generating (or newly unblocking) a signal does to its
+/// target (D72, `Caught` added D73). `Terminate`/`Stop`
+/// require caller action: teardown for another process, the
+/// exit trampoline or a `SignalStop` park for the caller
+/// itself. `Continue` means a stopped target resumed and its
+/// pending mask must be re-scanned (a signal queued while
+/// stopped now acts). `Caught` means the signal has a user
+/// handler and is pending delivery at the target's next
+/// delivery point (syscall return for the running process,
+/// dispatch for a Ready/parked one, which the caller wakes);
+/// the pending bit stays set until delivery commits, so
+/// re-scanning is idempotent. `Pending`/`Discard` need
+/// nothing further and never wake a parked target.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LinuxSignalAction {
+    Discard,
+    Pending,
+    Terminate(u64),
+    Stop,
+    Continue,
+    Caught(u64),
+}
+
+/// Outcome of syscall-return signal delivery (D73).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LinuxSignalReturnOutcome {
+    /// No caught signal deliverable (or handler nesting at
+    /// the documented depth bound): return normally.
+    None,
+    /// Frame built; the syscall frame now enters the handler.
+    Delivered,
+    /// A deliverable handler's frame could not be written
+    /// (bad user stack): terminate with `SIGSEGV`.
+    FatalSegv,
+}
+
+/// Queue `signal` pending on `state`, recording `sender`
+/// when the bit was not already set (coalescing keeps the
+/// first sender, as the first instance is the one delivered).
+fn linux_signal_queue(state: &mut LinuxSignalState, signal: u64, sender: u64) {
+    let bit = aera_linux_abi::linux_signal_mask_bit(signal);
+    if state.pending & bit == 0 {
+        state.sender[signal as usize] = sender;
+    }
+    state.pending |= bit;
+}
+
+/// Generate `signal` (1..=31) on `state` with no recorded
+/// sender; see `linux_signal_generate_from`. Production
+/// callers always record a sender, so this is test-only.
+#[cfg(test)]
+fn linux_signal_generate(
+    state: &mut LinuxSignalState,
+    signal: u64,
+) -> LinuxSignalAction {
+    linux_signal_generate_from(state, signal, 0)
+}
+
+/// Generate `signal` (1..=31) on `state` from `sender`
+/// (0 when unknown), mutating pending/stopped and returning
+/// the action (D72, caught handlers D73). `SIGKILL` always
+/// terminates, blocked or stopped. `SIGCONT` always resumes
+/// a stopped process — even when blocked or ignored, as on
+/// Linux — clears pending stop signals, and is then itself
+/// delivered to a caught handler. A caught signal (any
+/// default action, stop and default-ignore included) queues
+/// pending and reports `Caught` when unblocked and not
+/// stopped, `Pending` otherwise; delivery itself happens at
+/// the target's delivery point. An explicit `SIG_IGN`
+/// discards at once, even when blocked (so a later
+/// `sigpending`, not yet implemented, would not report it; a
+/// documented deviation). A default-ignore signal queues
+/// while blocked and is discarded on unblock, as on Linux.
+/// A default-stop signal queues while blocked, is discarded
+/// when already stopped, and otherwise stops. A terminating
+/// signal queues while blocked or stopped and otherwise
+/// terminates with its signal wait status.
+fn linux_signal_generate_from(
+    state: &mut LinuxSignalState,
+    signal: u64,
+    sender: u64,
+) -> LinuxSignalAction {
+    use aera_linux_abi::LinuxSignalDefault;
+    let bit = aera_linux_abi::linux_signal_mask_bit(signal);
+    if signal == aera_linux_abi::LINUX_SIGKILL {
+        state.pending &= !bit;
+        return LinuxSignalAction::Terminate(signal);
+    }
+    let handler = state.handler[signal as usize];
+    let caught = aera_linux_abi::linux_handler_is_caught(handler);
+    if signal == aera_linux_abi::LINUX_SIGCONT {
+        // Pending stop signals are cancelled by SIGCONT.
+        for stop in [
+            aera_linux_abi::LINUX_SIGSTOP,
+            aera_linux_abi::LINUX_SIGTSTP,
+            aera_linux_abi::LINUX_SIGTTIN,
+            aera_linux_abi::LINUX_SIGTTOU,
+        ] {
+            state.pending &= !aera_linux_abi::linux_signal_mask_bit(stop);
+        }
+        let was_stopped = state.stopped;
+        state.stopped = false;
+        if caught {
+            linux_signal_queue(state, signal, sender);
+            if was_stopped {
+                // Resume first; the caller re-scans and the
+                // handler is delivered at dispatch.
+                return LinuxSignalAction::Continue;
+            }
+            return if state.blocked & bit != 0 {
+                LinuxSignalAction::Pending
+            } else {
+                LinuxSignalAction::Caught(signal)
+            };
+        }
+        state.pending &= !bit;
+        return if was_stopped {
+            LinuxSignalAction::Continue
+        } else {
+            LinuxSignalAction::Discard
+        };
+    }
+    if handler == aera_linux_abi::LINUX_SIG_IGN {
+        state.pending &= !bit;
+        return LinuxSignalAction::Discard;
+    }
+    let blocked = state.blocked & bit != 0;
+    if caught {
+        linux_signal_queue(state, signal, sender);
+        return if blocked || state.stopped {
+            LinuxSignalAction::Pending
+        } else {
+            LinuxSignalAction::Caught(signal)
+        };
+    }
+    match aera_linux_abi::linux_signal_default(signal) {
+        Some(LinuxSignalDefault::Ignore) => {
+            if blocked {
+                linux_signal_queue(state, signal, sender);
+                LinuxSignalAction::Pending
+            } else {
+                state.pending &= !bit;
+                LinuxSignalAction::Discard
+            }
+        }
+        Some(LinuxSignalDefault::Stop) => {
+            if state.stopped {
+                state.pending &= !bit;
+                LinuxSignalAction::Discard
+            } else if blocked {
+                linux_signal_queue(state, signal, sender);
+                LinuxSignalAction::Pending
+            } else {
+                state.pending &= !bit;
+                state.stopped = true;
+                LinuxSignalAction::Stop
+            }
+        }
+        // Continue is SIGCONT, handled above; it cannot reach
+        // here, and treating it as Discard keeps this total.
+        Some(LinuxSignalDefault::Continue) | None => {
+            LinuxSignalAction::Discard
+        }
+        Some(
+            LinuxSignalDefault::Terminate | LinuxSignalDefault::Core,
+        ) => {
+            if blocked || state.stopped {
+                linux_signal_queue(state, signal, sender);
+                LinuxSignalAction::Pending
+            } else {
+                state.pending &= !bit;
+                LinuxSignalAction::Terminate(signal)
+            }
+        }
+    }
+}
+
+/// Re-scan the pending mask after unblocking, `SIGCONT`, or a
+/// disposition change (D72, caught handlers D73): discard
+/// newly-ignorable signals and act on the lowest-numbered
+/// newly-deliverable one. `Discard` means nothing actionable
+/// remains. A caught signal reports `Caught` with its
+/// pending bit left set — delivery at the syscall-return or
+/// dispatch point commits it — while default actions commit
+/// here. A signal pending on a stopped process stays queued
+/// until `SIGCONT` (a stop signal pending on a stopped
+/// process is discarded).
+fn linux_signal_deliver_pending(
+    state: &mut LinuxSignalState,
+) -> LinuxSignalAction {
+    use aera_linux_abi::LinuxSignalDefault;
+    for signal in 1..=aera_linux_abi::LINUX_SIGNAL_MAX {
+        let bit = aera_linux_abi::linux_signal_mask_bit(signal);
+        if state.pending & bit == 0 || state.blocked & bit != 0 {
+            continue;
+        }
+        let handler = state.handler[signal as usize];
+        if handler == aera_linux_abi::LINUX_SIG_IGN {
+            state.pending &= !bit;
+            continue;
+        }
+        if aera_linux_abi::linux_handler_is_caught(handler) {
+            if !state.stopped {
+                return LinuxSignalAction::Caught(signal);
+            }
+            continue;
+        }
+        match aera_linux_abi::linux_signal_default(signal) {
+            Some(LinuxSignalDefault::Ignore)
+            | Some(LinuxSignalDefault::Continue)
+            | None => {
+                state.pending &= !bit;
+            }
+            Some(LinuxSignalDefault::Stop) => {
+                state.pending &= !bit;
+                if !state.stopped {
+                    state.stopped = true;
+                    return LinuxSignalAction::Stop;
+                }
+            }
+            Some(
+                LinuxSignalDefault::Terminate | LinuxSignalDefault::Core,
+            ) => {
+                if !state.stopped {
+                    state.pending &= !bit;
+                    return LinuxSignalAction::Terminate(signal);
+                }
+            }
+        }
+    }
+    LinuxSignalAction::Discard
+}
+
+/// Lowest-numbered pending caught signal deliverable now
+/// (D73): pending, unblocked, caught disposition, process
+/// not stopped. This is the delivery-point selection; the
+/// lowest number wins, as Linux delivers standard signals
+/// in number order.
+fn linux_signal_next_caught(state: &LinuxSignalState) -> Option<u64> {
+    if state.stopped {
+        return None;
+    }
+    (1..=aera_linux_abi::LINUX_SIGNAL_MAX).find(|&signal| {
+        let bit = aera_linux_abi::linux_signal_mask_bit(signal);
+        state.pending & bit != 0
+            && state.blocked & bit == 0
+            && aera_linux_abi::linux_handler_is_caught(
+                state.handler[signal as usize],
+            )
+    })
+}
+
+/// One handler delivery, decided but not yet committed
+/// (D73): everything frame construction needs. Peek/commit
+/// are split so a frame that cannot be written (bad user
+/// stack) leaves the pending bit and blocked mask untouched
+/// instead of losing the signal or half-entering a handler.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LinuxSignalDelivery {
+    signal: u64,
+    handler: u64,
+    restorer: u64,
+    flags: u64,
+    sender: u64,
+    /// Blocked mask before delivery; saved in the frame and
+    /// restored by `rt_sigreturn`.
+    saved_blocked: u64,
+    /// Blocked mask while the handler runs: the saved mask
+    /// plus `sa_mask`, plus the signal itself unless
+    /// `SA_NODEFER`.
+    handler_blocked: u64,
+}
+
+/// Decide the next handler delivery without mutating state
+/// (D73), or `None` when no caught signal is deliverable.
+fn linux_signal_peek_delivery(
+    state: &LinuxSignalState,
+) -> Option<LinuxSignalDelivery> {
+    let signal = linux_signal_next_caught(state)?;
+    let index = signal as usize;
+    let flags = state.flags[index];
+    let mut handler_blocked = state.blocked | state.mask[index];
+    if flags & aera_linux_abi::LINUX_SA_NODEFER == 0 {
+        handler_blocked |= aera_linux_abi::linux_signal_mask_bit(signal);
+    }
+    Some(LinuxSignalDelivery {
+        signal,
+        handler: state.handler[index],
+        restorer: state.restorer[index],
+        flags,
+        sender: state.sender[index],
+        saved_blocked: state.blocked,
+        handler_blocked: aera_linux_abi::linux_sanitise_signal_mask(
+            handler_blocked,
+        ),
+    })
+}
+
+/// Commit a delivery whose frame has been written (D73):
+/// clear the pending bit and recorded sender, install the
+/// handler blocked mask, and apply `SA_RESETHAND` (the
+/// disposition resets to plain `SIG_DFL` before the handler
+/// runs, as on Linux, so a second instance defaults).
+fn linux_signal_commit_delivery(
+    state: &mut LinuxSignalState,
+    delivery: &LinuxSignalDelivery,
+) {
+    let index = delivery.signal as usize;
+    state.pending &= !aera_linux_abi::linux_signal_mask_bit(delivery.signal);
+    state.sender[index] = 0;
+    state.blocked = delivery.handler_blocked;
+    if delivery.flags & aera_linux_abi::LINUX_SA_RESETHAND != 0 {
+        state.handler[index] = aera_linux_abi::LINUX_SIG_DFL;
+        state.flags[index] = 0;
+        state.restorer[index] = 0;
+        state.mask[index] = 0;
+    }
+}
+
+/// What a caught signal does to a syscall it interrupted
+/// before completion (D73): the saved context the handler
+/// returns to. `interrupted_rip` is the `syscall`
+/// instruction itself and `syscall_number` its number (the
+/// parked-retry context). With `SA_RESTART` the saved
+/// context retries the instruction with its original number
+/// and arguments, so the call re-decides after the handler
+/// and cannot double-execute (nothing was transferred).
+/// Without it the saved context resumes after the
+/// instruction with `RAX == -EINTR`. A completed syscall is
+/// not decided here: its result and return address are saved
+/// verbatim whatever the flags say.
+fn linux_signal_interrupted_outcome(
+    flags: u64,
+    interrupted_rip: u64,
+    syscall_number: u64,
+) -> (u64, u64) {
+    if flags & aera_linux_abi::LINUX_SA_RESTART != 0 {
+        (interrupted_rip, syscall_number)
+    } else {
+        (
+            interrupted_rip + 2,
+            (-(aera_linux_abi::LINUX_EINTR as i64)) as u64,
+        )
+    }
+}
+
+/// Apply one `rt_sigaction` to `state` (D72, handler
+/// dispositions D73), returning the previous disposition and
+/// any action the change makes deliverable. `signal`
+/// outside 1..=31 is `EINVAL` (real-time signals are not
+/// implemented), `SIGKILL`/`SIGSTOP` are `EINVAL` for any
+/// new disposition, and the record itself must pass
+/// `linux_validate_sigaction`: unknown flag bits and
+/// `SA_ONSTACK` are `EINVAL` (never silently ignored), and
+/// a handler requires `SA_RESTORER` with a user-range
+/// restorer. A rejected record stores nothing. Installing
+/// `SIG_IGN` discards a pending instance, as on Linux;
+/// installing a handler for a pending unblocked signal
+/// reports `Caught` for delivery on the syscall return.
+/// `act == None` is a pure query.
+fn linux_sigaction_apply(
+    state: &mut LinuxSignalState,
+    signal: i64,
+    act: Option<aera_linux_abi::LinuxSigaction>,
+) -> Result<(aera_linux_abi::LinuxSigaction, LinuxSignalAction), i64> {
+    if signal < 1 || signal > aera_linux_abi::LINUX_SIGNAL_MAX as i64 {
+        return Err(-22); // EINVAL
+    }
+    let signal = signal as u64;
+    let old = state.disposition(signal);
+    let Some(act) = act else {
+        return Ok((old, LinuxSignalAction::Discard));
+    };
+    if signal == aera_linux_abi::LINUX_SIGKILL
+        || signal == aera_linux_abi::LINUX_SIGSTOP
+    {
+        return Err(-22); // EINVAL: cannot be caught, blocked, or ignored
+    }
+    aera_linux_abi::linux_validate_sigaction(&act).map_err(|errno| -(errno as i64))?;
+    let index = signal as usize;
+    state.handler[index] = act.handler;
+    state.flags[index] = act.flags;
+    state.restorer[index] = act.restorer;
+    state.mask[index] = aera_linux_abi::linux_sanitise_signal_mask(act.mask);
+    if act.handler == aera_linux_abi::LINUX_SIG_IGN {
+        state.pending &= !aera_linux_abi::linux_signal_mask_bit(signal);
+    }
+    let action = linux_signal_deliver_pending(state);
+    Ok((old, action))
+}
+
+/// Apply one `rt_sigprocmask` to `state` (D72), returning the
+/// previous blocked mask and any action unblocking makes
+/// deliverable (a pending terminating signal kills the caller
+/// before the syscall returns, a pending stop signal stops
+/// it, as on Linux). `how` is validated only when a set is
+/// given, as on Linux; `SIGKILL`/`SIGSTOP` bits in the set
+/// are silently cleared.
+fn linux_sigprocmask_apply(
+    state: &mut LinuxSignalState,
+    how: i64,
+    set: Option<u64>,
+) -> Result<(u64, LinuxSignalAction), i64> {
+    let old = state.blocked;
+    let Some(set) = set else {
+        return Ok((old, LinuxSignalAction::Discard));
+    };
+    let set = aera_linux_abi::linux_sanitise_signal_mask(set);
+    state.blocked = match how as u64 {
+        aera_linux_abi::LINUX_SIG_BLOCK => old | set,
+        aera_linux_abi::LINUX_SIG_UNBLOCK => old & !set,
+        aera_linux_abi::LINUX_SIG_SETMASK => set,
+        _ => return Err(-22), // EINVAL
+    };
+    let action = linux_signal_deliver_pending(state);
+    Ok((old, action))
+}
+
+/// Which process a `kill(pid, signal)` names (D72).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LinuxKillDecision {
+    /// A live process (the caller itself included).
+    Target(u64),
+    /// A zombie: it exists, so `kill` succeeds and the signal
+    /// is discarded, as on Linux.
+    Zombie(u64),
+}
+
+/// Decide a `kill(pid, signal)` against a table snapshot
+/// (D72). The signal is validated first (`EINVAL` outside
+/// 0..=31; real-time signals are not implemented), then the
+/// target form: only `pid > 0` is supported. `pid == 0` and
+/// `pid < -1` name process groups and `pid == -1` broadcasts;
+/// AERA has no process groups, so all three are `EINVAL`
+/// rather than signalling a wrong set of processes. An
+/// unknown PID (or one mid-teardown) is `ESRCH`. There is no
+/// permission check: AERA is a single-user system and every
+/// process may signal every other, so `EPERM` never occurs.
+fn linux_kill_decision(
+    records: &[Option<LinuxChildRecord>; MAX_PROCESSES],
+    pid: i64,
+    signal: i64,
+) -> Result<LinuxKillDecision, i64> {
+    if signal < 0 || signal > aera_linux_abi::LINUX_SIGNAL_MAX as i64 {
+        return Err(-22); // EINVAL
+    }
+    if pid <= 0 {
+        return Err(-22); // EINVAL: no process groups / broadcast
+    }
+    for record in records.iter().flatten() {
+        if record.pid == pid as u64 {
+            return match record.state {
+                ProcessState::Ready
+                | ProcessState::Running
+                | ProcessState::Blocked => Ok(LinuxKillDecision::Target(record.pid)),
+                ProcessState::Zombie => Ok(LinuxKillDecision::Zombie(record.pid)),
+                ProcessState::Terminated => Err(-3), // ESRCH
+            };
+        }
+    }
+    Err(-3) // ESRCH
 }
 
 /// Decide a `wait4(requested, ..., options)` for `parent_pid`
@@ -633,17 +1654,16 @@ enum LinuxWaitDecision {
 /// dispatcher's user-pointer validation (true for a null or
 /// validated pointer): when a zombie would be reaped and either
 /// is false the result is EFAULT and nothing is reaped, while
-/// ECHILD/WNOHANG/EAGAIN outcomes ignore the pointers, as on
+/// ECHILD/WNOHANG/Park outcomes ignore the pointers, as on
 /// Linux. No matching child — none at all, a PID that is not
 /// this parent's child, or one already reaped — is ECHILD. A
 /// matching live child with no zombie is `StillRunning` under
-/// `WNOHANG` and EAGAIN without it: the syscall frame cannot be
-/// parked yet (the D67 deviation, deferred to D70), and a
-/// dispatcher wait would monopolise the BSP so the child could
-/// never run to exit — returning EAGAIN lets the parent retry
-/// after preemption has run the child. A terminated-but-not-zombie
-/// entry is mid-teardown and matches nothing. When several zombies
-/// match, the lowest slot is reaped first, deterministically.
+/// `WNOHANG` and `Park` without it (D70): the caller blocks in
+/// `ChildWait` and retries when a matching child zombifies,
+/// retiring the D67/D69 EAGAIN deviation. A
+/// terminated-but-not-zombie entry is mid-teardown and matches
+/// nothing. When several zombies match, the lowest slot is
+/// reaped first, deterministically.
 fn linux_wait4_decision(
     records: &[Option<LinuxChildRecord>; MAX_PROCESSES],
     parent_pid: u64,
@@ -690,7 +1710,7 @@ fn linux_wait4_decision(
         if wnohang {
             Ok(LinuxWaitDecision::StillRunning)
         } else {
-            Err(-11) // EAGAIN: blocking wait cannot park yet (D70)
+            Ok(LinuxWaitDecision::Park)
         }
     } else {
         Err(-10) // ECHILD
@@ -758,6 +1778,11 @@ pub struct ProcessControlBlock {
     sleep_armed: bool,
     ipc_wait_object: u64,
     ipc_wait_armed: bool,
+    /// D70 parked Linux syscall wait reason; `None` unless this
+    /// process is Blocked in a blocking wait4/pipe/console call.
+    /// A fork child and a fresh execve image start with `None`
+    /// (construction / explicit clear), and teardown clears it.
+    linux_wait: LinuxWaitReason,
     /// Linux x86-64 anonymous mmap search cursor (private to this process).
     linux_mmap_cursor: u64,
     /// Linux program break; heap mappings are tracked in this address space.
@@ -772,6 +1797,45 @@ pub struct ProcessControlBlock {
     /// exit syscall records one; a fresh fork child and a fresh
     /// execve image both start with None.
     linux_exit_status: Option<i32>,
+    /// D71 recorded clone exit signal (0 or SIGCHLD; fork/vfork
+    /// children and loader-created processes record SIGCHLD).
+    /// Since D72 it is honoured at exit: SIGCHLD is generated
+    /// to the parent, 0 generates nothing; zombie retention
+    /// for wait4 applies either way (unless the parent
+    /// auto-reaps via SIG_IGN/SA_NOCLDWAIT).
+    linux_exit_signal: u64,
+    /// D71 `CLONE_CHILD_CLEARTID` target in this process's own
+    /// address space, cleared at teardown before that space is
+    /// destroyed. Zero when clone did not record one (fork and
+    /// vfork children never inherit the parent's pointer, as on
+    /// Linux); `execve` zeroes it for the fresh image.
+    linux_clear_child_tid: u64,
+    /// D72 per-process signal state: pending/blocked masks,
+    /// dispositions, stopped flag. Inherited at
+    /// fork/clone/vfork with pending cleared, reset by the
+    /// execve rules, and cleared at teardown so a retained
+    /// zombie holds no signal state.
+    linux_signals: LinuxSignalState,
+    /// D73 kernel-side FPU/SIMD preservation across handler
+    /// delivery: each delivery pushes the interrupted image
+    /// here and `rt_sigreturn` pops it back, so the handler
+    /// sees the interrupted state, its own SIMD use cannot
+    /// leak into the resumed context, and no user-supplied
+    /// XSAVE image is ever restored. Bounded nesting: at
+    /// depth 4 a further caught signal stays pending until
+    /// a handler returns (documented limit). A fork child
+    /// starts empty (it is not inside a handler delivery of
+    /// its own), `execve` clears it, teardown clears it.
+    linux_signal_fpu_stack: [crate::fpu::FpuState; 4],
+    linux_signal_fpu_depth: usize,
+    /// D73: this process was woken from a parked retry
+    /// syscall (wait4/pipe/console) by a caught signal, so
+    /// its saved context is the interrupted `syscall`
+    /// instruction and delivery must decide `EINTR` versus
+    /// `SA_RESTART` retry. Cleared on delivery, `execve`,
+    /// and teardown; never set for a resume park
+    /// (vfork/SignalStop), whose syscall already completed.
+    linux_signal_interrupted_syscall: bool,
     /// D53 Ring-3 lifecycle finalization is claimed exactly once per image.
     linux_lifecycle_exit: LinuxLifecycleExit,
     address_space: AddressSpace,
@@ -891,12 +1955,19 @@ impl ProcessControlBlock {
             sleep_armed: false,
             ipc_wait_object: 0,
             ipc_wait_armed: false,
+            linux_wait: LinuxWaitReason::None,
             linux_mmap_cursor: 0x1000_0000,
             linux_brk: 0x3000_0000,
             linux_fs_base: 0,
             linux_fds,
             linux_cwd: LinuxCwd::root(),
             linux_exit_status: None,
+            linux_exit_signal: aera_linux_abi::LINUX_SIGCHLD,
+            linux_clear_child_tid: 0,
+            linux_signals: LinuxSignalState::new(),
+            linux_signal_fpu_stack: [crate::fpu::FpuState::zeroed(); 4],
+            linux_signal_fpu_depth: 0,
+            linux_signal_interrupted_syscall: false,
             linux_lifecycle_exit: LinuxLifecycleExit::EMPTY,
             address_space,
             kernel_stack_slot,
@@ -927,10 +1998,33 @@ impl ProcessControlBlock {
         self.sleep_deadline = 0;
         self.ipc_wait_armed = false;
         self.ipc_wait_object = 0;
+        self.linux_wait = LinuxWaitReason::None;
+        // D72: teardown ends all signal state. Clearing the
+        // stopped flag and pending mask here means a retained
+        // zombie is never mistaken for a stopped live process
+        // and a reused slot starts from the constructor state.
+        self.linux_signals = LinuxSignalState::new();
+        self.linux_signal_fpu_depth = 0;
+        self.linux_signal_interrupted_syscall = false;
         crate::virtio_gpu::release_owner_surfaces(self.pid)?;
         // Shared TheLevel resources are independent of private address-space
         // frames and must be reclaimed through their own ownership manager.
         crate::thelevel_resources::release_owner(self.pid)?;
+        // D71 CLONE_CHILD_CLEARTID: clear the recorded tid word
+        // in this process's own space before it is destroyed.
+        // Best-effort, as on Linux: the page may have been
+        // unmapped or protected since clone, and a failed clear
+        // must not block teardown. No futex wake exists yet, so
+        // a waiter on the word is not woken (documented limit).
+        if let Some(target) = linux_clear_child_tid_target(self.linux_clear_child_tid) {
+            if self.address_space.write_user_i32(target, 0).is_err() {
+                crate::kprintln!(
+                    "[LINUX-ABI] WARN: PID {} clear_child_tid {:#x} could not be cleared at teardown.",
+                    self.pid, target
+                );
+            }
+            self.linux_clear_child_tid = 0;
+        }
         self.address_space.destroy()?;
         // A terminating receiver must not leave a stale PID in another
         // endpoint's bounded wait list. Owned endpoints are closed next.
@@ -1062,6 +2156,28 @@ impl ProcessManager {
                     phase, slot, process.pid, raw_state, pcb_start, stack_start, stack_end
                 );
                 return Err("Process table contains an invalid PID or state discriminant");
+            }
+            // D70: at most one wait mechanism armed, and an armed
+            // Linux wait reason only on a Blocked process. The
+            // discriminant was just validated, so reading `state`
+            // as the enum is sound here.
+            if !linux_blocked_wait_valid(
+                process.state,
+                process.sleep_armed,
+                process.ipc_wait_armed,
+                process.linux_wait,
+            ) {
+                crate::kprintln!(
+                    "[PCB-TRACE] WAIT-CORRUPT phase={} slot={} pid={} raw_state={} sleep={} ipc={} linux_wait={:?}",
+                    phase,
+                    slot,
+                    process.pid,
+                    raw_state,
+                    process.sleep_armed,
+                    process.ipc_wait_armed,
+                    process.linux_wait
+                );
+                return Err("Process table contains inconsistent blocked wait state");
             }
             if stack_start >= stack_end
                 || stack_end - stack_start != KERNEL_STACK_SIZE as u64
@@ -1229,6 +2345,43 @@ impl ProcessManager {
         // A fresh image has not exited: drop any status an earlier
         // exit claim recorded before finalizers ran (D69).
         process.linux_exit_status = None;
+        // A fresh image is not parked in any syscall (D70): the
+        // running process cannot hold an armed wait, and clearing
+        // it here keeps that invariant explicit across execve.
+        process.linux_wait = LinuxWaitReason::None;
+        // A fresh image records no clear_child_tid (D71): the
+        // pointer named the old image's memory, and clearing a
+        // stale address into the new image at teardown would
+        // corrupt it. set_tid_address would record a new one.
+        process.linux_clear_child_tid = 0;
+        // D72 signal rules across execve: blocked mask and
+        // pending set preserved, SIG_IGN dispositions stay
+        // ignored, every other disposition resets to SIG_DFL
+        // (the caught-handler reset rule). See
+        // LinuxSignalState::exec_reset.
+        process.linux_signals.exec_reset();
+        // A fresh image is inside no handler: the FPU stash
+        // and interrupted-syscall marker name the old image's
+        // delivery and must not leak into the new one (D73).
+        process.linux_signal_fpu_depth = 0;
+        process.linux_signal_interrupted_syscall = false;
+        let parent_pid = process.parent_pid;
+        // Pipe ends closed by execve may be the last of their kind:
+        // collect their ids so parked counterparts can be woken
+        // (EOF/EPIPE) once the descriptors are gone (D70).
+        let mut cloexec_pipe_ids = [0u64; LINUX_FD_CAPACITY];
+        for (index, entry) in process.linux_fds.iter().enumerate() {
+            if let Some(descriptor) = entry {
+                if descriptor.cloexec
+                    && matches!(
+                        descriptor.kind,
+                        LinuxFdKind::PipeRead | LinuxFdKind::PipeWrite
+                    )
+                {
+                    cloexec_pipe_ids[index] = descriptor.pipe_id;
+                }
+            }
+        }
         // execve closes O_CLOEXEC descriptors and releases their file
         // capabilities; every other descriptor (including stdio and shared
         // offsets) survives the image replacement.
@@ -1247,6 +2400,20 @@ impl ProcessManager {
                 );
             }
         }
+        for pipe_id in cloexec_pipe_ids {
+            if pipe_id != 0 {
+                self.wake_pipe_counterparts_after_close(pipe_id);
+            }
+        }
+        // D71: a successful execve releases a vfork parent
+        // parked on this child. This runs only after the image
+        // replacement has committed; every failure path above
+        // returns before it, so a failed execve leaves the
+        // parent parked, as on Linux.
+        self.wake_linux_waiters(LinuxWakeEvent::ChildExec {
+            parent_pid,
+            child_pid: pid,
+        });
         write_fs_base_msr(0);
         Ok(())
     }
@@ -1980,7 +3147,11 @@ impl ProcessManager {
         Ok(written)
     }
 
-    pub(crate) fn linux_read_current(&mut self, fd: u64, buffer: &mut [u8]) -> Result<usize, i64> {
+    pub(crate) fn linux_read_current(
+        &mut self,
+        fd: u64,
+        buffer: &mut [u8],
+    ) -> Result<LinuxIoResult, i64> {
         let index = usize::try_from(fd).map_err(|_| -9i64)?;
         let pid = self.current_pid.ok_or(-3i64)?;
         let descriptor = self.linux_descriptor(pid, index).ok_or(-9i64)?;
@@ -1991,55 +3162,130 @@ impl ProcessManager {
             return Err(-9); // EBADF: the write end is not readable
         }
         if descriptor.kind == LinuxFdKind::PipeRead {
-            // Pipe read (D67): buffered bytes return at once; an
-            // empty pipe is EOF (0) when no write end remains in any
-            // process, and EAGAIN otherwise — with O_NONBLOCK as on
-            // Linux, and without it as the documented D67 deviation
-            // (a dispatcher wait would deadlock; see pipe.rs).
+            // Pipe read (D67, blocking since D70): buffered bytes
+            // return at once; an empty pipe is EOF (0) when no
+            // write end remains in any process; otherwise a
+            // blocking reader parks until data is written or the
+            // last write end closes, and only O_NONBLOCK is
+            // EAGAIN, as on Linux.
             if !descriptor.readable
                 || !Self::validate_linux_descriptor(pid, &descriptor, abi::CapRights::READ)
             {
                 return Err(-9);
             }
             if buffer.is_empty() {
-                return Ok(0);
+                return Ok(LinuxIoResult::Bytes(0));
             }
             let (_, writers) = self.linux_pipe_end_counts(descriptor.pipe_id);
-            return crate::pipe::with_pipe(descriptor.pipe_id, |pipe| {
-                let count = pipe.read_into(buffer);
-                if count != 0 {
-                    Ok(count)
-                } else if writers == 0 {
-                    Ok(0) // EOF: every write end is closed
-                } else {
-                    Err(-11) // EAGAIN
-                }
+            let count = crate::pipe::with_pipe(descriptor.pipe_id, |pipe| {
+                pipe.read_into(buffer)
             })
             .ok_or(-5)?; // EIO: descriptor references a freed pipe
+            return match linux_pipe_read_decision(count, writers, descriptor.nonblock) {
+                LinuxPipeIoDecision::Bytes(count) => {
+                    // Freed space may unblock a parked writer.
+                    self.wake_linux_waiters(LinuxWakeEvent::PipeSpace {
+                        pipe_id: descriptor.pipe_id,
+                    });
+                    Ok(LinuxIoResult::Bytes(count))
+                }
+                LinuxPipeIoDecision::Eof => Ok(LinuxIoResult::Bytes(0)),
+                LinuxPipeIoDecision::Again => Err(-11), // EAGAIN
+                // D73: never park with a caught signal
+                // deliverable; the call transferred nothing,
+                // so it interrupts (EINTR/SA_RESTART).
+                LinuxPipeIoDecision::Park if self.linux_current_caught_pending() => {
+                    Ok(LinuxIoResult::Interrupted)
+                }
+                LinuxPipeIoDecision::Park => Ok(LinuxIoResult::Park(
+                    LinuxWaitReason::PipeRead {
+                        pipe_id: descriptor.pipe_id,
+                    },
+                )),
+                LinuxPipeIoDecision::Epipe => Err(-5), // unreachable for reads
+            };
         }
         if descriptor.kind == LinuxFdKind::Stdio {
             // Console stdin (D66): readable stdio descriptors (fd 0 and
             // its duplicates) read canonical lines from the keyboard
             // queue; writable ones (stdout/stderr) stay EBADF. An empty
             // buffer succeeds without consuming input, as on Linux.
-            // WouldBlock is EAGAIN here; the syscall dispatcher turns it
-            // into a blocking wait unless O_NONBLOCK is set.
+            // WouldBlock parks a blocking reader (D70, replacing
+            // the D66 dispatcher sti;hlt wait so other processes
+            // run while input is awaited) and is EAGAIN only
+            // under O_NONBLOCK.
             if !descriptor.readable {
                 return Err(-9);
             }
             if buffer.is_empty() {
-                return Ok(0);
+                return Ok(LinuxIoResult::Bytes(0));
             }
-            return crate::console::with_console_input(|console| {
+            let mut interrupts = 0usize;
+            let read = crate::console::with_console_input(|console| {
                 while let Some(event) = crate::keyboard::next_event() {
-                    echo_console(console.feed_event(event));
+                    let echo = console.feed_event(event);
+                    if echo == crate::console::ConsoleEcho::Interrupt {
+                        interrupts += 1;
+                    }
+                    echo_console(echo);
                 }
-                match console.read_into(buffer) {
-                    crate::console::ConsoleRead::Bytes(count) => Ok(count),
-                    crate::console::ConsoleRead::Eof => Ok(0),
-                    crate::console::ConsoleRead::WouldBlock => Err(-11), // EAGAIN
-                }
+                console.read_into(buffer)
             });
+            // D72: Ctrl-C generates SIGINT to the reading
+            // process. There is no foreground process group,
+            // so the reader is the only sound target: a
+            // process that never reads stdin is never
+            // interrupted by Ctrl-C, and Ctrl-C typed while
+            // nobody reads is delivered to the next reader
+            // when it drains the queue (documented
+            // deviations). The line discipline already
+            // discarded the edited line and echoed ^C, as
+            // D66. Default disposition terminates the reader
+            // instead of returning input; SIG_IGN discards
+            // the signal and the read proceeds; blocked
+            // queues it pending and the read proceeds; a
+            // caught handler interrupts a blocking read
+            // (EINTR/SA_RESTART, D73) or runs after bytes
+            // already read are returned. Repeated Ctrl-C in
+            // one drain coalesces into one generation.
+            if interrupts != 0 {
+                let action = {
+                    let process = self.get_mut(pid).ok_or(-3i64)?;
+                    linux_signal_generate_from(
+                        &mut process.linux_signals,
+                        aera_linux_abi::LINUX_SIGINT,
+                        pid,
+                    )
+                };
+                if let LinuxSignalAction::Terminate(signal) = action {
+                    return Ok(LinuxIoResult::SignalTerminate(signal));
+                }
+            }
+            return match read {
+                crate::console::ConsoleRead::Bytes(count) => {
+                    Ok(LinuxIoResult::Bytes(count))
+                }
+                crate::console::ConsoleRead::Eof => Ok(LinuxIoResult::Bytes(0)),
+                crate::console::ConsoleRead::WouldBlock => {
+                    match linux_console_read_decision(descriptor.nonblock) {
+                        // D73: a caught SIGINT (or any caught
+                        // signal deliverable now) interrupts a
+                        // blocking console read instead of
+                        // parking through the handler. Under
+                        // O_NONBLOCK the read is EAGAIN and the
+                        // handler still runs on the return path.
+                        LinuxPipeIoDecision::Park
+                            if self.linux_current_caught_pending() =>
+                        {
+                            Ok(LinuxIoResult::Interrupted)
+                        }
+                        LinuxPipeIoDecision::Park => Ok(LinuxIoResult::Park(
+                            LinuxWaitReason::ConsoleRead,
+                        )),
+                        _ => Err(-11), // EAGAIN
+                    }
+                }
+            };
         }
         if !descriptor.readable
             || !Self::validate_linux_descriptor(pid, &descriptor, abi::CapRights::READ)
@@ -2050,10 +3296,14 @@ impl ProcessManager {
             .map_err(linux_fs_errno)?;
         let next = descriptor.offset.checked_add(count as u64).ok_or(-5i64)?;
         self.linux_set_shared_offset_everywhere(descriptor.object_id, next);
-        Ok(count)
+        Ok(LinuxIoResult::Bytes(count))
     }
 
-    pub(crate) fn linux_write_current(&mut self, fd: u64, buffer: &[u8]) -> Result<usize, i64> {
+    pub(crate) fn linux_write_current(
+        &mut self,
+        fd: u64,
+        buffer: &[u8],
+    ) -> Result<LinuxIoResult, i64> {
         let index = usize::try_from(fd).map_err(|_| -9i64)?;
         let pid = self.current_pid.ok_or(-3i64)?;
         let descriptor = self.linux_descriptor(pid, index).ok_or(-9i64)?;
@@ -2064,30 +3314,73 @@ impl ProcessManager {
             return Err(-9); // EBADF: the read end is not writable
         }
         if descriptor.kind == LinuxFdKind::PipeWrite {
-            // Pipe write (D67): EPIPE when no read end remains in
-            // any process (no SIGPIPE yet — there are no signals).
-            // Writes of at most PIPE_BUF are atomic; larger writes
-            // are partial when space runs out. A write that cannot
-            // land is EAGAIN, with O_NONBLOCK as on Linux and
-            // without it as the documented D67 deviation (see
-            // pipe.rs). A zero-length write succeeds even with no
-            // readers, as on Linux.
+            // Pipe write (D67, blocking since D70): SIGPIPE and
+            // EPIPE when no read end remains in any process
+            // (D72: default disposition terminates the writer
+            // with the SIGPIPE wait status; SIG_IGN or blocked
+            // returns EPIPE, queued pending when blocked).
+            // Writes of at most PIPE_BUF
+            // are atomic; larger writes are partial when space
+            // runs out. A write that cannot land parks a blocking
+            // writer until space frees or the last read end
+            // closes, and is EAGAIN only under O_NONBLOCK, as on
+            // Linux. A zero-length write succeeds even with no
+            // readers, as on Linux. The dispatcher stages at most
+            // PIPE_BUF bytes per call, so a parked write retries
+            // whole and never reports a partial count for data it
+            // has not yet buffered.
             if !descriptor.writable
                 || !Self::validate_linux_descriptor(pid, &descriptor, abi::CapRights::WRITE)
             {
                 return Err(-9);
             }
             if buffer.is_empty() {
-                return Ok(0);
+                return Ok(LinuxIoResult::Bytes(0));
             }
             let (readers, _) = self.linux_pipe_end_counts(descriptor.pipe_id);
             if readers == 0 {
+                // D72 SIGPIPE generation: no bytes were
+                // buffered, so terminating here cannot
+                // double-execute a parked write that woke to
+                // find its readers gone; it dies (or sees
+                // EPIPE) exactly once.
+                let action = {
+                    let process = self.get_mut(pid).ok_or(-3i64)?;
+                    linux_signal_generate_from(
+                        &mut process.linux_signals,
+                        aera_linux_abi::LINUX_SIGPIPE,
+                        pid,
+                    )
+                };
+                if let LinuxSignalAction::Terminate(signal) = action {
+                    return Ok(LinuxIoResult::SignalTerminate(signal));
+                }
                 return Err(-32); // EPIPE
             }
-            return crate::pipe::with_pipe(descriptor.pipe_id, |pipe| {
-                pipe.write_from(buffer).ok_or(-11) // EAGAIN
+            let landed = crate::pipe::with_pipe(descriptor.pipe_id, |pipe| {
+                pipe.write_from(buffer)
             })
             .ok_or(-5)?; // EIO: descriptor references a freed pipe
+            return match linux_pipe_write_decision(landed, readers, descriptor.nonblock) {
+                LinuxPipeIoDecision::Bytes(count) => {
+                    // New data may unblock a parked reader.
+                    self.wake_linux_waiters(LinuxWakeEvent::PipeData {
+                        pipe_id: descriptor.pipe_id,
+                    });
+                    Ok(LinuxIoResult::Bytes(count))
+                }
+                LinuxPipeIoDecision::Epipe => Err(-32), // EPIPE
+                LinuxPipeIoDecision::Again => Err(-11), // EAGAIN
+                LinuxPipeIoDecision::Park if self.linux_current_caught_pending() => {
+                    Ok(LinuxIoResult::Interrupted)
+                }
+                LinuxPipeIoDecision::Park => Ok(LinuxIoResult::Park(
+                    LinuxWaitReason::PipeWrite {
+                        pipe_id: descriptor.pipe_id,
+                    },
+                )),
+                LinuxPipeIoDecision::Eof => Err(-5), // unreachable for writes
+            };
         }
         if descriptor.kind == LinuxFdKind::Stdio {
             // Writable console descriptors are intercepted by the syscall
@@ -2119,25 +3412,7 @@ impl ProcessManager {
         let count = crate::vfs::root_write(path, offset, buffer).map_err(linux_fs_errno)?;
         let next = offset.checked_add(count as u64).ok_or(-5i64)?;
         self.linux_set_shared_offset_everywhere(descriptor.object_id, next);
-        Ok(count)
-    }
-
-    /// True when `fd` is a readable console descriptor without
-    /// O_NONBLOCK, so a WouldBlock console read should wait for input
-    /// instead of returning EAGAIN (D66).
-    pub(crate) fn linux_fd_is_console_read_blocking_current(&mut self, fd: u64) -> bool {
-        let Ok(index) = usize::try_from(fd) else {
-            return false;
-        };
-        let Some(pid) = self.current_pid else {
-            return false;
-        };
-        self.linux_descriptor(pid, index)
-            .is_some_and(|descriptor| {
-                descriptor.kind == LinuxFdKind::Stdio
-                    && descriptor.readable
-                    && !descriptor.nonblock
-            })
+        Ok(LinuxIoResult::Bytes(count))
     }
 
     /// True when `fd` is a writable console descriptor whose writes belong
@@ -2227,20 +3502,36 @@ impl ProcessManager {
             )
             .map_err(|_| -24i64)?
         };
-        let process = self.get_mut(pid).ok_or(-3i64)?;
-        if let Some(previous) = process.linux_fds[slot].take() {
-            if previous.kind != LinuxFdKind::Stdio {
-                let _ = crate::capability::release(
-                    pid,
-                    previous.capability,
-                    crate::capability::ObjectType::File,
-                );
+        let mut replaced_pipe_id = 0u64;
+        {
+            let process = self.get_mut(pid).ok_or(-3i64)?;
+            if let Some(previous) = process.linux_fds[slot].take() {
+                if matches!(
+                    previous.kind,
+                    LinuxFdKind::PipeRead | LinuxFdKind::PipeWrite
+                ) {
+                    replaced_pipe_id = previous.pipe_id;
+                }
+                if previous.kind != LinuxFdKind::Stdio {
+                    let _ = crate::capability::release(
+                        pid,
+                        previous.capability,
+                        crate::capability::ObjectType::File,
+                    );
+                }
             }
+            let mut duplicate = descriptor;
+            duplicate.capability = capability;
+            duplicate.cloexec = cloexec;
+            process.linux_fds[slot] = Some(duplicate);
         }
-        let mut duplicate = descriptor;
-        duplicate.capability = capability;
-        duplicate.cloexec = cloexec;
-        process.linux_fds[slot] = Some(duplicate);
+        // Replacing the last end of a pipe wakes its parked
+        // counterpart for EOF/EPIPE (D70). When the duplicate
+        // itself is an end of the same pipe the counts still
+        // include it, so no spurious close wake fires.
+        if replaced_pipe_id != 0 {
+            self.wake_pipe_counterparts_after_close(replaced_pipe_id);
+        }
         Ok(slot as u64)
     }
 
@@ -2382,17 +3673,28 @@ impl ProcessManager {
             return Err(-9);
         }
         let pid = self.current_pid.ok_or(-3i64)?;
-        let process = self.get_mut(pid).ok_or(-3i64)?;
-        let descriptor = process.linux_fds[index].ok_or(-9i64)?;
-        if descriptor.kind != LinuxFdKind::Stdio {
-            crate::capability::release(
-                pid,
-                descriptor.capability,
-                crate::capability::ObjectType::File,
-            )
-            .map_err(|_| -9i64)?;
+        let descriptor = {
+            let process = self.get_mut(pid).ok_or(-3i64)?;
+            let descriptor = process.linux_fds[index].ok_or(-9i64)?;
+            if descriptor.kind != LinuxFdKind::Stdio {
+                crate::capability::release(
+                    pid,
+                    descriptor.capability,
+                    crate::capability::ObjectType::File,
+                )
+                .map_err(|_| -9i64)?;
+            }
+            process.linux_fds[index] = None;
+            descriptor
+        };
+        // Closing the last end of a pipe wakes its parked
+        // counterpart for EOF/EPIPE (D70).
+        if matches!(
+            descriptor.kind,
+            LinuxFdKind::PipeRead | LinuxFdKind::PipeWrite
+        ) {
+            self.wake_pipe_counterparts_after_close(descriptor.pipe_id);
         }
-        process.linux_fds[index] = None;
         Ok(())
     }
 
@@ -2473,6 +3775,532 @@ impl ProcessManager {
         Ok(linux_reported_ppid(process.parent_pid))
     }
 
+    /// Linux `rt_sigaction` (D72, handlers D73): query
+    /// and/or replace the caller's disposition for one
+    /// standard signal. The dispatcher validated
+    /// `sigsetsize == 8` and both user pointers before this
+    /// call, so a bad pointer is `EFAULT` with nothing
+    /// changed. `SIG_DFL`/`SIG_IGN` and validated handler
+    /// dispositions (`SA_RESTORER` required) are accepted;
+    /// anything else is `EINVAL` and never stored. Returns
+    /// the previous disposition and the action any
+    /// newly-deliverable pending signal requires of the
+    /// caller itself (`Terminate`/`Stop`/`Caught`), which
+    /// the dispatcher performs before returning to Ring 3.
+    pub(crate) fn linux_sigaction_current(
+        &mut self,
+        signal: i64,
+        act: Option<aera_linux_abi::LinuxSigaction>,
+    ) -> Result<
+        (aera_linux_abi::LinuxSigaction, LinuxSignalAction),
+        i64,
+    > {
+        let pid = self.current_pid.ok_or(-3i64)?; // ESRCH
+        let process = self.get_mut(pid).ok_or(-3i64)?;
+        linux_sigaction_apply(&mut process.linux_signals, signal, act)
+    }
+
+    /// Linux `rt_sigprocmask` (D72): query and/or change the
+    /// caller's blocked mask. Pointer/`sigsetsize` validation
+    /// is the dispatcher's, before any change. Unblocking a
+    /// pending terminating/stop signal returns that action for
+    /// the dispatcher to perform on the caller before the
+    /// syscall returns, as Linux delivers on the return path.
+    pub(crate) fn linux_sigprocmask_current(
+        &mut self,
+        how: i64,
+        set: Option<u64>,
+    ) -> Result<(u64, LinuxSignalAction), i64> {
+        let pid = self.current_pid.ok_or(-3i64)?; // ESRCH
+        let process = self.get_mut(pid).ok_or(-3i64)?;
+        linux_sigprocmask_apply(&mut process.linux_signals, how, set)
+    }
+
+    /// Wake a parked process for a caught signal (D73): a
+    /// blocking wait4/pipe/console park is interrupted (the
+    /// saved context is the `syscall` instruction, marked so
+    /// delivery decides `EINTR` versus `SA_RESTART` retry), a
+    /// SignalStop resume park is stopped-gated above and a
+    /// vfork parent is deliberately not woken (its suspension
+    /// until child execve/exit is the vfork contract; the
+    /// handler is delivered at dispatch once it resumes),
+    /// and a native sleep/IPC wait
+    /// wakes early (IPC retries its instruction after the
+    /// handler; sleep returns early). A Ready or Running
+    /// process needs no wake — dispatch or the syscall-return
+    /// path delivers — and a stopped process is never woken:
+    /// the signal stays pending until `SIGCONT`, as on Linux.
+    /// Clearing the wait here, under the manager lock at
+    /// generation time, is what makes the wakeup unlosable:
+    /// a later counterpart event finds no wait to wake and
+    /// the handler runs first, exactly once.
+    fn linux_wake_for_caught_signal(&mut self, pid: u64) {
+        let Some(process) = self.get_mut(pid) else {
+            return;
+        };
+        if process.linux_signals.stopped
+            || process.state != ProcessState::Blocked
+        {
+            return;
+        }
+        match process.linux_wait {
+            LinuxWaitReason::ChildWait { .. }
+            | LinuxWaitReason::PipeRead { .. }
+            | LinuxWaitReason::PipeWrite { .. }
+            | LinuxWaitReason::ConsoleRead => {
+                process.linux_wait = LinuxWaitReason::None;
+                process.linux_signal_interrupted_syscall = true;
+                process.state = ProcessState::Ready;
+                LINUX_PARK_WAKEUPS.fetch_add(1, Ordering::AcqRel);
+            }
+            // VforkWait: leave pending until the child
+            // execve's or exits. SignalStop is unreachable
+            // here (stopped-gated above) and likewise waits
+            // for SIGCONT.
+            LinuxWaitReason::VforkWait { .. }
+            | LinuxWaitReason::SignalStop => {}
+            LinuxWaitReason::None => {
+                if process.sleep_armed {
+                    process.sleep_armed = false;
+                    process.state = ProcessState::Ready;
+                } else if process.ipc_wait_armed {
+                    process.ipc_wait_armed = false;
+                    process.ipc_wait_object = 0;
+                    process.state = ProcessState::Ready;
+                }
+            }
+        }
+    }
+
+    /// Whether the current process has a caught signal
+    /// deliverable now (D73), consulted where a blocking
+    /// call would otherwise park: parking with a deliverable
+    /// handler pending would sleep through it.
+    fn linux_current_caught_pending(&self) -> bool {
+        self.current_pid
+            .and_then(|pid| self.get(pid))
+            .is_some_and(|process| {
+                linux_signal_next_caught(&process.linux_signals).is_some()
+            })
+    }
+
+    /// Build the `rt_sigframe` for `delivery` below the
+    /// interrupted stack pointer in the target's own address
+    /// space (D73), returning the frame address. Nothing is
+    /// committed on failure: the caller leaves the signal
+    /// pending (dispatch) or force-kills with `SIGSEGV`
+    /// (syscall return), never entering a handler on a torn
+    /// or kernel-resident frame.
+    fn linux_write_signal_frame(
+        process: &ProcessControlBlock,
+        delivery: &LinuxSignalDelivery,
+        context: &aera_linux_abi::LinuxSignalContext,
+    ) -> Result<u64, ()> {
+        // The handler and restorer must name mapped user
+        // executable pages at delivery time (mappings may
+        // have changed since install). Entering an unmapped
+        // handler would fault in Ring 3, and AERA does not
+        // yet generate synchronous fault signals, so delivery
+        // fails cleanly here instead: SIGSEGV on the syscall
+        // return path, pending at dispatch.
+        let root = process.address_space_root();
+        for entry in [delivery.handler, delivery.restorer] {
+            match crate::paging::inspect_root(root, entry) {
+                Some(mapping) if mapping.user && mapping.executable => {}
+                _ => return Err(()),
+            }
+        }
+        let frame_address =
+            aera_linux_abi::linux_rt_sigframe_address(context.rsp).ok_or(())?;
+        let mut frame = [0u8; aera_linux_abi::LINUX_RT_SIGFRAME_SIZE];
+        aera_linux_abi::linux_encode_rt_sigframe(
+            delivery.signal,
+            delivery.sender,
+            delivery.restorer,
+            context,
+            &mut frame,
+        );
+        process
+            .address_space
+            .write_user_bytes(frame_address, &frame)
+            .map_err(|_| ())?;
+        Ok(frame_address)
+    }
+
+    /// Deliver a pending caught signal at dispatch (D73):
+    /// every path that returns a process to Ring 3 goes
+    /// through `mark_running`, so a signal generated to a
+    /// Ready, parked-woken, or preempted process is delivered
+    /// here on its saved context — the preemption/interrupt
+    /// return delivery point — before it executes another
+    /// user instruction. The interrupted FPU image is the
+    /// PCB's, stashed for `rt_sigreturn`. A frame that cannot
+    /// be written, or a full FPU stash (handler nesting
+    /// depth 4), leaves the signal pending for the next
+    /// delivery point rather than crashing the dispatch.
+    fn linux_deliver_signal_at_dispatch(&mut self, pid: u64) {
+        let Some(process) = self.get_mut(pid) else {
+            return;
+        };
+        let Some(delivery) = linux_signal_peek_delivery(&process.linux_signals)
+        else {
+            return;
+        };
+        if process.linux_signal_fpu_depth >= process.linux_signal_fpu_stack.len()
+        {
+            return;
+        }
+        let saved = process.context;
+        let mut context = aera_linux_abi::LinuxSignalContext {
+            r8: saved.r8,
+            r9: saved.r9,
+            r10: saved.r10,
+            r11: saved.r11,
+            r12: saved.r12,
+            r13: saved.r13,
+            r14: saved.r14,
+            r15: saved.r15,
+            rdi: saved.rdi,
+            rsi: saved.rsi,
+            rbp: saved.rbp,
+            rbx: saved.rbx,
+            rdx: saved.rdx,
+            rax: saved.rax,
+            rcx: saved.rcx,
+            rsp: saved.rsp,
+            rip: saved.rip,
+            rflags: saved.rflags,
+            blocked_mask: delivery.saved_blocked,
+        };
+        if process.linux_signal_interrupted_syscall {
+            let (rip, rax) = linux_signal_interrupted_outcome(
+                delivery.flags,
+                saved.rip,
+                saved.rax,
+            );
+            context.rip = rip;
+            context.rax = rax;
+        }
+        let frame_address =
+            match Self::linux_write_signal_frame(process, &delivery, &context) {
+                Ok(address) => address,
+                Err(()) => return,
+            };
+        linux_signal_commit_delivery(&mut process.linux_signals, &delivery);
+        let depth = process.linux_signal_fpu_depth;
+        process.linux_signal_fpu_stack[depth] = process.fpu_state;
+        process.linux_signal_fpu_depth = depth + 1;
+        process.linux_signal_interrupted_syscall = false;
+        process.context = CpuContext {
+            rdi: delivery.signal,
+            rsi: frame_address + aera_linux_abi::LINUX_SIGFRAME_OFF_SIGINFO as u64,
+            rdx: frame_address + aera_linux_abi::LINUX_SIGFRAME_OFF_UCONTEXT as u64,
+            rax: 0,
+            rcx: delivery.handler,
+            r11: aera_linux_abi::linux_sanitise_signal_rflags(saved.rflags),
+            rip: delivery.handler,
+            cs: USER_CODE_SELECTOR,
+            rflags: aera_linux_abi::linux_sanitise_signal_rflags(saved.rflags),
+            rsp: frame_address,
+            ss: USER_DATA_SELECTOR,
+            ..saved
+        };
+    }
+
+    /// Deliver a pending caught signal on the Linux
+    /// syscall-return path (D73): the running process's own
+    /// delivery point, covering self-`kill`, unblocking,
+    /// installing a handler for a pending signal, `SIGPIPE`/
+    /// `SIGINT` generation, a `SIGCHLD` generated to the
+    /// caller by its own `kill`/`wait4`, and the next pending
+    /// signal after `rt_sigreturn`. `result_rax` is the
+    /// completed syscall's result, saved verbatim;
+    /// `interrupted_syscall` carries the syscall number when
+    /// the call transferred nothing and would have parked, so
+    /// delivery decides `EINTR` versus `SA_RESTART` retry
+    /// (`regs.rcx` is the return address, two bytes past the
+    /// instruction). On delivery `regs`/`user_rsp` are
+    /// redirected to the handler and the interrupted FPU
+    /// image (the entry scratch save) is stashed for
+    /// `rt_sigreturn`; the exit stub restores that same image
+    /// into the handler. A frame that cannot be written is
+    /// `FatalSegv`: the dispatcher terminates the process
+    /// with `SIGSEGV`, as Linux force-kills a process whose
+    /// signal frame cannot be built, instead of returning to
+    /// user code as if the handler had run.
+    pub(crate) fn linux_deliver_signal_on_syscall_return(
+        &mut self,
+        regs: &mut LinuxSyscallRegs,
+        user_rsp: &mut u64,
+        result_rax: u64,
+        interrupted_syscall: Option<u64>,
+    ) -> LinuxSignalReturnOutcome {
+        let Some(pid) = self.current_pid else {
+            return LinuxSignalReturnOutcome::None;
+        };
+        let Some(process) = self.get_mut(pid) else {
+            return LinuxSignalReturnOutcome::None;
+        };
+        let Some(delivery) = linux_signal_peek_delivery(&process.linux_signals)
+        else {
+            return LinuxSignalReturnOutcome::None;
+        };
+        if process.linux_signal_fpu_depth >= process.linux_signal_fpu_stack.len()
+        {
+            return LinuxSignalReturnOutcome::None;
+        }
+        let fpu_scratch = match crate::cpu::interrupt_fpu_scratch_ptr() {
+            Ok(scratch) => scratch,
+            Err(_) => return LinuxSignalReturnOutcome::None,
+        };
+        let (rip, rax) = match interrupted_syscall {
+            Some(number) if regs.rcx >= 2 => {
+                linux_signal_interrupted_outcome(delivery.flags, regs.rcx - 2, number)
+            }
+            _ => (regs.rcx, result_rax),
+        };
+        let context = aera_linux_abi::LinuxSignalContext {
+            r8: regs.r8,
+            r9: regs.r9,
+            r10: regs.r10,
+            r11: regs.r11,
+            r12: regs.r12,
+            r13: regs.r13,
+            r14: regs.r14,
+            r15: regs.r15,
+            rdi: regs.rdi,
+            rsi: regs.rsi,
+            rbp: regs.rbp,
+            rbx: regs.rbx,
+            rdx: regs.rdx,
+            rax,
+            rcx: regs.rcx,
+            rsp: *user_rsp,
+            rip,
+            rflags: regs.r11,
+            blocked_mask: delivery.saved_blocked,
+        };
+        let frame_address =
+            match Self::linux_write_signal_frame(process, &delivery, &context) {
+                Ok(address) => address,
+                Err(()) => return LinuxSignalReturnOutcome::FatalSegv,
+            };
+        linux_signal_commit_delivery(&mut process.linux_signals, &delivery);
+        let depth = process.linux_signal_fpu_depth;
+        process.linux_signal_fpu_stack[depth] = unsafe { core::ptr::read(fpu_scratch) };
+        process.linux_signal_fpu_depth = depth + 1;
+        process.linux_signal_interrupted_syscall = false;
+        regs.rdi = delivery.signal;
+        regs.rsi = frame_address + aera_linux_abi::LINUX_SIGFRAME_OFF_SIGINFO as u64;
+        regs.rdx = frame_address + aera_linux_abi::LINUX_SIGFRAME_OFF_UCONTEXT as u64;
+        regs.rax = 0;
+        regs.rcx = delivery.handler;
+        regs.r11 = aera_linux_abi::linux_sanitise_signal_rflags(regs.r11);
+        *user_rsp = frame_address;
+        LinuxSignalReturnOutcome::Delivered
+    }
+
+    /// `rt_sigreturn` (D73): read the frame at `user_rsp - 8`
+    /// (the restorer is entered with RSP just past the
+    /// pretcode slot, as on Linux), validate it through
+    /// `linux_decode_rt_sigframe`, restore the blocked mask
+    /// it carries, and pop the kernel-side FPU stash into
+    /// the entry scratch image the exit stub restores. The
+    /// dispatcher installs the returned registers/RIP/RSP.
+    /// Any failure — unreadable frame, kernel-range RIP/RSP —
+    /// is `Err`, and the dispatcher terminates the process
+    /// with `SIGSEGV` semantics rather than resuming a
+    /// forged context. A sigreturn with no matching delivery
+    /// (forged, or after `siglongjmp` abandoned the handler)
+    /// still restores the validated frame; only the FPU pop
+    /// is skipped when the stash is empty.
+    pub(crate) fn linux_sigreturn_current(
+        &mut self,
+        user_rsp: u64,
+    ) -> Result<aera_linux_abi::LinuxSignalContext, ()> {
+        let pid = self.current_pid.ok_or(())?;
+        let process = self.get_mut(pid).ok_or(())?;
+        let frame_address = user_rsp.checked_sub(8).filter(|&a| a != 0).ok_or(())?;
+        let mut frame = [0u8; aera_linux_abi::LINUX_RT_SIGFRAME_SIZE];
+        process
+            .address_space
+            .read_user_bytes(frame_address, &mut frame)
+            .map_err(|_| ())?;
+        let context = aera_linux_abi::linux_decode_rt_sigframe(&frame)
+            .map_err(|_| ())?;
+        // Beyond the range validation in decode, the resumed
+        // RIP must name a mapped user executable page and
+        // the resumed stack must be writable at RSP - 8, or
+        // the first instruction/push faults in Ring 3 where
+        // no synchronous fault signal exists yet.
+        let root = process.address_space_root();
+        match crate::paging::inspect_root(root, context.rip) {
+            Some(mapping) if mapping.user && mapping.executable => {}
+            _ => return Err(()),
+        }
+        if context.rsp < 8 {
+            return Err(());
+        }
+        match crate::paging::inspect_root(root, context.rsp - 8) {
+            Some(mapping) if mapping.user && mapping.writable => {}
+            _ => return Err(()),
+        }
+        process.linux_signals.blocked = context.blocked_mask;
+        process.linux_signal_interrupted_syscall = false;
+        if process.linux_signal_fpu_depth != 0 {
+            process.linux_signal_fpu_depth -= 1;
+            let depth = process.linux_signal_fpu_depth;
+            let image = process.linux_signal_fpu_stack[depth];
+            if let Ok(scratch) = crate::cpu::interrupt_fpu_scratch_ptr() {
+                unsafe {
+                    core::ptr::write(scratch, image);
+                }
+            }
+        }
+        Ok(context)
+    }
+
+    /// Record a signal-death wait status for the caller (D72),
+    /// called by the dispatcher before the exit trampoline so
+    /// the retained zombie reports `WIFSIGNALED`/`WTERMSIG`.
+    /// Signal death runs no D53 lifecycle finalizers, exactly
+    /// as Linux runs no `atexit` handlers on a signal death.
+    pub(crate) fn linux_record_signal_exit_current(
+        &mut self,
+        signal: u64,
+    ) -> Result<(), i64> {
+        let pid = self.current_pid.ok_or(-3i64)?; // ESRCH
+        let process = self.get_mut(pid).ok_or(-3i64)?;
+        process.linux_exit_status =
+            Some(aera_linux_abi::encode_wait_signal_status(signal));
+        Ok(())
+    }
+
+    /// Terminate another process by signal (D72): record the
+    /// signal wait status, tear the process down (address
+    /// space, descriptors, capabilities — waking pipe
+    /// counterparts and any `vfork` parent), then retain it
+    /// as a zombie for its parent's `wait4` or free it, which
+    /// also generates the recorded exit signal (`SIGCHLD`)
+    /// to the parent. The target may be Ready, parked in any
+    /// wait, sleeping, IPC-blocked, or stopped; teardown
+    /// clears every wait mechanism and the stopped flag, and
+    /// a zombie/terminated process is never schedulable, so
+    /// no wakeup can resurrect it. A teardown failure is
+    /// `EAGAIN`, logged by the teardown path itself.
+    fn linux_terminate_by_signal(
+        &mut self,
+        pid: u64,
+        signal: u64,
+    ) -> Result<(), i64> {
+        {
+            let process = self.get_mut(pid).ok_or(-3i64)?; // ESRCH
+            process.linux_exit_status =
+                Some(aera_linux_abi::encode_wait_signal_status(signal));
+        }
+        crate::kprintln!(
+            "[LINUX-ABI] PID {} terminated by signal {}.",
+            pid, signal
+        );
+        self.terminate(pid).map_err(|_| -11i64)?; // EAGAIN
+        self.linux_retain_zombie_or_reap(pid)
+            .map_err(|_| -11i64)?;
+        Ok(())
+    }
+
+    /// Linux `kill` (D72 first slice): `pid > 0` only, signal
+    /// 0..=31 (0 is the existence check). Process-group and
+    /// broadcast forms are `EINVAL` (no process groups), an
+    /// unknown PID is `ESRCH`, a zombie exists and discards
+    /// the signal, and there is no `EPERM`: AERA is
+    /// single-user, so any process may signal any other,
+    /// including itself and PID 1 (there is no init
+    /// protection). A terminating signal to another process
+    /// tears it down here and retains its zombie; a stop
+    /// signal sets its stopped flag (a parked target keeps
+    /// its wait reason and retries only after `SIGCONT`);
+    /// `SIGCONT` resumes it and then acts on any signal
+    /// queued while it was stopped. Blocked, ignored, and
+    /// default-ignore signals never wake a parked target; a
+    /// caught signal wakes it for handler delivery at
+    /// dispatch, interrupting its blocking syscall with
+    /// `EINTR` or retrying it under `SA_RESTART` (D73).
+    /// Self-termination, self-stop, and self-caught are
+    /// returned for the dispatcher to perform (exit
+    /// trampoline / `SignalStop` park / syscall-return
+    /// handler delivery).
+    pub(crate) fn linux_kill_current(
+        &mut self,
+        pid: i64,
+        signal: i64,
+    ) -> Result<LinuxSignalAction, i64> {
+        let caller_pid = self.current_pid.ok_or(-3i64)?; // ESRCH
+        let records = self.linux_child_records();
+        let target = match linux_kill_decision(&records, pid, signal)? {
+            LinuxKillDecision::Zombie(_) => {
+                return Ok(LinuxSignalAction::Discard);
+            }
+            LinuxKillDecision::Target(target) => target,
+        };
+        if signal == 0 {
+            return Ok(LinuxSignalAction::Discard);
+        }
+        let signal = signal as u64;
+        let action = {
+            let process = self.get_mut(target).ok_or(-3i64)?;
+            linux_signal_generate_from(
+                &mut process.linux_signals,
+                signal,
+                caller_pid,
+            )
+        };
+        if target == caller_pid {
+            // Terminate/Stop are the dispatcher's to perform;
+            // Continue cannot occur (a running caller is not
+            // stopped), Pending/Discard need nothing.
+            return Ok(action);
+        }
+        match action {
+            LinuxSignalAction::Terminate(signal) => {
+                self.linux_terminate_by_signal(target, signal)?;
+            }
+            LinuxSignalAction::Continue => {
+                // Release a self-stop park first, then act on
+                // whatever was queued while stopped (a pending
+                // terminating signal now kills the target, a
+                // pending caught signal wakes it for handler
+                // delivery at dispatch; a pending stop signal
+                // was already cancelled by SIGCONT generation).
+                self.wake_linux_waiters(LinuxWakeEvent::SignalContinue {
+                    pid: target,
+                });
+                let pending_action = {
+                    let process = self.get_mut(target).ok_or(-3i64)?;
+                    linux_signal_deliver_pending(&mut process.linux_signals)
+                };
+                match pending_action {
+                    LinuxSignalAction::Terminate(signal) => {
+                        self.linux_terminate_by_signal(target, signal)?;
+                    }
+                    LinuxSignalAction::Caught(_) => {
+                        self.linux_wake_for_caught_signal(target);
+                    }
+                    _ => {}
+                }
+            }
+            LinuxSignalAction::Caught(_) => {
+                // D73: wake a parked target so the handler is
+                // delivered at dispatch and its blocking
+                // syscall decides EINTR versus SA_RESTART.
+                self.linux_wake_for_caught_signal(target);
+            }
+            LinuxSignalAction::Stop
+            | LinuxSignalAction::Pending
+            | LinuxSignalAction::Discard => {}
+        }
+        Ok(LinuxSignalAction::Discard)
+    }
+
     /// Snapshot the table for the pure D69 wait/zombie decisions.
     fn linux_child_records(
         &self,
@@ -2519,22 +4347,24 @@ impl ProcessManager {
     /// pointer is null or validated): a bad pointer is EFAULT and
     /// the zombie is retained, because validation is consulted
     /// before the slot is freed — but only when a zombie would
-    /// actually be reaped, so ECHILD/WNOHANG-0/EAGAIN outcomes are
+    /// actually be reaped, so ECHILD/WNOHANG-0/Park outcomes are
     /// unaffected by a bad pointer, as on Linux. Returns
-    /// `Ok(Some((pid, status)))` on reap (slot freed),
-    /// `Ok(None)` for WNOHANG with a live child (return 0), and
-    /// ECHILD when no matching child exists. A blocking wait with
-    /// only live children is EAGAIN, the D67 documented deviation:
-    /// the syscall frame cannot park yet (D70), and waiting in the
-    /// dispatcher would starve the child of the BSP. No SIGCHLD
-    /// exists yet; parents poll with WNOHANG or retry.
+    /// `Reaped` on reap (slot freed), `StillRunning` for WNOHANG
+    /// with a live child (return 0), `Park` for a blocking wait
+    /// with only live children (D70: the dispatcher parks the
+    /// caller in `ChildWait` and the syscall retries when a
+    /// matching child zombifies), and ECHILD when no matching
+    /// child exists. Since D72 the child's exit also
+    /// generates SIGCHLD to this parent (unless the recorded
+    /// exit signal is 0), and a SIG_IGN/SA_NOCLDWAIT parent
+    /// auto-reaps, so its wait4 is ECHILD.
     pub(crate) fn linux_wait4_current(
         &mut self,
         requested: i64,
         options: u64,
         status_writable: bool,
         rusage_writable: bool,
-    ) -> Result<Option<(u64, i32)>, i64> {
+    ) -> Result<LinuxWait4Outcome, i64> {
         let wnohang = aera_linux_abi::parse_wait4_options(options)
             .map_err(|errno| -(errno as i64))?;
         let parent_pid = self.current_pid.ok_or(-3i64)?; // ESRCH
@@ -2547,14 +4377,21 @@ impl ProcessManager {
             status_writable,
             rusage_writable,
         )? {
-            LinuxWaitDecision::StillRunning => Ok(None),
+            LinuxWaitDecision::StillRunning => Ok(LinuxWait4Outcome::StillRunning),
+            // D73: a deliverable caught signal interrupts a
+            // blocking wait instead of parking through it;
+            // no zombie is reaped either way.
+            LinuxWaitDecision::Park if self.linux_current_caught_pending() => {
+                Ok(LinuxWait4Outcome::Interrupted)
+            }
+            LinuxWaitDecision::Park => Ok(LinuxWait4Outcome::Park),
             LinuxWaitDecision::Reap { slot, pid, status } => {
                 self.clear_slot(slot);
                 crate::kprintln!(
                     "[LINUX-ABI] wait4: PID {} reaped zombie child PID {} (status {:#x}).",
                     parent_pid, pid, status
                 );
-                Ok(Some((pid, status)))
+                Ok(LinuxWait4Outcome::Reaped { pid, status })
             }
         }
     }
@@ -2597,11 +4434,49 @@ impl ProcessManager {
                 self.clear_slot(slot);
             }
         }
-        let parent_pid = self
-            .get(pid)
-            .ok_or("Exiting process disappeared before zombie decision")?
-            .parent_pid;
-        if linux_retain_as_zombie(&records, pid, parent_pid) {
+        let (parent_pid, exit_signal) = {
+            let process = self
+                .get(pid)
+                .ok_or("Exiting process disappeared before zombie decision")?;
+            (process.parent_pid, process.linux_exit_signal)
+        };
+        // D72: a parent whose SIGCHLD disposition is SIG_IGN
+        // or SA_NOCLDWAIT auto-reaps, as on Linux: no zombie
+        // is retained and a later wait4 is ECHILD. A
+        // 0-exit-signal clone child is still retained
+        // otherwise (the D71 deviation stands: no exit status
+        // is silently lost, and wait4 here reaps it).
+        let parent_auto_reaps = self
+            .get(parent_pid)
+            .is_some_and(|parent| parent.linux_signals.sigchld_auto_reap());
+        let retained = linux_retain_as_zombie(&records, pid, parent_pid)
+            && !parent_auto_reaps;
+        // D72: honour the recorded exit signal. SIGCHLD is
+        // generated to a live parent (discarded under
+        // SIG_DFL/SIG_IGN, queued while blocked, delivered
+        // to a caught handler since D73); 0 generates
+        // nothing.
+        if exit_signal == aera_linux_abi::LINUX_SIGCHLD
+            && linux_retain_as_zombie(&records, pid, parent_pid)
+        {
+            let action = self.get_mut(parent_pid).map(|parent| {
+                linux_signal_generate_from(
+                    &mut parent.linux_signals,
+                    aera_linux_abi::LINUX_SIGCHLD,
+                    pid,
+                )
+            });
+            // D73: a caught SIGCHLD wakes a parked parent for
+            // handler delivery (EINTR/SA_RESTART on its
+            // blocking call). The ChildZombie wake below then
+            // finds no wait to release; under SA_RESTART the
+            // retried wait4 reaps, without it the zombie stays
+            // for a later wait, as on Linux.
+            if let Some(LinuxSignalAction::Caught(_)) = action {
+                self.linux_wake_for_caught_signal(parent_pid);
+            }
+        }
+        if retained {
             let slot = self
                 .slot_index(pid)
                 .ok_or("Exiting process has no process-table slot")?;
@@ -2615,49 +4490,40 @@ impl ProcessManager {
                 pid, parent_pid, process.linux_exit_status
             );
             self.audit_table("zombie-retained")?;
+            // D70: wake a parent parked in blocking wait4 for this
+            // child (any-child or this PID). The wake is issued
+            // only after the zombie state is published, so the
+            // retried wait4 reaps instead of seeing mid-teardown.
+            self.wake_linux_waiters(LinuxWakeEvent::ChildZombie {
+                parent_pid,
+                child_pid: pid,
+            });
             Ok(true)
         } else {
+            // No live parent to retain for, or the parent
+            // auto-reaps (D72 SIG_IGN/SA_NOCLDWAIT): still
+            // issue the teardown wake so a vfork parent can
+            // never be left parked on a child whose slot is
+            // about to be freed (terminate normally woke it
+            // already; a wake with no matching waiter is a
+            // no-op), and the ChildZombie wake so a parent
+            // parked in wait4 retries and sees ECHILD instead
+            // of sleeping through an auto-reaped child.
+            self.wake_linux_waiters(LinuxWakeEvent::ChildTeardown {
+                parent_pid,
+                child_pid: pid,
+            });
+            self.wake_linux_waiters(LinuxWakeEvent::ChildZombie {
+                parent_pid,
+                child_pid: pid,
+            });
             self.reap(pid)?;
             Ok(false)
         }
     }
 
-    /// Linux `fork` (D68 first slice): duplicate the current
-    /// process. The child gets a deep-copied address space (no
-    /// copy-on-write), an exact descriptor-table copy with fresh
-    /// capabilities (shared object_id/pipe_id, so file offsets and
-    /// pipe ends are shared with the parent), the parent's cwd,
-    /// brk, mmap cursor, FS base, FPU image, and lifecycle-exit
-    /// state, and resumes at the parent's SYSCALL return address
-    /// with RAX 0; the parent returns the child PID. The child is
-    /// published Ready in a free process-table slot with its own
-    /// kernel stack, so the existing scheduler dispatches it like
-    /// any process (mark_running restores its FS base; activation
-    /// installs its CR3; the ISR FPU restore reads its PCB image).
-    ///
-    /// FPU: the syscall entry stub XSAVE/FXSAVEs the live user
-    /// extended state into the per-CPU scratch image before
-    /// dispatch, so the child copies that live image, not the
-    /// parent's stale PCB image from its last context switch.
-    ///
-    /// requires_scheduler_service is false for the child: that flag
-    /// gates the two-process scheduler benchmark acceptance check
-    /// at exit (ticks/dispatches/preemptions), and a short-lived
-    /// forked child must neither fail that gate nor be counted by
-    /// it, exactly like the exempt service processes.
-    ///
-    /// Errors, with no partial child ever published and nothing
-    /// leaked: no current process ESRCH, a full process table or
-    /// exhausted PID space EAGAIN (decided before allocating), a
-    /// non-user stack pointer EINVAL, capability exhaustion EMFILE
-    /// (as in dup/pipe2; already-granted child capabilities are
-    /// revoked), and address-space copy failure ENOMEM (granted
-    /// capabilities revoked, partial space destroyed inside
-    /// duplicate_user_half). clone/vfork stay ENOSYS. Since D69 a
-    /// child exit is retained as a zombie (status recorded, slot
-    /// held) until this parent reaps it with wait4, so a table
-    /// full of unreaped zombies is the same EAGAIN as a table full
-    /// of live processes.
+    /// Linux `fork` (D68): duplicate the current process with
+    /// the fork-equivalent defaults. See `linux_clone_current`.
     pub(crate) fn linux_fork_current(
         &mut self,
         registers: &LinuxForkRegisters,
@@ -2665,8 +4531,115 @@ impl ProcessManager {
         rflags: u64,
         user_rsp: u64,
     ) -> Result<u64, i64> {
+        self.linux_clone_inner(
+            "fork",
+            registers,
+            return_rip,
+            rflags,
+            user_rsp,
+            &LinuxCloneOptions::default(),
+        )
+    }
+
+    /// Linux `vfork` child creation (D71): identical deep-copy
+    /// child to `fork` — deliberately not a shared address space
+    /// (see the D71 doc) — after which the dispatcher parks the
+    /// parent in `VforkWait` until this child execve's or exits.
+    pub(crate) fn linux_vfork_current(
+        &mut self,
+        registers: &LinuxForkRegisters,
+        return_rip: u64,
+        rflags: u64,
+        user_rsp: u64,
+    ) -> Result<u64, i64> {
+        self.linux_clone_inner(
+            "vfork",
+            registers,
+            return_rip,
+            rflags,
+            user_rsp,
+            &LinuxCloneOptions::default(),
+        )
+    }
+
+    /// Linux `clone` (D71 fork-equivalent first slice): the
+    /// flag-parsed `options` select the child stack, FS base,
+    /// child tid pointers, and recorded exit signal; everything
+    /// else is exactly `fork`. Sharing/thread/namespace flags
+    /// were already rejected EINVAL by the flag parser.
+    pub(crate) fn linux_clone_current(
+        &mut self,
+        registers: &LinuxForkRegisters,
+        return_rip: u64,
+        rflags: u64,
+        user_rsp: u64,
+        options: &LinuxCloneOptions,
+    ) -> Result<u64, i64> {
+        self.linux_clone_inner("clone", registers, return_rip, rflags, user_rsp, options)
+    }
+
+    /// Shared child creation for `fork` (D68), `clone`, and
+    /// `vfork` (D71). The child gets a deep-copied address space
+    /// (no copy-on-write, no shared VM), an exact descriptor-
+    /// table copy with fresh capabilities (shared
+    /// object_id/pipe_id, so file offsets and pipe ends are
+    /// shared with the parent), the parent's cwd, brk, mmap
+    /// cursor, FPU image, and lifecycle-exit state, and resumes
+    /// at the parent's SYSCALL return address with RAX 0; the
+    /// parent returns the child PID. `options` may override the
+    /// child stack pointer (clone `stack`) and FS base
+    /// (`CLONE_SETTLS`), record a `CLONE_CHILD_CLEARTID` target
+    /// and exit signal in the child PCB, and request a
+    /// `CLONE_CHILD_SETTID` write into the child's copied space
+    /// before publication. The child is published Ready in a
+    /// free process-table slot with its own kernel stack, so
+    /// the existing scheduler dispatches it like any process
+    /// (mark_running restores its FS base; activation installs
+    /// its CR3; the ISR FPU restore reads its PCB image). A
+    /// child never inherits an armed wait, a clear_child_tid
+    /// pointer, or an exit status.
+    ///
+    /// FPU: the syscall entry stub XSAVE/FXSAVEs the live user
+    /// extended state into the per-CPU scratch image before
+    /// dispatch, so the child copies that live image, not the
+    /// parent's stale PCB image from its last context switch.
+    ///
+    /// requires_scheduler_service is false for the child: that
+    /// flag gates the two-process scheduler benchmark acceptance
+    /// check at exit (ticks/dispatches/preemptions), and a
+    /// short-lived child must neither fail that gate nor be
+    /// counted by it, exactly like the exempt service processes.
+    ///
+    /// Errors, with no partial child ever published and nothing
+    /// leaked: no current process ESRCH, a full process table or
+    /// exhausted PID space EAGAIN (decided before allocating), a
+    /// non-user return address, inherited stack pointer, clone
+    /// stack, or `CLONE_SETTLS` base EINVAL, a
+    /// `CLONE_CHILD_SETTID` pointer that is not writable user
+    /// memory EFAULT (validated against the parent before the
+    /// copy, so no child is created; the write into the copy is
+    /// revalidated and a failure there destroys the unpublished
+    /// copy), capability exhaustion EMFILE (as in dup/pipe2;
+    /// already-granted child capabilities are revoked), and
+    /// address-space copy failure ENOMEM (granted capabilities
+    /// revoked, partial space destroyed inside
+    /// duplicate_user_half). Since D69 a child exit is retained
+    /// as a zombie (status recorded, slot held) until this
+    /// parent reaps it with wait4, so a table full of unreaped
+    /// zombies is the same EAGAIN as a table full of live
+    /// processes; that holds for clone/vfork children exactly
+    /// as for fork children, whatever exit signal was recorded.
+    fn linux_clone_inner(
+        &mut self,
+        kind: &'static str,
+        registers: &LinuxForkRegisters,
+        return_rip: u64,
+        rflags: u64,
+        user_rsp: u64,
+        options: &LinuxCloneOptions,
+    ) -> Result<u64, i64> {
         const USER_LIMIT: u64 = 0x0000_8000_0000_0000;
-        if self.audit_table("fork-before").is_err() {
+        if self.audit_table("clone-before").is_err() {
             return Err(-11); // EAGAIN: table invariant failure, allocate nothing
         }
         let parent_pid = self.current_pid.ok_or(-3i64)?; // ESRCH
@@ -2675,9 +4648,13 @@ impl ProcessManager {
             // kernel-range RIP/RSP would fault in the kernel return
             // path instead of in the child. Linux would fault the
             // child on first use; rejecting here keeps the failure
-            // in the parent's fork return.
+            // in the parent's return.
             return Err(-22); // EINVAL
         }
+        // Clone overrides are validated before anything is
+        // allocated, so a bad stack/FS base/tid pointer creates
+        // no child and leaks nothing.
+        let child_rsp = linux_clone_child_rsp(user_rsp, options.child_stack)?;
         let mut occupied = [false; MAX_PROCESSES];
         for (index, entry) in self.processes.iter().enumerate() {
             occupied[index] = entry.is_some();
@@ -2685,9 +4662,21 @@ impl ProcessManager {
         let slot = linux_free_process_slot(&occupied).ok_or(-11i64)?; // EAGAIN: table full
         let child_pid = self.next_pid;
         let next_pid = child_pid.checked_add(1).ok_or(-11i64)?; // EAGAIN: PID space
-        // Snapshot every inherited field before allocating anything.
-        let (mut child_fds, cwd, brk, mmap_cursor, fs_base, lifecycle_exit) = {
+        // Snapshot every inherited field before allocating
+        // anything, and validate the child-settid pointer
+        // against the parent's space: the deep copy replicates
+        // leaf flags exactly, so a range writable here is
+        // writable at the same address in the child.
+        let (mut child_fds, cwd, brk, mmap_cursor, parent_fs_base, lifecycle_exit, child_signals) = {
             let parent = self.get(parent_pid).ok_or(-3i64)?;
+            if let Some(target) = options.child_settid {
+                if !parent
+                    .address_space
+                    .user_range_writable(target, core::mem::size_of::<i32>())
+                {
+                    return Err(-14); // EFAULT: no child created
+                }
+            }
             (
                 linux_inherit_descriptors(&parent.linux_fds),
                 parent.linux_cwd,
@@ -2695,8 +4684,13 @@ impl ProcessManager {
                 parent.linux_mmap_cursor,
                 parent.linux_fs_base,
                 parent.linux_lifecycle_exit,
+                // D72: blocked mask and dispositions inherited,
+                // pending cleared, child not stopped.
+                parent.linux_signals.fork_child(),
             )
         };
+        let fs_base =
+            linux_clone_child_fs_base(parent_fs_base, options.settls, options.tls)?;
         // Live FPU image from the syscall-entry scratch save.
         let fpu_state = match crate::cpu::interrupt_fpu_scratch_ptr() {
             Ok(scratch) => unsafe { core::ptr::read(scratch) },
@@ -2730,33 +4724,55 @@ impl ProcessManager {
         // Deep-copy the address space. The parent CR3 is active and
         // interrupts are disabled (SYSCALL FMASK plus the manager
         // guard); the copy walks the HHDM in the shared kernel half.
-        let child_space = {
-            let parent = self.get(parent_pid).ok_or(-3i64)?;
+        let mut child_space = {
+            let Some(parent) = self.get(parent_pid) else {
+                crate::capability::revoke_owner(child_pid);
+                return Err(-3); // ESRCH
+            };
             match parent.address_space.duplicate_user_half() {
                 Ok(space) => space,
                 Err(error) => {
                     crate::kprintln!(
-                        "[LINUX-ABI] fork address-space copy failed for PID {}: {}",
-                        parent_pid, error
+                        "[LINUX-ABI] {} address-space copy failed for PID {}: {}",
+                        kind, parent_pid, error
                     );
                     crate::capability::revoke_owner(child_pid);
                     return Err(-12); // ENOMEM
                 }
             }
         };
+        // CLONE_CHILD_SETTID: write the child PID into the
+        // child's own copied space before publication, through
+        // the HHDM with full page validation. The parent-range
+        // check above makes failure here unreachable in
+        // practice; if it happens anyway the unpublished copy is
+        // destroyed and no child exists, never a half-set tid.
+        if let Some(target) = options.child_settid {
+            if child_space.write_user_i32(target, child_pid as i32).is_err() {
+                if let Err(error) = child_space.destroy_inactive() {
+                    crate::kprintln!(
+                        "[LINUX-ABI] WARN: clone child-settid rollback failed: {}",
+                        error
+                    );
+                }
+                crate::capability::revoke_owner(child_pid);
+                return Err(-14); // EFAULT
+            }
+        }
         // Publish the child Ready in its own slot/kernel stack.
-        // Scheduler counters start at zero and sleep/IPC wait state
-        // is cleared by construction; the parent keeps running.
+        // Scheduler counters start at zero and sleep/IPC/Linux
+        // wait state is cleared by construction (the child never
+        // inherits an armed wait); the parent keeps running.
         reset_process_kernel_stack(slot);
         let mut child = ProcessControlBlock::new(
             child_pid,
             slot,
             child_space,
             return_rip,
-            user_rsp,
+            child_rsp,
         );
         child.parent_pid = parent_pid;
-        child.context = linux_fork_child_context(registers, return_rip, rflags, user_rsp);
+        child.context = linux_fork_child_context(registers, return_rip, rflags, child_rsp);
         child.requires_scheduler_service = false;
         child.fpu_state = fpu_state;
         child.linux_mmap_cursor = mmap_cursor;
@@ -2765,14 +4781,17 @@ impl ProcessManager {
         child.linux_fds = child_fds;
         child.linux_cwd = cwd;
         child.linux_lifecycle_exit = lifecycle_exit;
+        child.linux_exit_signal = options.exit_signal;
+        child.linux_clear_child_tid = options.child_cleartid;
+        child.linux_signals = child_signals;
         self.processes[slot] = Some(child);
         self.next_pid = next_pid;
-        if let Err(error) = self.audit_table("fork-after") {
-            crate::kprintln!("[PCB-TRACE] FORK audit failed: {}", error);
+        if let Err(error) = self.audit_table("clone-after") {
+            crate::kprintln!("[PCB-TRACE] CLONE audit failed: {}", error);
         }
         crate::kprintln!(
-            "[LINUX-ABI] fork: parent PID {} -> child PID {} (slot {}).",
-            parent_pid, child_pid, slot
+            "[LINUX-ABI] {}: parent PID {} -> child PID {} (slot {}).",
+            kind, parent_pid, child_pid, slot
         );
         Ok(child_pid)
     }
@@ -3050,6 +5069,12 @@ impl ProcessManager {
         if process.state != ProcessState::Ready {
             return Err("Only a Ready process can be scheduled");
         }
+        // D72 defence in depth: selection already skips stopped
+        // processes; never dispatch one even if a caller named
+        // it directly.
+        if process.linux_signals.stopped {
+            return Err("Stopped process cannot be scheduled until SIGCONT");
+        }
 
         if let Some(previous_pid) = self.current_pid {
             if previous_pid != pid {
@@ -3066,6 +5091,14 @@ impl ProcessManager {
         selected.scheduler_dispatches = selected.scheduler_dispatches.saturating_add(1);
         let fs_base = selected.linux_fs_base;
         self.current_pid = Some(pid);
+        // D73: dispatch is the delivery point for a caught
+        // signal generated while this process was Ready,
+        // parked, or preempted. Every Ring-3 return path
+        // selects through here, so the handler frame is built
+        // on the saved context before another user instruction
+        // executes; a signal generated to the running process
+        // is delivered on its syscall return instead.
+        self.linux_deliver_signal_at_dispatch(pid);
         write_fs_base_msr(fs_base);
         crate::cpu::set_current_process_id(pid)?;
         self.audit_table("mark-running-after")?;
@@ -3100,6 +5133,60 @@ impl ProcessManager {
         Ok(true)
     }
 
+    /// Wake every process parked for a matching Linux wait reason
+    /// (D70): clear its reason and move it Blocked -> Ready so
+    /// the scheduler dispatches it to retry its syscall. Returns
+    /// how many woke. Callers hold the manager lock (syscall
+    /// dispatch, exit cleanup, or IRQ0 sleep scan), the same
+    /// discipline as `wake_ipc_waiter`/`wake_expired`.
+    fn wake_linux_waiters(&mut self, event: LinuxWakeEvent) -> usize {
+        let mut awakened = 0usize;
+        for entry in self.processes.iter_mut() {
+            let Some(process) = entry.as_mut() else {
+                continue;
+            };
+            if process.state == ProcessState::Blocked
+                && linux_wait_wakes(process.pid, process.linux_wait, event)
+            {
+                process.linux_wait = LinuxWaitReason::None;
+                process.state = ProcessState::Ready;
+                awakened += 1;
+            }
+        }
+        if awakened != 0 {
+            LINUX_PARK_WAKEUPS.fetch_add(awakened, Ordering::AcqRel);
+        }
+        awakened
+    }
+
+    /// After a pipe end closes (close, dup replacement, execve
+    /// CLOEXEC, teardown), wake parked counterparts only when
+    /// that was the last end of its kind (D70): readers for EOF
+    /// when no writers remain, writers for EPIPE when no readers
+    /// remain. Counts are derived from the descriptor tables, so
+    /// this is exact after any removal path.
+    fn wake_pipe_counterparts_after_close(&mut self, pipe_id: u64) {
+        let (readers, writers) = self.linux_pipe_end_counts(pipe_id);
+        if writers == 0 {
+            self.wake_linux_waiters(LinuxWakeEvent::PipeWritersClosed { pipe_id });
+        }
+        if readers == 0 {
+            self.wake_linux_waiters(LinuxWakeEvent::PipeReadersClosed { pipe_id });
+        }
+    }
+
+    /// True when any process is Blocked on an armed wait (sleep,
+    /// IPC, or D70 Linux parking): the exit path idles for such
+    /// waiters instead of declaring the workload drained.
+    pub fn has_blocked_waiters(&self) -> bool {
+        self.processes.iter().flatten().any(|process| {
+            process.state == ProcessState::Blocked
+                && (process.sleep_armed
+                    || process.ipc_wait_armed
+                    || process.linux_wait != LinuxWaitReason::None)
+        })
+    }
+
     pub fn terminate(&mut self, pid: u64) -> Result<(), &'static str> {
         self.audit_table("terminate-before")?;
         if self.current_pid == Some(pid) {
@@ -3115,7 +5202,29 @@ impl ProcessManager {
             return Err("Process is already terminated");
         }
 
-        process.destroy_address_space()
+        let parent_pid = process.parent_pid;
+        process.destroy_address_space()?;
+        // Teardown closed every descriptor, pipe ends included:
+        // wake parked pipe counterparts whose last counterpart
+        // end just closed (D70 EOF/EPIPE). ChildWait wake is
+        // deliberately not issued here; it follows zombie
+        // retention in `linux_retain_zombie_or_reap`, so a woken
+        // parent never retries against a mid-teardown child.
+        for pipe_id in crate::pipe::live_pipe_ids().into_iter().flatten() {
+            self.wake_pipe_counterparts_after_close(pipe_id);
+        }
+        // D71: teardown releases a vfork parent parked on this
+        // child, whether the child exited normally (exit cleanup
+        // reaches terminate first) or was terminated
+        // kernel-internally. The parent resumes after its vfork
+        // with the child PID; it does not retry, so waking
+        // before zombie retention publishes the zombie is safe
+        // (a following wait4 parks in ChildWait if needed).
+        self.wake_linux_waiters(LinuxWakeEvent::ChildTeardown {
+            parent_pid,
+            child_pid: pid,
+        });
+        Ok(())
     }
 
     pub fn reap(&mut self, pid: u64) -> Result<(), &'static str> {
@@ -3187,7 +5296,9 @@ impl ProcessManager {
                 );
                 return Some(0);
             }
-            if raw_state == ProcessState::Ready as u8 {
+            // D72: a stopped Ready process is never selected
+            // until SIGCONT clears the flag.
+            if raw_state == ProcessState::Ready as u8 && !process.linux_signals.stopped {
                 return Some(process.pid);
             }
         }
@@ -3197,27 +5308,6 @@ impl ProcessManager {
     pub fn next_ready_after(&self, current_pid: u64) -> Option<u64> {
         let current_slot = self.slot_index(current_pid)?;
         self.next_ready_after_slot(current_slot)
-    }
-
-    pub fn has_armed_sleepers(&self) -> bool {
-        self.processes
-            .iter()
-            .enumerate()
-            .filter_map(|(slot, entry)| {
-                let process = entry.as_ref()?;
-                let raw_state = Self::raw_state(process);
-                if process.pid == 0 || raw_state > ProcessState::Zombie as u8 {
-                    crate::kprintln!(
-                        "[PCB-TRACE] SELECT-FAULT path=has-sleepers slot={} pid={} raw_state={}",
-                        slot,
-                        process.pid,
-                        raw_state
-                    );
-                    return None;
-                }
-                Some(raw_state == ProcessState::Blocked as u8 && process.sleep_armed)
-            })
-            .any(|armed| armed)
     }
 
     pub fn next_ready_after_slot(&self, current_slot: usize) -> Option<u64> {
@@ -3237,7 +5327,9 @@ impl ProcessManager {
                     );
                     return Some(0);
                 }
-                if raw_state == ProcessState::Ready as u8 {
+                // D72: stopped processes are skipped, as in
+                // first_ready, until SIGCONT resumes them.
+                if raw_state == ProcessState::Ready as u8 && !process.linux_signals.stopped {
                     return Some(process.pid);
                 }
             }
@@ -3293,7 +5385,18 @@ pub(crate) fn account_timer_tick() -> Result<(), &'static str> {
 /// IRQ0 with IF clear; the fixed process table makes this bounded and safe for
 /// the current single-core scheduler model.
 pub(crate) fn wake_sleepers(now: u64) -> Result<usize, &'static str> {
-    let awakened = with_process_manager(|manager| manager.wake_expired(now))?;
+    let awakened = with_process_manager(|manager| {
+        let mut awakened = manager.wake_expired(now);
+        // D70 console parking: keyboard IRQ1 only queues events
+        // (its top half takes no locks), so the timer scan wakes
+        // parked console readers once input is queued. The
+        // retried read drains the queue into the line discipline
+        // and re-parks if the line is still incomplete.
+        if crate::keyboard::pending_events() != 0 {
+            awakened += manager.wake_linux_waiters(LinuxWakeEvent::ConsoleInput);
+        }
+        awakened
+    })?;
     if awakened != 0 {
         SLEEP_WAKEUPS.fetch_add(awakened, Ordering::AcqRel);
     }
@@ -3316,6 +5419,13 @@ pub(crate) fn ipc_wait_summary() -> (usize, usize) {
     (
         IPC_WAIT_CALLS.load(Ordering::Acquire),
         IPC_WAIT_WAKEUPS.load(Ordering::Acquire),
+    )
+}
+
+pub(crate) fn linux_park_summary() -> (usize, usize) {
+    (
+        LINUX_PARK_CALLS.load(Ordering::Acquire),
+        LINUX_PARK_WAKEUPS.load(Ordering::Acquire),
     )
 }
 
@@ -4272,6 +6382,197 @@ pub(crate) fn schedule_sleep(
     }
 }
 
+
+/// Park the current Linux process in a blocking syscall (D70)
+/// and switch to the next Ready process, or to the idle context
+/// when none is runnable. This never returns on success: the
+/// parked context retries the `syscall` instruction when woken
+/// (see `linux_park_context`), re-deciding the whole call, so
+/// data/space/EOF/EPIPE/zombie conditions are all re-checked on
+/// retry. It returns an error string only when validation fails
+/// before anything is mutated, letting the dispatcher fall back
+/// to EAGAIN instead of parking on a corrupt frame.
+///
+/// Lost-wakeup discipline: the caller decided to park and calls
+/// this inside one Linux syscall dispatch with IF clear (SYSCALL
+/// FMASK) on the single BSP, so no counterpart process or IRQ
+/// can produce the awaited event between the decision and
+/// arming the wait under the manager lock here. Wake events are
+/// issued under the same manager lock by the counterpart
+/// syscall, exit cleanup, or the IRQ0 scan (console input).
+///
+/// The SYSCALL entry stub is abandoned, exactly as the exit path
+/// abandons it: the live FPU image is first copied from the
+/// entry scratch slot into the PCB and the scratch depth popped,
+/// so the next entry/IRQ reuses the slot cleanly and the parked
+/// process resumes with its own extended state via the normal
+/// interrupt-frame restore selection.
+pub(crate) fn park_linux_syscall(
+    regs: &LinuxSyscallRegs,
+    reason: LinuxWaitReason,
+) -> &'static str {
+    park_linux_syscall_inner(regs, reason, None)
+}
+
+/// Park the current Linux process until a counterpart event
+/// wakes it, resuming *after* the syscall with `result_rax` in
+/// RAX instead of retrying the instruction (D71 `vfork`: the
+/// child already exists, so a retry would fork again; the
+/// parent must observe the completed return value, the child
+/// PID). Never returns on success; returns an error string only
+/// when validation fails before anything is mutated, letting
+/// the dispatcher degrade to returning the child PID unparked —
+/// the child exists either way, so that is the safe fallback.
+/// Lost-wakeup discipline is the same as `park_linux_syscall`:
+/// the child was published and this park arms inside one
+/// syscall dispatch with IF clear, so the child cannot execve
+/// or exit before the wait is armed.
+pub(crate) fn park_linux_syscall_resume(
+    regs: &LinuxSyscallRegs,
+    reason: LinuxWaitReason,
+    result_rax: u64,
+) -> &'static str {
+    park_linux_syscall_inner(regs, reason, Some(result_rax))
+}
+
+fn park_linux_syscall_inner(
+    regs: &LinuxSyscallRegs,
+    reason: LinuxWaitReason,
+    resume_rax: Option<u64>,
+) -> &'static str {
+    const USER_LIMIT: u64 = 0x0000_8000_0000_0000;
+    let user_rsp = crate::cpu::linux_user_rsp();
+    // A retry park resumes at rcx - 2, a resume park at rcx
+    // itself; both need a user-range return address.
+    let return_rip_valid = match resume_rax {
+        None => regs.rcx >= 2 && regs.rcx < USER_LIMIT,
+        Some(_) => regs.rcx != 0 && regs.rcx < USER_LIMIT,
+    };
+    if reason == LinuxWaitReason::None
+        || !return_rip_valid
+        || user_rsp == 0
+        || user_rsp >= USER_LIMIT
+    {
+        return "Blocking Linux syscall has an invalid user frame or wait reason";
+    }
+    // The entry stub saved the live FPU image in the scratch
+    // slot; without it the parked process would lose SIMD state.
+    let fpu_scratch = match crate::cpu::interrupt_fpu_scratch_ptr() {
+        Ok(scratch) => scratch,
+        Err(_) => return "Blocking Linux syscall has no live FPU scratch image",
+    };
+    crate::timer::reset_quantum();
+
+    // Once the caller is detached there is no frame to return
+    // EAGAIN to: errors past that commit point are fatal, like
+    // execve's replacement-CR3 failure, never a half-parked
+    // process left marked Blocked while still current.
+    let committed = core::cell::Cell::new(false);
+    let result = with_process_manager(
+        |manager| -> Result<(*mut ExceptionFrame, bool), &'static str> {
+            manager.audit_table("linux-park-before")?;
+            let current_pid = manager
+                .current_pid()
+                .ok_or("Blocking Linux syscall has no current process")?;
+            let next_pid = manager.next_ready_after(current_pid);
+            {
+                let current = manager
+                    .get_mut(current_pid)
+                    .ok_or("Blocking Linux process disappeared")?;
+                if current.state != ProcessState::Running
+                    || current.linux_wait != LinuxWaitReason::None
+                    || current.sleep_armed
+                    || current.ipc_wait_armed
+                {
+                    return Err("Blocking Linux process state is invalid");
+                }
+                // Preserve the live extended state before the
+                // entry stub (and its scratch slot) is abandoned.
+                // Deactivate before mutating wait state so a
+                // failure here still returns cleanly to the
+                // running caller.
+                current.fpu_state = unsafe { core::ptr::read(fpu_scratch) };
+                current.address_space.deactivate()?;
+                current.context = match resume_rax {
+                    None => linux_park_context(regs, user_rsp),
+                    Some(result_rax) => {
+                        linux_park_resume_context(regs, user_rsp, result_rax)
+                    }
+                };
+                current.linux_wait = reason;
+                current.state = ProcessState::Blocked;
+            }
+            committed.set(true);
+            manager.detach_current(current_pid)?;
+            if let Some(next_pid) = next_pid {
+                manager.mark_running(next_pid)?;
+                let next_stack_top = manager
+                    .get(next_pid)
+                    .ok_or("Linux park peer disappeared")?
+                    .kernel_stack_top();
+                unsafe {
+                    crate::gdt::set_ring0_stack_top(next_stack_top)?;
+                }
+                crate::cpu::validate_execution_context(next_pid, 0, next_stack_top)?;
+                let next_frame = {
+                    let next = manager
+                        .get_mut(next_pid)
+                        .ok_or("Linux park peer disappeared before activation")?;
+                    next.address_space.activate()?;
+                    build_interrupt_frame(next)
+                };
+                Ok((next_frame, false))
+            } else {
+                unsafe {
+                    crate::gdt::set_ring0_stack_top(idle_stack_top())?;
+                }
+                crate::cpu::validate_execution_context(0, 0, idle_stack_top())?;
+                Ok((build_idle_frame(), true))
+            }
+        },
+    );
+
+    let (next_frame, entered_idle) = match result {
+        Ok(Ok(value)) => value,
+        Ok(Err(error)) | Err(error) => {
+            if committed.get() {
+                crate::kprintln!(
+                    "[LINUX-ABI] FATAL: Linux park switch failed after commit: {}",
+                    error
+                );
+                loop {
+                    unsafe {
+                        asm!("cli; hlt", options(nomem, nostack));
+                    }
+                }
+            }
+            return error;
+        }
+    };
+    // The entry stub will never run its epilogue: pop its FPU
+    // scratch reservation so depth returns to the pre-syscall
+    // baseline before any other entry or IRQ nests.
+    crate::cpu::pop_interrupt_fpu_scratch();
+    LINUX_PARK_CALLS.fetch_add(1, Ordering::AcqRel);
+    if entered_idle {
+        crate::cpu::record_idle_entry();
+    }
+    if let Err(error) = crate::fpu::select_restore_for_frame(next_frame) {
+        crate::kprintln!(
+            "[LINUX-ABI] FATAL: Linux park FPU restore selection failed: {}",
+            error
+        );
+        loop {
+            unsafe {
+                asm!("cli; hlt", options(nomem, nostack));
+            }
+        }
+    }
+    unsafe {
+        aera_resume_frame(next_frame);
+    }
+}
+
 /// Called for a hardware IRQ received while executing the kernel idle loop.
 /// If a timer has made a process Ready, activate its address space and return
 /// its saved Ring-3 frame; otherwise resume the interrupted idle instruction.
@@ -4568,6 +6869,15 @@ pub(crate) fn record_linux_exit(exit_code: u64) -> Result<(), i64> {
         .map_err(|_| -3i64)?
 }
 
+/// Record a signal-death wait status for the caller (D72);
+/// see `linux_record_signal_exit_current`.
+pub(crate) fn record_linux_signal_exit(signal: u64) -> Result<(), i64> {
+    with_process_manager(|manager| {
+        manager.linux_record_signal_exit_current(signal)
+    })
+    .map_err(|_| -3i64)?
+}
+
 /// True only while a dynamic image is executing its one-shot Ring-3 finalizer.
 pub(crate) fn linux_lifecycle_finalizer_active() -> bool {
     with_process_manager(|manager| {
@@ -4768,9 +7078,15 @@ pub extern "C" fn aera_process_exit_cleanup() -> ! {
             let retained_zombie = manager.linux_retain_zombie_or_reap(pid)?;
 
             let Some(next_pid) = manager.next_ready_after_slot(current_slot) else {
-                if manager.has_armed_sleepers() {
-                    // The exiting process was the last runnable task, but one
-                    // or more timed sleepers remain. Idle until IRQ0 wakes one.
+                if manager.has_blocked_waiters() {
+                    // The exiting process was the last runnable task, but
+                    // blocked waiters remain (timed sleepers, IPC
+                    // receivers, or D70 parked Linux syscalls). Idle
+                    // until an IRQ or counterpart event wakes one; a
+                    // waiter whose event can never come (e.g. a pipe
+                    // read whose only writer is itself) deadlocks in
+                    // idle exactly as it would on Linux, rather than
+                    // being reported as a drained workload.
                     unsafe {
                         crate::gdt::set_ring0_stack_top(idle_stack_top())?;
                     }
@@ -4947,6 +7263,12 @@ pub extern "C" fn aera_process_exit_cleanup() -> ! {
                 "[IPC-WAIT] Blocking receive parks: {}, endpoint wakeups: {}",
                 ipc_wait_calls,
                 ipc_wait_wakeups
+            );
+            let (linux_park_calls, linux_park_wakeups) = linux_park_summary();
+            crate::kprintln!(
+                "[LINUX-PARK] Blocking syscall parks: {}, counterpart wakeups: {}",
+                linux_park_calls,
+                linux_park_wakeups
             );
             let ipc_wait_ok = ipc_wait_calls >= 1 && ipc_wait_wakeups >= 1;
             if ipc_wait_ok {
@@ -5694,14 +8016,16 @@ mod d69_wait4_zombie_tests {
             linux_wait4_decision(&records, 10, 13, true, true, true),
             Ok(LinuxWaitDecision::StillRunning)
         );
+        // Blocking specific wait parks (D70) instead of reaping
+        // the sibling or returning the old EAGAIN deviation.
         assert_eq!(
             linux_wait4_decision(&records, 10, 13, false, true, true),
-            Err(-11) // EAGAIN
+            Ok(LinuxWaitDecision::Park)
         );
     }
 
     #[test]
-    fn wait4_live_child_wnohang_zero_blocking_eagain() {
+    fn wait4_live_child_wnohang_zero_blocking_parks() {
         let records = table(&[
             (0, parent()),
             (1, record(11, 10, ProcessState::Blocked, None)),
@@ -5711,15 +8035,15 @@ mod d69_wait4_zombie_tests {
             linux_wait4_decision(&records, 10, -1, true, true, true),
             Ok(LinuxWaitDecision::StillRunning)
         );
-        // Blocking: EAGAIN deviation until frames can park (D70),
-        // so the parent retries after the child has run.
+        // Blocking: park (D70) and retry when the child
+        // zombifies, retiring the EAGAIN deviation.
         assert_eq!(
             linux_wait4_decision(&records, 10, -1, false, true, true),
-            Err(-11)
+            Ok(LinuxWaitDecision::Park)
         );
         assert_eq!(
             linux_wait4_decision(&records, 10, 11, false, true, true),
-            Err(-11)
+            Ok(LinuxWaitDecision::Park)
         );
     }
 
@@ -5858,5 +8182,1440 @@ mod d69_wait4_zombie_tests {
         assert!(child_fds.iter().all(Option::is_none));
         assert_eq!(linux_pipe_counts_in_table(&child_fds, 9), (0, 0));
         assert_eq!(linux_pipe_counts_in_table(&parent_fds, 9), (1, 0));
+    }
+}
+
+#[cfg(test)]
+mod d70_syscall_parking_tests {
+    use super::{
+        linux_blocked_wait_valid, linux_console_read_decision, linux_park_context,
+        linux_pipe_read_decision, linux_pipe_write_decision, linux_wait_wakes,
+        LinuxPipeIoDecision, LinuxSyscallRegs, LinuxWaitReason, LinuxWakeEvent,
+        ProcessState,
+    };
+
+    #[test]
+    fn child_wait_wakes_only_matching_parent_and_child() {
+        let any = LinuxWaitReason::ChildWait { requested: -1 };
+        let specific = LinuxWaitReason::ChildWait { requested: 11 };
+        let zombie11 = LinuxWakeEvent::ChildZombie {
+            parent_pid: 10,
+            child_pid: 11,
+        };
+        let zombie12 = LinuxWakeEvent::ChildZombie {
+            parent_pid: 10,
+            child_pid: 12,
+        };
+        // Any-child and specific waits wake for their zombie.
+        assert!(linux_wait_wakes(10, any, zombie11));
+        assert!(linux_wait_wakes(10, any, zombie12));
+        assert!(linux_wait_wakes(10, specific, zombie11));
+        // A sibling's exit does not wake a specific-PID wait, and
+        // another parent's child wakes nobody here.
+        assert!(!linux_wait_wakes(10, specific, zombie12));
+        assert!(!linux_wait_wakes(99, any, zombie11));
+        assert!(!linux_wait_wakes(
+            10,
+            any,
+            LinuxWakeEvent::ChildZombie {
+                parent_pid: 99,
+                child_pid: 11,
+            }
+        ));
+    }
+
+    #[test]
+    fn pipe_waiters_wake_only_for_own_pipe_and_direction() {
+        let reader = LinuxWaitReason::PipeRead { pipe_id: 9 };
+        let writer = LinuxWaitReason::PipeWrite { pipe_id: 9 };
+        // Data and last-writer-close wake readers (retry reads
+        // bytes or EOF); space and last-reader-close wake
+        // writers (retry writes or EPIPE).
+        assert!(linux_wait_wakes(
+            10,
+            reader,
+            LinuxWakeEvent::PipeData { pipe_id: 9 }
+        ));
+        assert!(linux_wait_wakes(
+            10,
+            reader,
+            LinuxWakeEvent::PipeWritersClosed { pipe_id: 9 }
+        ));
+        assert!(linux_wait_wakes(
+            10,
+            writer,
+            LinuxWakeEvent::PipeSpace { pipe_id: 9 }
+        ));
+        assert!(linux_wait_wakes(
+            10,
+            writer,
+            LinuxWakeEvent::PipeReadersClosed { pipe_id: 9 }
+        ));
+        // Wrong pipe, wrong direction, and unrelated events do
+        // not wake.
+        assert!(!linux_wait_wakes(
+            10,
+            reader,
+            LinuxWakeEvent::PipeData { pipe_id: 10 }
+        ));
+        assert!(!linux_wait_wakes(
+            10,
+            reader,
+            LinuxWakeEvent::PipeSpace { pipe_id: 9 }
+        ));
+        assert!(!linux_wait_wakes(
+            10,
+            writer,
+            LinuxWakeEvent::PipeData { pipe_id: 9 }
+        ));
+        assert!(!linux_wait_wakes(
+            10,
+            writer,
+            LinuxWakeEvent::PipeWritersClosed { pipe_id: 9 }
+        ));
+        assert!(!linux_wait_wakes(10, reader, LinuxWakeEvent::ConsoleInput));
+        // Console readers wake only on console input; an unarmed
+        // reason never wakes.
+        assert!(linux_wait_wakes(
+            10,
+            LinuxWaitReason::ConsoleRead,
+            LinuxWakeEvent::ConsoleInput
+        ));
+        assert!(!linux_wait_wakes(
+            10,
+            LinuxWaitReason::ConsoleRead,
+            LinuxWakeEvent::PipeData { pipe_id: 9 }
+        ));
+        assert!(!linux_wait_wakes(
+            10,
+            LinuxWaitReason::None,
+            LinuxWakeEvent::ConsoleInput
+        ));
+    }
+
+    #[test]
+    fn pipe_read_parks_blocking_eagain_nonblock_eof_without_writers() {
+        // Buffered bytes return at once either way.
+        assert_eq!(
+            linux_pipe_read_decision(5, 1, false),
+            LinuxPipeIoDecision::Bytes(5)
+        );
+        assert_eq!(
+            linux_pipe_read_decision(5, 0, true),
+            LinuxPipeIoDecision::Bytes(5)
+        );
+        // Empty with writers: park blocking, EAGAIN nonblock.
+        assert_eq!(
+            linux_pipe_read_decision(0, 1, false),
+            LinuxPipeIoDecision::Park
+        );
+        assert_eq!(
+            linux_pipe_read_decision(0, 2, true),
+            LinuxPipeIoDecision::Again
+        );
+        // Empty without writers: EOF, never a park.
+        assert_eq!(
+            linux_pipe_read_decision(0, 0, false),
+            LinuxPipeIoDecision::Eof
+        );
+        assert_eq!(
+            linux_pipe_read_decision(0, 0, true),
+            LinuxPipeIoDecision::Eof
+        );
+    }
+
+    #[test]
+    fn pipe_write_parks_blocking_eagain_nonblock_epipe_without_readers() {
+        assert_eq!(
+            linux_pipe_write_decision(Some(7), 1, false),
+            LinuxPipeIoDecision::Bytes(7)
+        );
+        // Cannot land: park blocking, EAGAIN nonblock.
+        assert_eq!(
+            linux_pipe_write_decision(None, 1, false),
+            LinuxPipeIoDecision::Park
+        );
+        assert_eq!(
+            linux_pipe_write_decision(None, 1, true),
+            LinuxPipeIoDecision::Again
+        );
+        // No readers: EPIPE even if space exists (zero-length
+        // writes are handled by the caller before this decision).
+        assert_eq!(
+            linux_pipe_write_decision(Some(7), 0, false),
+            LinuxPipeIoDecision::Epipe
+        );
+        assert_eq!(
+            linux_pipe_write_decision(None, 0, true),
+            LinuxPipeIoDecision::Epipe
+        );
+    }
+
+    #[test]
+    fn console_read_parks_blocking_eagain_nonblock() {
+        assert_eq!(
+            linux_console_read_decision(false),
+            LinuxPipeIoDecision::Park
+        );
+        assert_eq!(
+            linux_console_read_decision(true),
+            LinuxPipeIoDecision::Again
+        );
+    }
+
+    #[test]
+    fn blocked_wait_validation_accepts_each_reason_alone() {
+        // Every D70 reason is valid on a Blocked process with no
+        // sleep/IPC wait armed (the raw-state audit path).
+        for reason in [
+            LinuxWaitReason::ChildWait { requested: -1 },
+            LinuxWaitReason::ChildWait { requested: 11 },
+            LinuxWaitReason::PipeRead { pipe_id: 9 },
+            LinuxWaitReason::PipeWrite { pipe_id: 9 },
+            LinuxWaitReason::ConsoleRead,
+        ] {
+            assert!(
+                linux_blocked_wait_valid(ProcessState::Blocked, false, false, reason),
+                "{reason:?}"
+            );
+            // The same reason on a schedulable/terminal state is
+            // corruption: a woken process must have it cleared.
+            for state in [
+                ProcessState::Ready,
+                ProcessState::Running,
+                ProcessState::Terminated,
+                ProcessState::Zombie,
+            ] {
+                assert!(
+                    !linux_blocked_wait_valid(state, false, false, reason),
+                    "{state:?} {reason:?}"
+                );
+            }
+        }
+        // Sleep and IPC waits remain valid alone, and an unarmed
+        // Blocked process (scheduler self-test) stays valid.
+        assert!(linux_blocked_wait_valid(
+            ProcessState::Blocked,
+            true,
+            false,
+            LinuxWaitReason::None
+        ));
+        assert!(linux_blocked_wait_valid(
+            ProcessState::Blocked,
+            false,
+            true,
+            LinuxWaitReason::None
+        ));
+        assert!(linux_blocked_wait_valid(
+            ProcessState::Blocked,
+            false,
+            false,
+            LinuxWaitReason::None
+        ));
+        assert!(linux_blocked_wait_valid(
+            ProcessState::Running,
+            false,
+            false,
+            LinuxWaitReason::None
+        ));
+        // Two mechanisms armed at once is always corruption.
+        assert!(!linux_blocked_wait_valid(
+            ProcessState::Blocked,
+            true,
+            false,
+            LinuxWaitReason::ConsoleRead
+        ));
+        assert!(!linux_blocked_wait_valid(
+            ProcessState::Blocked,
+            false,
+            true,
+            LinuxWaitReason::PipeRead { pipe_id: 9 }
+        ));
+        assert!(!linux_blocked_wait_valid(
+            ProcessState::Blocked,
+            true,
+            true,
+            LinuxWaitReason::None
+        ));
+    }
+
+    #[test]
+    fn park_context_retries_syscall_instruction_with_sanitised_flags() {
+        let regs = LinuxSyscallRegs {
+            r15: 1,
+            r14: 2,
+            r13: 3,
+            r12: 4,
+            // TF|IF|DF|IOPL|NT|AC|ID plus reserved bit 1.
+            r11: (1 << 8) | (1 << 9) | (1 << 10) | (3 << 12) | (1 << 14)
+                | (1 << 18) | (1 << 21) | 0x2,
+            r10: 5,
+            r9: 6,
+            r8: 7,
+            rdi: 3,
+            rsi: 0x5000,
+            rbp: 8,
+            rdx: 4096,
+            rcx: 0x401002,
+            rbx: 9,
+            rax: 0, // read
+        };
+        let context = linux_park_context(&regs, 0x7fff_0000);
+        // Resume re-executes the 2-byte syscall instruction with
+        // the original number and arguments.
+        assert_eq!(context.rip, 0x401000);
+        assert_eq!(context.rax, 0);
+        assert_eq!(context.rdi, 3);
+        assert_eq!(context.rsi, 0x5000);
+        assert_eq!(context.rdx, 4096);
+        assert_eq!(context.rsp, 0x7fff_0000);
+        assert_eq!(context.cs, 0x23);
+        assert_eq!(context.ss, 0x1b);
+        // Privileged/direction/single-step flags cleared, IF and
+        // the reserved bit set, exactly as the SYSRET epilogue.
+        assert_eq!(context.rflags & (1 << 8), 0);
+        assert_eq!(context.rflags & (1 << 10), 0);
+        assert_eq!(context.rflags & (3 << 12), 0);
+        assert_eq!(context.rflags & (1 << 14), 0);
+        assert_eq!(context.rflags & (1 << 18), 0);
+        assert_eq!(context.rflags & 0x202, 0x202);
+        // Callee-saved and argument registers survive the park.
+        assert_eq!(context.rbx, 9);
+        assert_eq!(context.rbp, 8);
+        assert_eq!(context.r12, 4);
+    }
+}
+
+#[cfg(test)]
+mod d71_clone_vfork_tests {
+    use super::{
+        linux_blocked_wait_valid, linux_clear_child_tid_target, linux_clone_child_fs_base,
+        linux_clone_child_rsp, linux_fork_child_context, linux_park_resume_context,
+        linux_wait_wakes, LinuxCloneOptions, LinuxForkRegisters, LinuxSyscallRegs,
+        LinuxWaitReason, LinuxWakeEvent, ProcessState,
+    };
+
+    #[test]
+    fn vfork_wait_wakes_only_for_its_own_child_exec_or_exit() {
+        let wait = LinuxWaitReason::VforkWait { child_pid: 11 };
+        // The named child's execve, teardown, and zombification
+        // each release the parent.
+        for event in [
+            LinuxWakeEvent::ChildExec {
+                parent_pid: 10,
+                child_pid: 11,
+            },
+            LinuxWakeEvent::ChildTeardown {
+                parent_pid: 10,
+                child_pid: 11,
+            },
+            LinuxWakeEvent::ChildZombie {
+                parent_pid: 10,
+                child_pid: 11,
+            },
+        ] {
+            assert!(linux_wait_wakes(10, wait, event), "{event:?}");
+        }
+        // A sibling's exec/exit, another parent's child, and
+        // unrelated pipe/console events never release it: the
+        // parent cannot be woken spuriously while its vfork
+        // child is still running in the copied space.
+        for event in [
+            LinuxWakeEvent::ChildExec {
+                parent_pid: 10,
+                child_pid: 12,
+            },
+            LinuxWakeEvent::ChildTeardown {
+                parent_pid: 10,
+                child_pid: 12,
+            },
+            LinuxWakeEvent::ChildZombie {
+                parent_pid: 10,
+                child_pid: 12,
+            },
+            LinuxWakeEvent::ChildExec {
+                parent_pid: 99,
+                child_pid: 11,
+            },
+            LinuxWakeEvent::PipeData { pipe_id: 9 },
+            LinuxWakeEvent::ConsoleInput,
+        ] {
+            assert!(!linux_wait_wakes(10, wait, event), "{event:?}");
+        }
+        // A wait4 parent is not woken by execve/teardown (only by
+        // the zombie), and a pipe waiter is not woken by child
+        // events: the D70 reasons keep their exact matching.
+        assert!(!linux_wait_wakes(
+            10,
+            LinuxWaitReason::ChildWait { requested: -1 },
+            LinuxWakeEvent::ChildExec {
+                parent_pid: 10,
+                child_pid: 11,
+            }
+        ));
+        assert!(!linux_wait_wakes(
+            10,
+            LinuxWaitReason::ChildWait { requested: 11 },
+            LinuxWakeEvent::ChildTeardown {
+                parent_pid: 10,
+                child_pid: 11,
+            }
+        ));
+        assert!(!linux_wait_wakes(
+            10,
+            LinuxWaitReason::PipeRead { pipe_id: 9 },
+            LinuxWakeEvent::ChildTeardown {
+                parent_pid: 10,
+                child_pid: 11,
+            }
+        ));
+    }
+
+    #[test]
+    fn vfork_park_resume_context_returns_child_pid_without_retry() {
+        let regs = LinuxSyscallRegs {
+            r15: 1,
+            r14: 2,
+            r13: 3,
+            r12: 4,
+            r11: (1 << 8) | (1 << 10) | (3 << 12) | (1 << 14) | (1 << 18) | 0x2,
+            r10: 5,
+            r9: 6,
+            r8: 7,
+            rdi: 8,
+            rsi: 9,
+            rbp: 10,
+            rdx: 11,
+            rcx: 0x401002,
+            rbx: 12,
+            rax: 58, // vfork
+        };
+        let context = linux_park_resume_context(&regs, 0x7fff_0000, 42);
+        // Resume is after the syscall, never on it: retrying
+        // would fork a second child. RAX is the child PID.
+        assert_eq!(context.rip, 0x401002);
+        assert_eq!(context.rax, 42);
+        assert_eq!(context.rsp, 0x7fff_0000);
+        assert_eq!(context.cs, 0x23);
+        assert_eq!(context.ss, 0x1b);
+        // RCX/R11 keep the SYSCALL-clobbered values, callee-saved
+        // registers survive, and RFLAGS is sanitised as SYSRET.
+        assert_eq!(context.rcx, 0x401002);
+        assert_eq!(context.r11, regs.r11);
+        assert_eq!(context.rbx, 12);
+        assert_eq!(context.rbp, 10);
+        assert_eq!(context.r12, 4);
+        assert_eq!(context.rflags & (1 << 8), 0);
+        assert_eq!(context.rflags & (1 << 10), 0);
+        assert_eq!(context.rflags & (3 << 12), 0);
+        assert_eq!(context.rflags & 0x202, 0x202);
+    }
+
+    #[test]
+    fn clone_child_stack_and_fs_base_overrides() {
+        // Zero stack inherits the parent RSP; a supplied stack
+        // replaces it verbatim, unaligned tops included.
+        assert_eq!(linux_clone_child_rsp(0x7fff_0000, 0), Ok(0x7fff_0000));
+        assert_eq!(
+            linux_clone_child_rsp(0x7fff_0000, 0x6000_0000),
+            Ok(0x6000_0000)
+        );
+        assert_eq!(
+            linux_clone_child_rsp(0x7fff_0000, 0x6000_0001),
+            Ok(0x6000_0001)
+        );
+        // Kernel-range stacks are EINVAL before any child exists.
+        for stack in [0x0000_8000_0000_0000u64, u64::MAX] {
+            assert_eq!(linux_clone_child_rsp(0x7fff_0000, stack), Err(-22));
+        }
+        // Without CLONE_SETTLS the FS base is inherited and the
+        // tls argument is ignored, even a kernel-range one.
+        assert_eq!(linux_clone_child_fs_base(0x7000_0000, false, 0), Ok(0x7000_0000));
+        assert_eq!(
+            linux_clone_child_fs_base(0x7000_0000, false, u64::MAX),
+            Ok(0x7000_0000)
+        );
+        // With it, tls replaces the base (zero allowed, as with
+        // ARCH_SET_FS); a kernel-range base is EINVAL.
+        assert_eq!(linux_clone_child_fs_base(0x7000_0000, true, 0x7100_0000), Ok(0x7100_0000));
+        assert_eq!(linux_clone_child_fs_base(0x7000_0000, true, 0), Ok(0));
+        assert_eq!(
+            linux_clone_child_fs_base(0x7000_0000, true, 0x0000_8000_0000_0000),
+            Err(-22)
+        );
+    }
+
+    #[test]
+    fn clone_child_context_uses_stack_override_and_returns_zero() {
+        let registers = LinuxForkRegisters {
+            rbx: 7,
+            rbp: 8,
+            rdi: 9,
+            ..LinuxForkRegisters::default()
+        };
+        let child_rsp = linux_clone_child_rsp(0x7fff_0000, 0x6000_0000).unwrap();
+        let context = linux_fork_child_context(&registers, 0x401002, 0x202, child_rsp);
+        // Clone child: RAX 0 at the return address, on the
+        // supplied stack, registers inherited as in fork.
+        assert_eq!(context.rax, 0);
+        assert_eq!(context.rip, 0x401002);
+        assert_eq!(context.rsp, 0x6000_0000);
+        assert_eq!(context.rbx, 7);
+        assert_eq!(context.rbp, 8);
+    }
+
+    #[test]
+    fn clone_options_defaults_and_clear_child_tid_decision() {
+        // Fork/vfork defaults: inherited stack/FS base, no tid
+        // pointers, SIGCHLD recorded.
+        let defaults = LinuxCloneOptions::default();
+        assert_eq!(defaults.child_stack, 0);
+        assert!(!defaults.settls);
+        assert_eq!(defaults.child_settid, None);
+        assert_eq!(defaults.child_cleartid, 0);
+        assert_eq!(defaults.exit_signal, aera_linux_abi::LINUX_SIGCHLD);
+        // Teardown clears only a recorded non-zero target; fork
+        // children and execve-fresh images store zero.
+        assert_eq!(linux_clear_child_tid_target(0), None);
+        assert_eq!(linux_clear_child_tid_target(0x7000_1234), Some(0x7000_1234));
+    }
+
+    #[test]
+    fn vfork_wait_is_a_valid_single_blocked_reason() {
+        // The audit invariant covers the new reason: valid alone
+        // on Blocked, corruption on any other state or combined
+        // with a sleep/IPC wait.
+        let wait = LinuxWaitReason::VforkWait { child_pid: 11 };
+        assert!(linux_blocked_wait_valid(
+            ProcessState::Blocked,
+            false,
+            false,
+            wait
+        ));
+        for state in [
+            ProcessState::Ready,
+            ProcessState::Running,
+            ProcessState::Terminated,
+            ProcessState::Zombie,
+        ] {
+            assert!(!linux_blocked_wait_valid(state, false, false, wait));
+        }
+        assert!(!linux_blocked_wait_valid(
+            ProcessState::Blocked,
+            true,
+            false,
+            wait
+        ));
+        assert!(!linux_blocked_wait_valid(
+            ProcessState::Blocked,
+            false,
+            true,
+            wait
+        ));
+    }
+}
+
+#[cfg(test)]
+mod d72_signal_tests {
+    use super::{
+        linux_blocked_wait_valid, linux_kill_decision, linux_sigaction_apply,
+        linux_signal_deliver_pending, linux_signal_generate,
+        linux_sigprocmask_apply, linux_wait_wakes, linux_wait4_decision,
+        LinuxChildRecord, LinuxKillDecision, LinuxSignalAction,
+        LinuxSignalState, LinuxWaitDecision, LinuxWaitReason, LinuxWakeEvent,
+        ProcessState, MAX_PROCESSES,
+    };
+    use aera_linux_abi::{
+        linux_signal_mask_bit, LinuxSigaction, LINUX_SA_NOCLDWAIT,
+        LINUX_SIG_BLOCK, LINUX_SIG_DFL, LINUX_SIG_IGN, LINUX_SIG_SETMASK,
+        LINUX_SIG_UNBLOCK, LINUX_SIGCHLD, LINUX_SIGCONT, LINUX_SIGINT,
+        LINUX_SIGKILL, LINUX_SIGPIPE, LINUX_SIGSEGV, LINUX_SIGSTOP,
+        LINUX_SIGTERM, LINUX_SIGTSTP, LINUX_SIGURG,
+    };
+
+    fn act(handler: u64) -> Option<LinuxSigaction> {
+        Some(LinuxSigaction {
+            handler,
+            flags: 0,
+            restorer: 0,
+            mask: 0,
+        })
+    }
+
+    #[test]
+    fn sigaction_accepts_dfl_ign_rejects_handlers_and_unkillable() {
+        let mut state = LinuxSignalState::new();
+        // Query returns the default disposition, changing nothing.
+        let (old, action) =
+            linux_sigaction_apply(&mut state, LINUX_SIGTERM as i64, None).unwrap();
+        assert_eq!(old, LinuxSigaction::default());
+        assert_eq!(action, LinuxSignalAction::Discard);
+        // Installing SIG_IGN reports the old disposition and is
+        // reported back by a later query, flags/mask verbatim
+        // except SIGKILL/SIGSTOP mask bits are cleared.
+        let mut install = act(LINUX_SIG_IGN).unwrap();
+        install.flags = LINUX_SA_NOCLDWAIT;
+        install.mask = linux_signal_mask_bit(LINUX_SIGKILL)
+            | linux_signal_mask_bit(LINUX_SIGTERM);
+        let (old, _) =
+            linux_sigaction_apply(&mut state, LINUX_SIGTERM as i64, Some(install))
+                .unwrap();
+        assert_eq!(old.handler, LINUX_SIG_DFL);
+        let (old, _) =
+            linux_sigaction_apply(&mut state, LINUX_SIGTERM as i64, None).unwrap();
+        assert_eq!(old.handler, LINUX_SIG_IGN);
+        assert_eq!(old.flags, LINUX_SA_NOCLDWAIT);
+        assert_eq!(old.mask, linux_signal_mask_bit(LINUX_SIGTERM));
+        // A handler address without SA_RESTORER/restorer is
+        // EINVAL and never stored (D73 requires the restorer
+        // Linux x86-64 delivery needs): the disposition is
+        // still SIG_IGN afterwards.
+        assert_eq!(
+            linux_sigaction_apply(&mut state, LINUX_SIGTERM as i64, act(0x401000)),
+            Err(-22)
+        );
+        assert_eq!(
+            linux_sigaction_apply(&mut state, LINUX_SIGTERM as i64, act(u64::MAX)),
+            Err(-22)
+        );
+        let (old, _) =
+            linux_sigaction_apply(&mut state, LINUX_SIGTERM as i64, None).unwrap();
+        assert_eq!(old.handler, LINUX_SIG_IGN);
+        // SIGKILL/SIGSTOP cannot be caught, blocked, or ignored:
+        // any new disposition is EINVAL, a query still works.
+        for signal in [LINUX_SIGKILL, LINUX_SIGSTOP] {
+            for handler in [LINUX_SIG_DFL, LINUX_SIG_IGN] {
+                assert_eq!(
+                    linux_sigaction_apply(&mut state, signal as i64, act(handler)),
+                    Err(-22),
+                    "{signal} {handler}"
+                );
+            }
+            assert!(linux_sigaction_apply(&mut state, signal as i64, None).is_ok());
+        }
+        // Signal 0, real-time signals, and negatives are EINVAL.
+        for signal in [0i64, 32, 64, -1] {
+            assert_eq!(linux_sigaction_apply(&mut state, signal, act(0)), Err(-22));
+            assert_eq!(linux_sigaction_apply(&mut state, signal, None), Err(-22));
+        }
+        // Installing SIG_IGN discards a pending instance.
+        let mut state = LinuxSignalState::new();
+        state.blocked = linux_signal_mask_bit(LINUX_SIGTERM);
+        assert_eq!(
+            linux_signal_generate(&mut state, LINUX_SIGTERM),
+            LinuxSignalAction::Pending
+        );
+        linux_sigaction_apply(&mut state, LINUX_SIGTERM as i64, act(LINUX_SIG_IGN))
+            .unwrap();
+        assert_eq!(state.pending, 0);
+        // SA_NOCLDWAIT / SIG_IGN on SIGCHLD select auto-reap.
+        let mut state = LinuxSignalState::new();
+        assert!(!state.sigchld_auto_reap());
+        let mut install = act(LINUX_SIG_DFL).unwrap();
+        install.flags = LINUX_SA_NOCLDWAIT;
+        linux_sigaction_apply(&mut state, LINUX_SIGCHLD as i64, Some(install))
+            .unwrap();
+        assert!(state.sigchld_auto_reap());
+        linux_sigaction_apply(&mut state, LINUX_SIGCHLD as i64, act(LINUX_SIG_IGN))
+            .unwrap();
+        assert!(state.sigchld_auto_reap());
+    }
+
+    #[test]
+    fn sigprocmask_block_unblock_setmask_and_delivery() {
+        let mut state = LinuxSignalState::new();
+        let term = linux_signal_mask_bit(LINUX_SIGTERM);
+        let int = linux_signal_mask_bit(LINUX_SIGINT);
+        // Query with no set: how is ignored, mask unchanged.
+        let (old, action) = linux_sigprocmask_apply(&mut state, 99, None).unwrap();
+        assert_eq!((old, action), (0, LinuxSignalAction::Discard));
+        // Block, then block more; SIGKILL/SIGSTOP bits in the
+        // set are silently cleared, never blocked.
+        let (old, _) = linux_sigprocmask_apply(
+            &mut state,
+            LINUX_SIG_BLOCK as i64,
+            Some(term | linux_signal_mask_bit(LINUX_SIGKILL)),
+        )
+        .unwrap();
+        assert_eq!(old, 0);
+        assert_eq!(state.blocked, term);
+        linux_sigprocmask_apply(&mut state, LINUX_SIG_BLOCK as i64, Some(int))
+            .unwrap();
+        assert_eq!(state.blocked, term | int);
+        // Invalid how with a set is EINVAL and changes nothing.
+        assert_eq!(
+            linux_sigprocmask_apply(&mut state, 3, Some(0)),
+            Err(-22)
+        );
+        assert_eq!(state.blocked, term | int);
+        // A blocked SIGTERM queues pending; unblocking it
+        // delivers termination before the syscall returns.
+        assert_eq!(
+            linux_signal_generate(&mut state, LINUX_SIGTERM),
+            LinuxSignalAction::Pending
+        );
+        let (old, action) = linux_sigprocmask_apply(
+            &mut state,
+            LINUX_SIG_UNBLOCK as i64,
+            Some(term),
+        )
+        .unwrap();
+        assert_eq!(old, term | int);
+        assert_eq!(action, LinuxSignalAction::Terminate(LINUX_SIGTERM));
+        assert_eq!(state.pending & term, 0);
+        // SETMASK replaces the whole mask (sanitised).
+        let mut state = LinuxSignalState::new();
+        state.blocked = term;
+        linux_sigprocmask_apply(
+            &mut state,
+            LINUX_SIG_SETMASK as i64,
+            Some(int | linux_signal_mask_bit(LINUX_SIGSTOP)),
+        )
+        .unwrap();
+        assert_eq!(state.blocked, int);
+        // Unblocking a pending stop signal stops the caller;
+        // unblocking a pending default-ignore signal discards it.
+        let mut state = LinuxSignalState::new();
+        state.blocked = linux_signal_mask_bit(LINUX_SIGTSTP)
+            | linux_signal_mask_bit(LINUX_SIGCHLD);
+        assert_eq!(
+            linux_signal_generate(&mut state, LINUX_SIGTSTP),
+            LinuxSignalAction::Pending
+        );
+        assert_eq!(
+            linux_signal_generate(&mut state, LINUX_SIGCHLD),
+            LinuxSignalAction::Pending
+        );
+        let (_, action) = linux_sigprocmask_apply(
+            &mut state,
+            LINUX_SIG_UNBLOCK as i64,
+            Some(linux_signal_mask_bit(LINUX_SIGCHLD)),
+        )
+        .unwrap();
+        assert_eq!(action, LinuxSignalAction::Discard);
+        assert_eq!(state.pending, linux_signal_mask_bit(LINUX_SIGTSTP));
+        let (_, action) = linux_sigprocmask_apply(
+            &mut state,
+            LINUX_SIG_SETMASK as i64,
+            Some(0),
+        )
+        .unwrap();
+        assert_eq!(action, LinuxSignalAction::Stop);
+        assert!(state.stopped);
+    }
+
+    #[test]
+    fn generate_default_actions_blocked_ignored_and_unkillable() {
+        // Terminating and core defaults terminate at once.
+        for signal in [LINUX_SIGTERM, LINUX_SIGINT, LINUX_SIGSEGV] {
+            let mut state = LinuxSignalState::new();
+            assert_eq!(
+                linux_signal_generate(&mut state, signal),
+                LinuxSignalAction::Terminate(signal),
+                "{signal}"
+            );
+        }
+        // Default-ignore discards; blocked default-ignore queues.
+        let mut state = LinuxSignalState::new();
+        assert_eq!(
+            linux_signal_generate(&mut state, LINUX_SIGCHLD),
+            LinuxSignalAction::Discard
+        );
+        state.blocked = linux_signal_mask_bit(LINUX_SIGCHLD);
+        assert_eq!(
+            linux_signal_generate(&mut state, LINUX_SIGCHLD),
+            LinuxSignalAction::Pending
+        );
+        assert_eq!(state.pending, linux_signal_mask_bit(LINUX_SIGCHLD));
+        // Explicit SIG_IGN discards even when blocked.
+        linux_sigaction_apply(&mut state, LINUX_SIGTERM as i64, act(LINUX_SIG_IGN))
+            .unwrap();
+        state.blocked |= linux_signal_mask_bit(LINUX_SIGTERM);
+        assert_eq!(
+            linux_signal_generate(&mut state, LINUX_SIGTERM),
+            LinuxSignalAction::Discard
+        );
+        assert_eq!(state.pending & linux_signal_mask_bit(LINUX_SIGTERM), 0);
+        // SIGKILL terminates even blocked and stopped; SIGSTOP
+        // stops even though it can never be blocked or ignored.
+        let mut state = LinuxSignalState::new();
+        state.blocked = u64::MAX;
+        state.stopped = true;
+        assert_eq!(
+            linux_signal_generate(&mut state, LINUX_SIGKILL),
+            LinuxSignalAction::Terminate(LINUX_SIGKILL)
+        );
+        let mut state = LinuxSignalState::new();
+        assert_eq!(
+            linux_signal_generate(&mut state, LINUX_SIGSTOP),
+            LinuxSignalAction::Stop
+        );
+        assert!(state.stopped);
+        // A second stop signal while stopped is discarded, and
+        // a terminating signal while stopped queues until
+        // SIGCONT, which resumes even when blocked/ignored and
+        // then delivery terminates.
+        assert_eq!(
+            linux_signal_generate(&mut state, LINUX_SIGTSTP),
+            LinuxSignalAction::Discard
+        );
+        assert_eq!(
+            linux_signal_generate(&mut state, LINUX_SIGTERM),
+            LinuxSignalAction::Pending
+        );
+        assert_eq!(
+            linux_signal_deliver_pending(&mut state),
+            LinuxSignalAction::Discard
+        );
+        linux_sigaction_apply(&mut state, LINUX_SIGCONT as i64, act(LINUX_SIG_IGN))
+            .unwrap();
+        state.blocked |= linux_signal_mask_bit(LINUX_SIGCONT);
+        assert_eq!(
+            linux_signal_generate(&mut state, LINUX_SIGCONT),
+            LinuxSignalAction::Continue
+        );
+        assert!(!state.stopped);
+        assert_eq!(
+            linux_signal_deliver_pending(&mut state),
+            LinuxSignalAction::Terminate(LINUX_SIGTERM)
+        );
+        // SIGCONT to a running process is discarded, and it
+        // cancels a pending stop signal.
+        let mut state = LinuxSignalState::new();
+        state.blocked = linux_signal_mask_bit(LINUX_SIGTSTP);
+        assert_eq!(
+            linux_signal_generate(&mut state, LINUX_SIGTSTP),
+            LinuxSignalAction::Pending
+        );
+        assert_eq!(
+            linux_signal_generate(&mut state, LINUX_SIGCONT),
+            LinuxSignalAction::Discard
+        );
+        assert_eq!(state.pending, 0);
+    }
+
+    #[test]
+    fn kill_decision_targeting_and_errors() {
+        let mut records: [Option<LinuxChildRecord>; MAX_PROCESSES] =
+            [None; MAX_PROCESSES];
+        let record = |pid, state| {
+            Some(LinuxChildRecord {
+                pid,
+                parent_pid: 0,
+                state,
+                exit_status: None,
+            })
+        };
+        records[0] = record(10, ProcessState::Running);
+        records[1] = record(11, ProcessState::Blocked);
+        records[2] = record(12, ProcessState::Zombie);
+        records[3] = record(13, ProcessState::Terminated);
+        // Live targets, including the caller itself; signal 0
+        // is the existence check on the same decision.
+        assert_eq!(
+            linux_kill_decision(&records, 10, LINUX_SIGTERM as i64),
+            Ok(LinuxKillDecision::Target(10))
+        );
+        assert_eq!(
+            linux_kill_decision(&records, 11, 0),
+            Ok(LinuxKillDecision::Target(11))
+        );
+        // A zombie exists: kill succeeds, signal discarded.
+        assert_eq!(
+            linux_kill_decision(&records, 12, LINUX_SIGKILL as i64),
+            Ok(LinuxKillDecision::Zombie(12))
+        );
+        // Unknown and mid-teardown PIDs are ESRCH.
+        assert_eq!(linux_kill_decision(&records, 99, 0), Err(-3));
+        assert_eq!(
+            linux_kill_decision(&records, 13, LINUX_SIGTERM as i64),
+            Err(-3)
+        );
+        // Process-group and broadcast forms are EINVAL (no
+        // process groups), never a wrong-set signal.
+        for pid in [0i64, -1, -10] {
+            assert_eq!(
+                linux_kill_decision(&records, pid, LINUX_SIGTERM as i64),
+                Err(-22),
+                "{pid}"
+            );
+        }
+        // Invalid signals are EINVAL and are decided before
+        // the target, so even an unknown PID reports EINVAL.
+        for signal in [-1i64, 32, 64] {
+            assert_eq!(linux_kill_decision(&records, 10, signal), Err(-22));
+            assert_eq!(linux_kill_decision(&records, 99, signal), Err(-22));
+        }
+    }
+
+    #[test]
+    fn fork_and_exec_signal_inheritance_rules() {
+        let mut parent = LinuxSignalState::new();
+        parent.blocked = linux_signal_mask_bit(LINUX_SIGTERM);
+        parent.pending = linux_signal_mask_bit(LINUX_SIGTERM);
+        parent.stopped = true;
+        linux_sigaction_apply(&mut parent, LINUX_SIGPIPE as i64, act(LINUX_SIG_IGN))
+            .unwrap();
+        let mut no_cldwait = act(LINUX_SIG_DFL).unwrap();
+        no_cldwait.flags = LINUX_SA_NOCLDWAIT;
+        linux_sigaction_apply(&mut parent, LINUX_SIGCHLD as i64, Some(no_cldwait))
+            .unwrap();
+        // Fork: blocked mask and dispositions inherited,
+        // pending empty, child not stopped.
+        let child = parent.fork_child();
+        assert_eq!(child.blocked, parent.blocked);
+        assert_eq!(child.pending, 0);
+        assert!(!child.stopped);
+        assert_eq!(child.handler[LINUX_SIGPIPE as usize], LINUX_SIG_IGN);
+        assert!(child.sigchld_auto_reap());
+        // Execve: blocked and pending preserved, SIG_IGN stays
+        // ignored, SIG_DFL+SA_NOCLDWAIT resets to plain
+        // SIG_DFL (the caught-handler reset rule).
+        let mut image = parent;
+        image.exec_reset();
+        assert_eq!(image.blocked, parent.blocked);
+        assert_eq!(image.pending, parent.pending);
+        assert_eq!(image.handler[LINUX_SIGPIPE as usize], LINUX_SIG_IGN);
+        assert_eq!(image.handler[LINUX_SIGCHLD as usize], LINUX_SIG_DFL);
+        assert_eq!(image.flags[LINUX_SIGCHLD as usize], 0);
+        assert!(!image.sigchld_auto_reap());
+    }
+
+    #[test]
+    fn sigchld_sigpipe_sigint_generation_decisions() {
+        // SIGCHLD to a parent: discarded under SIG_DFL and
+        // SIG_IGN, queued while blocked (the exit path then
+        // wakes wait4 separately; generation alone never
+        // interrupts a parked parent).
+        let mut parent = LinuxSignalState::new();
+        assert_eq!(
+            linux_signal_generate(&mut parent, LINUX_SIGCHLD),
+            LinuxSignalAction::Discard
+        );
+        parent.blocked = linux_signal_mask_bit(LINUX_SIGCHLD);
+        assert_eq!(
+            linux_signal_generate(&mut parent, LINUX_SIGCHLD),
+            LinuxSignalAction::Pending
+        );
+        // SIGPIPE to a writer with no readers: default kills
+        // the writer, SIG_IGN leaves EPIPE only, blocked
+        // queues pending and leaves EPIPE.
+        let mut writer = LinuxSignalState::new();
+        assert_eq!(
+            linux_signal_generate(&mut writer, LINUX_SIGPIPE),
+            LinuxSignalAction::Terminate(LINUX_SIGPIPE)
+        );
+        linux_sigaction_apply(&mut writer, LINUX_SIGPIPE as i64, act(LINUX_SIG_IGN))
+            .unwrap();
+        assert_eq!(
+            linux_signal_generate(&mut writer, LINUX_SIGPIPE),
+            LinuxSignalAction::Discard
+        );
+        let mut writer = LinuxSignalState::new();
+        writer.blocked = linux_signal_mask_bit(LINUX_SIGPIPE);
+        assert_eq!(
+            linux_signal_generate(&mut writer, LINUX_SIGPIPE),
+            LinuxSignalAction::Pending
+        );
+        // SIGINT to the console reader follows the same table.
+        let mut reader = LinuxSignalState::new();
+        assert_eq!(
+            linux_signal_generate(&mut reader, LINUX_SIGINT),
+            LinuxSignalAction::Terminate(LINUX_SIGINT)
+        );
+        reader.blocked = linux_signal_mask_bit(LINUX_SIGINT);
+        assert_eq!(
+            linux_signal_generate(&mut reader, LINUX_SIGINT),
+            LinuxSignalAction::Pending
+        );
+    }
+
+    #[test]
+    fn signal_stop_park_wakes_only_on_own_sigcont() {
+        // The self-stop park is a valid single blocked reason
+        // and only SIGCONT for that exact process wakes it:
+        // SIGCONT elsewhere and counterpart events never do,
+        // so a stopped process cannot be released early, and
+        // no other wait reason is woken by SIGCONT (a parked
+        // pipe/wait4 process stays parked across SIGCONT).
+        assert!(linux_blocked_wait_valid(
+            ProcessState::Blocked,
+            false,
+            false,
+            LinuxWaitReason::SignalStop
+        ));
+        assert!(!linux_blocked_wait_valid(
+            ProcessState::Ready,
+            false,
+            false,
+            LinuxWaitReason::SignalStop
+        ));
+        assert!(linux_wait_wakes(
+            10,
+            LinuxWaitReason::SignalStop,
+            LinuxWakeEvent::SignalContinue { pid: 10 }
+        ));
+        for event in [
+            LinuxWakeEvent::SignalContinue { pid: 11 },
+            LinuxWakeEvent::ConsoleInput,
+            LinuxWakeEvent::PipeData { pipe_id: 1 },
+            LinuxWakeEvent::ChildZombie {
+                parent_pid: 10,
+                child_pid: 11,
+            },
+        ] {
+            assert!(
+                !linux_wait_wakes(10, LinuxWaitReason::SignalStop, event),
+                "{event:?}"
+            );
+        }
+        for reason in [
+            LinuxWaitReason::ChildWait { requested: -1 },
+            LinuxWaitReason::PipeRead { pipe_id: 1 },
+            LinuxWaitReason::ConsoleRead,
+            LinuxWaitReason::VforkWait { child_pid: 11 },
+        ] {
+            assert!(
+                !linux_wait_wakes(
+                    10,
+                    reason,
+                    LinuxWakeEvent::SignalContinue { pid: 10 }
+                ),
+                "{reason:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn deliver_pending_discards_ignorable_and_acts_lowest_first() {
+        // Pending SIGURG (default-ignore) and SIGTSTP both
+        // unblocked: the stop acts, SIGURG stays for the next
+        // scan, which discards it after SIGCONT.
+        let mut state = LinuxSignalState::new();
+        state.pending = linux_signal_mask_bit(LINUX_SIGURG)
+            | linux_signal_mask_bit(LINUX_SIGTSTP);
+        assert_eq!(
+            linux_signal_deliver_pending(&mut state),
+            LinuxSignalAction::Stop
+        );
+        assert_eq!(state.pending, linux_signal_mask_bit(LINUX_SIGURG));
+        assert_eq!(
+            linux_signal_generate(&mut state, LINUX_SIGCONT),
+            LinuxSignalAction::Continue
+        );
+        assert_eq!(
+            linux_signal_deliver_pending(&mut state),
+            LinuxSignalAction::Discard
+        );
+        assert_eq!(state.pending, 0);
+        // Still-blocked pending signals are skipped, not acted
+        // on, and a pending SIG_IGN signal is discarded.
+        let mut state = LinuxSignalState::new();
+        state.blocked = linux_signal_mask_bit(LINUX_SIGTERM);
+        state.pending = linux_signal_mask_bit(LINUX_SIGTERM)
+            | linux_signal_mask_bit(LINUX_SIGINT);
+        linux_sigaction_apply(&mut state, LINUX_SIGINT as i64, act(LINUX_SIG_IGN))
+            .unwrap();
+        // The SIG_IGN install already discarded pending SIGINT
+        // and left blocked SIGTERM queued.
+        assert_eq!(state.pending, linux_signal_mask_bit(LINUX_SIGTERM));
+        assert_eq!(
+            linux_signal_deliver_pending(&mut state),
+            LinuxSignalAction::Discard
+        );
+        assert_eq!(state.pending, linux_signal_mask_bit(LINUX_SIGTERM));
+    }
+
+    #[test]
+    fn wait4_reaps_signal_death_status() {
+        // A child killed by SIGTERM is retained with the
+        // signal wait status and wait4 reaps exactly that:
+        // WIFSIGNALED with WTERMSIG 15, not an exit code.
+        let mut records: [Option<LinuxChildRecord>; MAX_PROCESSES] =
+            [None; MAX_PROCESSES];
+        records[0] = Some(LinuxChildRecord {
+            pid: 10,
+            parent_pid: 0,
+            state: ProcessState::Running,
+            exit_status: None,
+        });
+        records[1] = Some(LinuxChildRecord {
+            pid: 11,
+            parent_pid: 10,
+            state: ProcessState::Zombie,
+            exit_status: Some(aera_linux_abi::encode_wait_signal_status(
+                LINUX_SIGTERM,
+            )),
+        });
+        assert_eq!(
+            linux_wait4_decision(&records, 10, -1, false, true, true),
+            Ok(LinuxWaitDecision::Reap {
+                slot: 1,
+                pid: 11,
+                status: LINUX_SIGTERM as i32,
+            })
+        );
+        assert!(aera_linux_abi::wait_signaled(LINUX_SIGTERM as i32));
+        assert_eq!(
+            aera_linux_abi::wait_term_signal(LINUX_SIGTERM as i32),
+            LINUX_SIGTERM
+        );
+    }
+}
+
+#[cfg(test)]
+mod d73_signal_handler_tests {
+    use super::{
+        linux_signal_commit_delivery, linux_signal_deliver_pending,
+        linux_signal_generate, linux_signal_generate_from,
+        linux_signal_interrupted_outcome, linux_signal_next_caught,
+        linux_signal_peek_delivery, linux_sigaction_apply,
+        linux_sigprocmask_apply, LinuxSignalAction, LinuxSignalState,
+    };
+    use aera_linux_abi::{
+        linux_signal_mask_bit, LinuxSigaction, LINUX_SA_NODEFER,
+        LINUX_SA_ONSTACK, LINUX_SA_RESETHAND, LINUX_SA_RESTART,
+        LINUX_SA_RESTORER, LINUX_SA_SIGINFO, LINUX_SIG_DFL,
+        LINUX_SIG_IGN, LINUX_SIG_UNBLOCK, LINUX_SIGCHLD,
+        LINUX_SIGCONT, LINUX_SIGINT, LINUX_SIGKILL, LINUX_SIGPIPE,
+        LINUX_SIGSTOP, LINUX_SIGTERM, LINUX_SIGTSTP, LINUX_SIGUSR1,
+        LINUX_SIGUSR2,
+    };
+
+    fn handler_act(flags: u64, mask: u64) -> Option<LinuxSigaction> {
+        Some(LinuxSigaction {
+            handler: 0x401000,
+            flags: flags | LINUX_SA_RESTORER,
+            restorer: 0x402000,
+            mask,
+        })
+    }
+
+    #[test]
+    fn sigaction_accepts_handler_with_restorer_rejects_without() {
+        let mut state = LinuxSignalState::new();
+        let (old, action) = linux_sigaction_apply(
+            &mut state,
+            LINUX_SIGTERM as i64,
+            handler_act(LINUX_SA_RESTART | LINUX_SA_SIGINFO, 0),
+        )
+        .unwrap();
+        assert_eq!(old, LinuxSigaction::default());
+        assert_eq!(action, LinuxSignalAction::Discard);
+        let (old, _) =
+            linux_sigaction_apply(&mut state, LINUX_SIGTERM as i64, None).unwrap();
+        assert_eq!(old.handler, 0x401000);
+        assert_eq!(old.restorer, 0x402000);
+        assert_eq!(
+            old.flags,
+            LINUX_SA_RESTART | LINUX_SA_SIGINFO | LINUX_SA_RESTORER
+        );
+        // No restorer flag, null/kernel restorer, kernel
+        // handler, SA_ONSTACK, and unknown bits are all
+        // EINVAL and store nothing.
+        for bad in [
+            LinuxSigaction {
+                handler: 0x401000,
+                flags: 0,
+                restorer: 0x402000,
+                mask: 0,
+            },
+            LinuxSigaction {
+                handler: 0x401000,
+                flags: LINUX_SA_RESTORER,
+                restorer: 0,
+                mask: 0,
+            },
+            LinuxSigaction {
+                handler: 0x401000,
+                flags: LINUX_SA_RESTORER | LINUX_SA_ONSTACK,
+                restorer: 0x402000,
+                mask: 0,
+            },
+            LinuxSigaction {
+                handler: LINUX_SIG_IGN,
+                flags: 0x8,
+                restorer: 0,
+                mask: 0,
+            },
+        ] {
+            assert_eq!(
+                linux_sigaction_apply(&mut state, LINUX_SIGTERM as i64, Some(bad)),
+                Err(-22),
+                "{bad:?}"
+            );
+        }
+        let (old, _) =
+            linux_sigaction_apply(&mut state, LINUX_SIGTERM as i64, None).unwrap();
+        assert_eq!(old.handler, 0x401000);
+        // SIGKILL/SIGSTOP still cannot be caught.
+        for signal in [LINUX_SIGKILL, LINUX_SIGSTOP] {
+            assert_eq!(
+                linux_sigaction_apply(&mut state, signal as i64, handler_act(0, 0)),
+                Err(-22)
+            );
+        }
+    }
+
+    #[test]
+    fn generate_caught_for_every_default_class() {
+        // Terminate, stop, and default-ignore defaults are all
+        // caught when a handler is installed; nothing stops
+        // or terminates.
+        for signal in [LINUX_SIGTERM, LINUX_SIGTSTP, LINUX_SIGCHLD, LINUX_SIGPIPE] {
+            let mut state = LinuxSignalState::new();
+            linux_sigaction_apply(&mut state, signal as i64, handler_act(0, 0))
+                .unwrap();
+            assert_eq!(
+                linux_signal_generate_from(&mut state, signal, 77),
+                LinuxSignalAction::Caught(signal),
+                "{signal}"
+            );
+            assert!(!state.stopped);
+            assert_eq!(state.pending, linux_signal_mask_bit(signal));
+            assert_eq!(state.sender[signal as usize], 77);
+            // Coalescing keeps the first sender.
+            assert_eq!(
+                linux_signal_generate_from(&mut state, signal, 78),
+                LinuxSignalAction::Caught(signal)
+            );
+            assert_eq!(state.sender[signal as usize], 77);
+        }
+        // Blocked or stopped caught signals queue as Pending.
+        let mut state = LinuxSignalState::new();
+        linux_sigaction_apply(&mut state, LINUX_SIGTERM as i64, handler_act(0, 0))
+            .unwrap();
+        state.blocked = linux_signal_mask_bit(LINUX_SIGTERM);
+        assert_eq!(
+            linux_signal_generate(&mut state, LINUX_SIGTERM),
+            LinuxSignalAction::Pending
+        );
+        state.blocked = 0;
+        state.stopped = true;
+        assert_eq!(
+            linux_signal_generate(&mut state, LINUX_SIGTERM),
+            LinuxSignalAction::Pending
+        );
+        assert_eq!(linux_signal_next_caught(&state), None);
+        // SIGKILL terminates even with a handler-shaped state
+        // (it can never be installed, and generation ignores
+        // dispositions for it).
+        let mut state = LinuxSignalState::new();
+        assert_eq!(
+            linux_signal_generate(&mut state, LINUX_SIGKILL),
+            LinuxSignalAction::Terminate(LINUX_SIGKILL)
+        );
+        // Caught SIGCONT: delivered when running, resumes and
+        // then delivers when stopped, queues when blocked
+        // (but still resumes a stopped process).
+        let mut state = LinuxSignalState::new();
+        linux_sigaction_apply(&mut state, LINUX_SIGCONT as i64, handler_act(0, 0))
+            .unwrap();
+        assert_eq!(
+            linux_signal_generate(&mut state, LINUX_SIGCONT),
+            LinuxSignalAction::Caught(LINUX_SIGCONT)
+        );
+        let mut state = LinuxSignalState::new();
+        linux_sigaction_apply(&mut state, LINUX_SIGCONT as i64, handler_act(0, 0))
+            .unwrap();
+        state.stopped = true;
+        assert_eq!(
+            linux_signal_generate(&mut state, LINUX_SIGCONT),
+            LinuxSignalAction::Continue
+        );
+        assert!(!state.stopped);
+        assert_eq!(
+            linux_signal_deliver_pending(&mut state),
+            LinuxSignalAction::Caught(LINUX_SIGCONT)
+        );
+        let mut state = LinuxSignalState::new();
+        linux_sigaction_apply(&mut state, LINUX_SIGCONT as i64, handler_act(0, 0))
+            .unwrap();
+        state.blocked = linux_signal_mask_bit(LINUX_SIGCONT);
+        state.stopped = true;
+        assert_eq!(
+            linux_signal_generate(&mut state, LINUX_SIGCONT),
+            LinuxSignalAction::Continue
+        );
+        assert!(!state.stopped);
+        assert_eq!(
+            linux_signal_deliver_pending(&mut state),
+            LinuxSignalAction::Discard
+        );
+    }
+
+    #[test]
+    fn delivery_selection_lowest_first_mask_and_resethand() {
+        let mut state = LinuxSignalState::new();
+        // SIGUSR2 installed first, SIGUSR1 second; both
+        // pending: the lowest number is delivered first.
+        linux_sigaction_apply(
+            &mut state,
+            LINUX_SIGUSR2 as i64,
+            handler_act(0, linux_signal_mask_bit(LINUX_SIGINT)),
+        )
+        .unwrap();
+        linux_sigaction_apply(&mut state, LINUX_SIGUSR1 as i64, handler_act(0, 0))
+            .unwrap();
+        linux_signal_generate_from(&mut state, LINUX_SIGUSR2, 5);
+        linux_signal_generate_from(&mut state, LINUX_SIGUSR1, 6);
+        assert_eq!(linux_signal_next_caught(&state), Some(LINUX_SIGUSR1));
+        let delivery = linux_signal_peek_delivery(&state).unwrap();
+        assert_eq!(delivery.signal, LINUX_SIGUSR1);
+        assert_eq!(delivery.sender, 6);
+        assert_eq!(delivery.saved_blocked, 0);
+        // The signal itself is blocked during its handler.
+        assert_eq!(
+            delivery.handler_blocked,
+            linux_signal_mask_bit(LINUX_SIGUSR1)
+        );
+        // Peek does not mutate; commit clears pending/sender
+        // and installs the handler mask.
+        assert_eq!(state.pending & linux_signal_mask_bit(LINUX_SIGUSR1), linux_signal_mask_bit(LINUX_SIGUSR1));
+        linux_signal_commit_delivery(&mut state, &delivery);
+        assert_eq!(state.pending, linux_signal_mask_bit(LINUX_SIGUSR2));
+        assert_eq!(state.sender[LINUX_SIGUSR1 as usize], 0);
+        assert_eq!(state.blocked, linux_signal_mask_bit(LINUX_SIGUSR1));
+        // Next delivery: sa_mask joins the blocked mask.
+        let delivery = linux_signal_peek_delivery(&state).unwrap();
+        assert_eq!(delivery.signal, LINUX_SIGUSR2);
+        assert_eq!(
+            delivery.handler_blocked,
+            linux_signal_mask_bit(LINUX_SIGUSR1)
+                | linux_signal_mask_bit(LINUX_SIGUSR2)
+                | linux_signal_mask_bit(LINUX_SIGINT)
+        );
+        // SA_NODEFER leaves the signal itself unblocked.
+        let mut state = LinuxSignalState::new();
+        linux_sigaction_apply(
+            &mut state,
+            LINUX_SIGTERM as i64,
+            handler_act(LINUX_SA_NODEFER, 0),
+        )
+        .unwrap();
+        linux_signal_generate(&mut state, LINUX_SIGTERM);
+        let delivery = linux_signal_peek_delivery(&state).unwrap();
+        assert_eq!(delivery.handler_blocked, 0);
+        // SA_RESETHAND resets the disposition at commit, so a
+        // second instance takes the default action.
+        let mut state = LinuxSignalState::new();
+        linux_sigaction_apply(
+            &mut state,
+            LINUX_SIGTERM as i64,
+            handler_act(LINUX_SA_RESETHAND, 0),
+        )
+        .unwrap();
+        linux_signal_generate(&mut state, LINUX_SIGTERM);
+        let delivery = linux_signal_peek_delivery(&state).unwrap();
+        linux_signal_commit_delivery(&mut state, &delivery);
+        assert_eq!(state.handler[LINUX_SIGTERM as usize], LINUX_SIG_DFL);
+        assert_eq!(state.flags[LINUX_SIGTERM as usize], 0);
+        state.blocked = 0;
+        assert_eq!(
+            linux_signal_generate(&mut state, LINUX_SIGTERM),
+            LinuxSignalAction::Terminate(LINUX_SIGTERM)
+        );
+        // Blocked pending caught signals are not selected.
+        let mut state = LinuxSignalState::new();
+        linux_sigaction_apply(&mut state, LINUX_SIGTERM as i64, handler_act(0, 0))
+            .unwrap();
+        state.blocked = linux_signal_mask_bit(LINUX_SIGTERM);
+        linux_signal_generate(&mut state, LINUX_SIGTERM);
+        assert_eq!(linux_signal_next_caught(&state), None);
+        assert_eq!(linux_signal_peek_delivery(&state), None);
+        // Unblocking reports Caught with the bit left set for
+        // the delivery point to commit.
+        let (_, action) = linux_sigprocmask_apply(
+            &mut state,
+            LINUX_SIG_UNBLOCK as i64,
+            Some(linux_signal_mask_bit(LINUX_SIGTERM)),
+        )
+        .unwrap();
+        assert_eq!(action, LinuxSignalAction::Caught(LINUX_SIGTERM));
+        assert_eq!(state.pending, linux_signal_mask_bit(LINUX_SIGTERM));
+        // Installing a handler for a pending unblocked signal
+        // likewise reports Caught.
+        let mut state = LinuxSignalState::new();
+        state.pending = linux_signal_mask_bit(LINUX_SIGTERM);
+        let (_, action) = linux_sigaction_apply(
+            &mut state,
+            LINUX_SIGTERM as i64,
+            handler_act(0, 0),
+        )
+        .unwrap();
+        assert_eq!(action, LinuxSignalAction::Caught(LINUX_SIGTERM));
+    }
+
+    #[test]
+    fn interrupted_syscall_eintr_vs_sa_restart() {
+        // Without SA_RESTART: resume after the instruction
+        // with -EINTR. With it: retry the instruction with
+        // its original number.
+        assert_eq!(
+            linux_signal_interrupted_outcome(0, 0x401000, 61),
+            (0x401002, (-4i64) as u64)
+        );
+        assert_eq!(
+            linux_signal_interrupted_outcome(LINUX_SA_RESTART, 0x401000, 61),
+            (0x401000, 61)
+        );
+        assert_eq!(
+            linux_signal_interrupted_outcome(
+                LINUX_SA_RESTART | LINUX_SA_SIGINFO,
+                0x401000,
+                0
+            ),
+            (0x401000, 0)
+        );
+    }
+
+    #[test]
+    fn fork_inherits_handlers_exec_resets_them() {
+        let mut parent = LinuxSignalState::new();
+        linux_sigaction_apply(
+            &mut parent,
+            LINUX_SIGTERM as i64,
+            handler_act(LINUX_SA_RESTART, linux_signal_mask_bit(LINUX_SIGINT)),
+        )
+        .unwrap();
+        linux_sigaction_apply(
+            &mut parent,
+            LINUX_SIGPIPE as i64,
+            Some(LinuxSigaction {
+                handler: LINUX_SIG_IGN,
+                flags: 0,
+                restorer: 0,
+                mask: 0,
+            }),
+        )
+        .unwrap();
+        parent.blocked = linux_signal_mask_bit(LINUX_SIGUSR1);
+        parent.pending = linux_signal_mask_bit(LINUX_SIGUSR1);
+        parent.sender[LINUX_SIGUSR1 as usize] = 9;
+        // Fork/clone: handler disposition, flags, restorer,
+        // sa_mask, and blocked mask inherited; pending and
+        // sender cleared.
+        let child = parent.fork_child();
+        assert_eq!(child.handler[LINUX_SIGTERM as usize], 0x401000);
+        assert_eq!(child.restorer[LINUX_SIGTERM as usize], 0x402000);
+        assert_eq!(
+            child.mask[LINUX_SIGTERM as usize],
+            linux_signal_mask_bit(LINUX_SIGINT)
+        );
+        assert_eq!(child.blocked, parent.blocked);
+        assert_eq!(child.pending, 0);
+        assert_eq!(child.sender[LINUX_SIGUSR1 as usize], 0);
+        // Execve: caught handler resets to SIG_DFL with
+        // flags/restorer/mask cleared, SIG_IGN stays, blocked
+        // and pending preserved.
+        let mut image = parent;
+        image.exec_reset();
+        assert_eq!(image.handler[LINUX_SIGTERM as usize], LINUX_SIG_DFL);
+        assert_eq!(image.flags[LINUX_SIGTERM as usize], 0);
+        assert_eq!(image.restorer[LINUX_SIGTERM as usize], 0);
+        assert_eq!(image.mask[LINUX_SIGTERM as usize], 0);
+        assert_eq!(image.handler[LINUX_SIGPIPE as usize], LINUX_SIG_IGN);
+        assert_eq!(image.blocked, parent.blocked);
+        assert_eq!(image.pending, parent.pending);
     }
 }

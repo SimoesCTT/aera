@@ -769,8 +769,43 @@ parent reaps them, `WNOHANG`/`ECHILD`/`EFAULT`-retains-zombie,
 orphans freed immediately, blocking wait `EAGAIN` until
 syscall-frame parking — host-tested at 185/185 workspace tests
 with no QEMU run claimed; see `doc/LINUX-L3-D69-WAIT4-ZOMBIE.md`.
-Syscall-frame parking remains next (D70); clone/vfork stay
-`ENOSYS`.
+D70 (2026-12-26) adds syscall-frame parking/wait queues — a
+blocking `wait4`, pipe read/write, or console read parks in the
+scheduler and retries the syscall on the counterpart event,
+retiring the `EAGAIN` deviation — host-tested at 192/192
+workspace tests with no QEMU run claimed; see
+`doc/LINUX-L3-D70-SYSCALL-PARKING.md`.
+D71 (2026-12-27) adds clone (fork-equivalent first slice:
+optional child stack, `CLONE_SETTLS`, parent/child settid,
+child cleartid at teardown, recorded exit signal;
+sharing/thread/namespace flags `EINVAL`) and vfork (deep-copy
+child, parent parked until the child execve's or exits,
+resuming with the child PID, never retrying) — host-tested
+at 200/200 workspace tests with no QEMU run claimed; see
+`doc/LINUX-L3-D71-CLONE-VFORK.md`. D72 (2026-12-28) adds
+the signals first slice — per-process pending/blocked
+masks, dispositions, and stopped flag, `rt_sigaction`/
+`rt_sigprocmask` for `SIG_DFL`/`SIG_IGN` only (handler
+addresses `EINVAL`, never stored: no handler delivery yet),
+`kill`, the Linux default-action table with stop/`SIGCONT`
+resume, `SIGCHLD`/`SIGPIPE`/Ctrl-C `SIGINT` generation, and
+signal-death wait statuses — host-tested at 211/211
+workspace tests with no QEMU run claimed; see
+`doc/LINUX-L3-D72-SIGNALS.md`. D73 (2026-12-29) adds
+signal handler delivery — handler dispositions with
+`SA_RESTORER`, Linux-layout `rt_sigframe` delivery on the
+syscall-return and dispatch paths, validated
+`rt_sigreturn`, and `EINTR`/`SA_RESTART` for interrupted
+blocking calls — host-tested at 219/219 workspace tests
+with no QEMU run claimed; see
+`doc/LINUX-L3-D73-SIGNAL-HANDLERS.md`. D74 (2026-12-30)
+adds execve argv/envp stack packing — bounded copy-out
+from the old image (`EFAULT`/`E2BIG` leave it intact,
+NULL/empty argv becomes one empty `argv[0]`), Linux
+initial-stack layout with known-values-only auxv, entry
+`rsp` 16-byte aligned — host-tested at 226/226 workspace
+tests with no QEMU run claimed; see
+`doc/LINUX-L3-D74-EXECVE-ARGV-ENVP.md`. A shell next.
 
 
 ## Unified project package

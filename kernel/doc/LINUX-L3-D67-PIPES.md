@@ -46,6 +46,9 @@ lets a shell hand pipe ends to children, landed as D68 (see
   is `EPIPE`; there are no signals yet, so no `SIGPIPE` is
   delivered and the writer is not killed — it sees the error
   return only, as with `SIGPIPE` ignored on Linux.
+  **Superseded by D72:** the write now generates `SIGPIPE`
+  (default disposition terminates the writer; `SIG_IGN` or
+  blocked returns `EPIPE`); see `LINUX-L3-D72-SIGNALS.md`.
 - Writes of at most `PIPE_BUF` (4096) bytes are atomic: they land
   whole or not at all. Larger writes are partial when space runs
   out, returning the byte count that landed. The syscall layer
@@ -73,6 +76,10 @@ lets a shell hand pipe ends to children, landed as D68 (see
   descriptor will fail instead of waiting. Parking Linux syscall
   frames on a wait queue — part of the fork/clone gate — is the
   proper fix and will restore true blocking semantics.
+  **Superseded by D70 (2026-12-26):** blocking pipe reads/writes
+  now park in the scheduler and retry on data/space/last-end
+  close; only `O_NONBLOCK` is `EAGAIN`. See
+  `LINUX-L3-D70-SYSCALL-PARKING.md`.
 - `fstat` (and `newfstatat` with `AT_EMPTY_PATH`) reports a pipe
   end as `S_IFIFO | 0600`, both ends sharing one inode (the pipe
   id), size 0, block size `PIPE_BUF`. `lseek` on a pipe end is
@@ -83,11 +90,13 @@ lets a shell hand pipe ends to children, landed as D68 (see
 
 ## Limits (unchanged boundaries)
 
-- No true blocking pipe I/O yet (see above): empty reads and
-  full/atomic-blocked writes return `EAGAIN` even without
-  `O_NONBLOCK`. No `poll`/`select`/`epoll` readiness, no packet
+- Superseded by D70: true blocking pipe I/O now parks (see
+  above); empty reads and full/atomic-blocked writes block
+  unless `O_NONBLOCK` is set. No `poll`/`select`/`epoll` readiness, no packet
   mode (`O_DIRECT`), no `F_GETPIPE_SZ`/`F_SETPIPE_SZ`, no named
-  FIFOs (`mkfifo`), and no signals, so no `SIGPIPE`.
+  FIFOs (`mkfifo`), and ~~no signals, so no `SIGPIPE`~~ —
+  superseded by D72 (`LINUX-L3-D72-SIGNALS.md`), which
+  generates `SIGPIPE` on a readerless write.
 - Superseded by D68: `fork` now hands pipe ends to a child with
   shared open descriptions, so a shell pipeline can span
   processes. `clone`/`vfork` remain `ENOSYS`. At most 16 pipes
@@ -135,7 +144,9 @@ verify, in one boot, with serial markers:
       and a duplicate of the write end keeps EOF away until it
       too is closed.
 - [ ] Closing every read end makes `write` return `EPIPE`
-      without killing the writer.
+      without killing the writer. (Since D72 the default
+      disposition kills the writer with `SIGPIPE`; `EPIPE`
+      alone is the `SIG_IGN`/blocked outcome.)
 - [ ] An empty read and a full-pipe `PIPE_BUF` write return
       `EAGAIN` (with and without `O_NONBLOCK`, per the D67
       deviation), and a retry after the counterpart runs

@@ -48,6 +48,11 @@ and fork/clone are the next slices.
   the read completes or EOF. With `O_NONBLOCK` (settable via
   `fcntl` `F_SETFL`, shared across duplicates as before) a read
   with no completed line returns `EAGAIN` immediately.
+  **Superseded by D70 (2026-12-26):** a blocking console read
+  now parks in the scheduler (`ConsoleRead` wait reason) and
+  retries when keyboard input is queued, so other processes run
+  while input is awaited. See
+  `LINUX-L3-D70-SYSCALL-PARKING.md`.
 
 ## Limits (unchanged boundaries)
 
@@ -61,9 +66,8 @@ and fork/clone are the next slices.
   drain the same keyboard event queue: whichever consumer drains
   first wins an event. Arbitrating between a GUI broker and a
   shell on stdin is a later gate.
-- A blocking read monopolises the BSP (see above) until a line
-  completes or EOF; scheduler parking for Linux syscall frames
-  is the proper fix and a later gate. Input is PS/2 keyboard
+- Superseded by D70: a blocking read parks in the scheduler
+  instead of monopolising the BSP (see above). Input is PS/2 keyboard
   only — no serial-console input, no USB HID — and echo is
   serial only, not the framebuffer.
 - Descriptors and the cwd remain path-based, directory-entry

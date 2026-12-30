@@ -966,6 +966,231 @@ impl AddressSpace {
         Ok(())
     }
 
+    /// Frame backing one user page, requiring the leaf to be a
+    /// present, user, writable mapping of a privately owned frame
+    /// (D71 tid-pointer writes). Intermediate tables must already
+    /// be present user tables naming owned frames, exactly as
+    /// `user_pte_pointer` requires, so a PROT_NONE leaf (clear
+    /// U/S), a read-only leaf, and an unmapped page all fail.
+    fn user_writable_page_frame(&self, page: u64) -> Result<u64, &'static str> {
+        let pte = self.user_pte_pointer(page)?;
+        let entry = unsafe { core::ptr::read_volatile(pte) };
+        if entry & (PRESENT | USER | WRITABLE) != (PRESENT | USER | WRITABLE) {
+            return Err("User page is not a writable user mapping");
+        }
+        let frame = entry & ADDRESS_MASK;
+        if !self.owns_frame(frame) {
+            return Err("User page frame is not owned by address space");
+        }
+        Ok(frame)
+    }
+
+    /// Whether `[address, address + length)` lies wholly in
+    /// writable, privately owned user pages of this space (D71).
+    /// Used to validate a `CLONE_CHILD_SETTID` pointer against
+    /// the parent before the deep copy, so a bad pointer is
+    /// EFAULT with no child created; the child's copy carries
+    /// identical leaf flags, so the same range is writable there.
+    pub(crate) fn user_range_writable(&self, address: u64, length: usize) -> bool {
+        if length == 0 {
+            return false;
+        }
+        let Some(end) = address
+            .checked_add(length as u64)
+            .and_then(|end| end.checked_sub(1))
+        else {
+            return false;
+        };
+        if end >= USER_LIMIT {
+            return false;
+        }
+        let _guard = match ADDRESS_SPACE_LOCK.lock_irqsave() {
+            Ok(guard) => guard,
+            Err(_) => return false,
+        };
+        let mut page = address & !(PAGE_SIZE - 1);
+        let last_page = end & !(PAGE_SIZE - 1);
+        loop {
+            if self.user_writable_page_frame(page).is_err() {
+                return false;
+            }
+            if page == last_page {
+                return true;
+            }
+            page += PAGE_SIZE;
+        }
+    }
+
+    /// Write one 32-bit value into writable, privately owned user
+    /// pages of this space through the HHDM (D71
+    /// `CLONE_CHILD_SETTID` into the unpublished child copy and
+    /// `CLONE_CHILD_CLEARTID` clearing at teardown, before the
+    /// space is destroyed). The value may be unaligned and may
+    /// cross a page boundary: every spanned page is validated
+    /// before any byte is written, so a failure writes nothing.
+    /// The caller need not have this space active; the frames are
+    /// reached through the shared kernel-half HHDM, as in the
+    /// fork copy. No TLB invalidation is needed for a data write.
+    pub(crate) fn write_user_i32(
+        &self,
+        address: u64,
+        value: i32,
+    ) -> Result<(), &'static str> {
+        let end = address
+            .checked_add(4)
+            .ok_or("User i32 target overflows the address space")?;
+        if end > USER_LIMIT {
+            return Err("User i32 target is outside the user range");
+        }
+        let _guard = ADDRESS_SPACE_LOCK.lock_irqsave()?;
+        // Validate every spanned page (at most two) before writing
+        // any byte, so a bad second page cannot leave a torn value.
+        let first_page = address & !(PAGE_SIZE - 1);
+        let last_page = (end - 1) & !(PAGE_SIZE - 1);
+        let first_frame = self.user_writable_page_frame(first_page)?;
+        let last_frame = if last_page == first_page {
+            first_frame
+        } else {
+            self.user_writable_page_frame(last_page)?
+        };
+        let bytes = value.to_le_bytes();
+        for (index, byte) in bytes.iter().enumerate() {
+            let target = address + index as u64;
+            let frame = if target & !(PAGE_SIZE - 1) == first_page {
+                first_frame
+            } else {
+                last_frame
+            };
+            let alias = hhdm::phys_to_virt(frame)
+                .ok_or("User i32 target lacks HHDM mapping")?;
+            let offset = (target & (PAGE_SIZE - 1)) as usize;
+            unsafe {
+                core::ptr::write_volatile(alias.add(offset), *byte);
+            }
+        }
+        Ok(())
+    }
+
+    /// Frame backing one user page, requiring a present, user,
+    /// privately owned leaf and, when `writable`, a writable
+    /// one (D73 signal-frame copies). The read form of
+    /// `user_writable_page_frame`, for `rt_sigreturn` reading
+    /// a frame the handler may have made read-only after
+    /// delivery — Linux reads it regardless of writability.
+    fn user_page_frame(&self, page: u64, writable: bool) -> Result<u64, &'static str> {
+        let pte = self.user_pte_pointer(page)?;
+        let entry = unsafe { core::ptr::read_volatile(pte) };
+        let required = if writable {
+            PRESENT | USER | WRITABLE
+        } else {
+            PRESENT | USER
+        };
+        if entry & required != required {
+            return Err("User page is not a suitable user mapping");
+        }
+        let frame = entry & ADDRESS_MASK;
+        if !self.owns_frame(frame) {
+            return Err("User page frame is not owned by address space");
+        }
+        Ok(frame)
+    }
+
+    /// Copy `bytes` into writable, privately owned user pages
+    /// of this space through the HHDM (D73 `rt_sigframe`
+    /// construction). The caller need not have this space
+    /// active: a signal delivered to a Ready or parked
+    /// process builds its frame in that process's space from
+    /// the sender's syscall, exactly as the D71 tid writes
+    /// reach an inactive space. Every spanned page is
+    /// validated before any byte is written, so a failure
+    /// writes nothing and the caller can fail the delivery
+    /// cleanly instead of leaving a torn frame. Bounded to
+    /// two pages: the only caller copies one 560-byte frame.
+    pub(crate) fn write_user_bytes(
+        &self,
+        address: u64,
+        bytes: &[u8],
+    ) -> Result<(), &'static str> {
+        if bytes.is_empty() || bytes.len() > 2 * PAGE_SIZE as usize {
+            return Err("User byte copy length is outside supported bounds");
+        }
+        let end = address
+            .checked_add(bytes.len() as u64)
+            .ok_or("User byte copy target overflows the address space")?;
+        if end > USER_LIMIT {
+            return Err("User byte copy target is outside the user range");
+        }
+        let _guard = ADDRESS_SPACE_LOCK.lock_irqsave()?;
+        let first_page = address & !(PAGE_SIZE - 1);
+        let last_page = (end - 1) & !(PAGE_SIZE - 1);
+        let mut frames = [0u64; 2];
+        frames[0] = self.user_page_frame(first_page, true)?;
+        frames[1] = if last_page == first_page {
+            frames[0]
+        } else {
+            self.user_page_frame(last_page, true)?
+        };
+        for (index, byte) in bytes.iter().enumerate() {
+            let target = address + index as u64;
+            let frame = if target & !(PAGE_SIZE - 1) == first_page {
+                frames[0]
+            } else {
+                frames[1]
+            };
+            let alias = hhdm::phys_to_virt(frame)
+                .ok_or("User byte copy target lacks HHDM mapping")?;
+            let offset = (target & (PAGE_SIZE - 1)) as usize;
+            unsafe {
+                core::ptr::write_volatile(alias.add(offset), *byte);
+            }
+        }
+        Ok(())
+    }
+
+    /// Copy user bytes out of present, privately owned user
+    /// pages of this space through the HHDM (D73
+    /// `rt_sigreturn` frame read). Every spanned page is
+    /// validated before any byte is read, so a failure reads
+    /// nothing. Bounded like `write_user_bytes`.
+    pub(crate) fn read_user_bytes(
+        &self,
+        address: u64,
+        out: &mut [u8],
+    ) -> Result<(), &'static str> {
+        if out.is_empty() || out.len() > 2 * PAGE_SIZE as usize {
+            return Err("User byte copy length is outside supported bounds");
+        }
+        let end = address
+            .checked_add(out.len() as u64)
+            .ok_or("User byte copy source overflows the address space")?;
+        if end > USER_LIMIT {
+            return Err("User byte copy source is outside the user range");
+        }
+        let _guard = ADDRESS_SPACE_LOCK.lock_irqsave()?;
+        let first_page = address & !(PAGE_SIZE - 1);
+        let last_page = (end - 1) & !(PAGE_SIZE - 1);
+        let mut frames = [0u64; 2];
+        frames[0] = self.user_page_frame(first_page, false)?;
+        frames[1] = if last_page == first_page {
+            frames[0]
+        } else {
+            self.user_page_frame(last_page, false)?
+        };
+        for (index, byte) in out.iter_mut().enumerate() {
+            let target = address + index as u64;
+            let frame = if target & !(PAGE_SIZE - 1) == first_page {
+                frames[0]
+            } else {
+                frames[1]
+            };
+            let alias = hhdm::phys_to_virt(frame)
+                .ok_or("User byte copy source lacks HHDM mapping")?;
+            let offset = (target & (PAGE_SIZE - 1)) as usize;
+            *byte = unsafe { core::ptr::read_volatile(alias.add(offset)) };
+        }
+        Ok(())
+    }
+
     /// Read one naturally aligned 64-bit value from a present, privately
     /// owned user mapping while the address space is inactive. This is used
     /// by the ELF loader to validate post-relocation lifecycle array entries.

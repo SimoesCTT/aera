@@ -85,8 +85,13 @@ neither frames nor capabilities nor a process slot.
 
 ## Limits (unchanged boundaries)
 
-- No `clone`/`vfork` (still `ENOSYS`), no threads or TID
-  semantics, and no `set_tid_address` interaction.
+- ~~No `clone`/`vfork` (still `ENOSYS`), no threads or TID
+  semantics, and no `set_tid_address` interaction.~~ —
+  superseded by D71 (`LINUX-L3-D71-CLONE-VFORK.md`):
+  fork-equivalent `clone` (child stack, `CLONE_SETTLS`,
+  parent/child settid, child cleartid) and `vfork` (parent
+  parked until child exec/exit) landed; threads, a shared VM,
+  and the `set_tid_address` syscall remain later gates.
   ~~No `wait4`/`waitid` and no zombie retention: a child exit
   frees its slot through the existing teardown and the exit
   status is lost until D69~~ — superseded by D69
@@ -173,4 +178,5 @@ verify, in one boot, with serial markers:
       `EAGAIN` with the parent unaffected, and a child exit frees
       a slot so a later fork succeeds again.
 - [ ] `clone` and `vfork` still return `ENOSYS`. (`wait4` was
-      implemented by D69; see its checklist.)
+      implemented by D69 and `clone`/`vfork` by D71; see their
+      checklists.)

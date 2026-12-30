@@ -271,8 +271,88 @@ until `wait4` reaps it by specific PID or any child, with
 `WNOHANG`, `ECHILD`, pointer validation before reaping
 (`EFAULT` retains the zombie), and a zeroed `rusage`. Orphans
 free immediately and an exiting process frees its zombie
-children (no reparenting yet). Blocking wait is `EAGAIN`, the
-D67 deviation; syscall-frame parking is deferred. See
-`LINUX-L3-D69-WAIT4-ZOMBIE.md`. Next focus: D70 syscall-frame
-parking/wait queues for true blocking pipe, console, and wait4
-semantics.
+children (no reparenting yet). Blocking wait was `EAGAIN` at
+D69, the D67 deviation. See `LINUX-L3-D69-WAIT4-ZOMBIE.md`.
+
+D70 (2026-12-26, host-tested source milestone; no QEMU run
+claimed) adds syscall-frame parking/wait queues, the fifth
+terminal/shell slice: a blocking `wait4`, pipe read/write, or
+console stdin read parks the process in the scheduler with a
+`LinuxWaitReason` and retries the whole syscall when the
+counterpart event (child zombification, pipe data/space/
+last-end close, queued keyboard input) wakes it, retiring the
+D67/D69 `EAGAIN` deviation and the D66 dispatcher console wait.
+`O_NONBLOCK`/`WNOHANG` are unchanged; exactly one wait
+mechanism may be armed (audit-enforced); fork/execve/teardown
+clear wait state; unsatisfiable waiters deadlock in idle as on
+Linux. Host-tested at 192/192 workspace tests. See
+`LINUX-L3-D70-SYSCALL-PARKING.md`.
+
+D71 (2026-12-27, host-tested source milestone; no QEMU run
+claimed) adds clone and vfork, the sixth terminal/shell
+slice: `clone` creates the exact D68 fork child with an
+optional child stack, `CLONE_SETTLS` FS base,
+`CLONE_PARENT_SETTID`/`CLONE_CHILD_SETTID` PID writes
+(validated before publication), `CLONE_CHILD_CLEARTID`
+clearing at teardown (no futex wake yet), and a recorded
+exit signal (0/`SIGCHLD`, no delivery yet); sharing/thread/
+namespace flags are `EINVAL`. `vfork` creates the same
+deep-copy child (not a shared address space) and parks the
+parent in `VforkWait` until the child execve's successfully
+or exits/tears down, resuming after the syscall with the
+child PID, never retrying. Host-tested at 200/200 workspace
+tests. See `LINUX-L3-D71-CLONE-VFORK.md`.
+
+D72 (2026-12-28, host-tested source milestone; no QEMU run
+claimed) adds the signals first slice, the seventh
+terminal/shell slice: per-process pending/blocked masks,
+dispositions, and a stopped flag with Linux fork/execve
+inheritance; `rt_sigaction`/`rt_sigprocmask` for
+`SIG_DFL`/`SIG_IGN` only (a handler address is `EINVAL`,
+never stored — handler delivery with `rt_sigreturn` does
+not exist yet); `kill` for `pid > 0` (group/broadcast forms
+`EINVAL`, no process groups; no `EPERM`, single-user); the
+Linux default-action table for signals 1–31 including a
+minimal stopped state resumed by `SIGCONT`; `SIGCHLD`
+generation honouring the recorded exit signal with
+`SIG_IGN`/`SA_NOCLDWAIT` auto-reap; `SIGPIPE` on a
+readerless pipe write; console Ctrl-C `SIGINT` to the
+reader; and signal-death `wait4` statuses. No handlers and
+therefore no `EINTR` yet. Host-tested at 211/211 workspace
+tests. See `LINUX-L3-D72-SIGNALS.md`.
+
+D73 (2026-12-29, host-tested source milestone; no QEMU run
+claimed) adds signal handler delivery, the eighth
+terminal/shell slice, superseding the D72 handler limit:
+`rt_sigaction` accepts handler dispositions with
+`SA_RESTORER` (supported flags each have their Linux
+effect; `SA_ONSTACK`/unknown bits are `EINVAL`); delivery
+builds the real Linux-layout `rt_sigframe` on the user
+stack at the syscall-return and dispatch (preemption
+return) points and wakes parked blocking calls at
+generation; `rt_sigreturn` restores only a validated
+context (user RIP/RSP, sanitised RFLAGS/mask, selectors
+never from the frame; forged frames die by `SIGSEGV`);
+interrupted wait4/pipe/console calls return `EINTR` or
+retry under `SA_RESTART`; FPU state is preserved
+kernel-side on a bounded stash. Host-tested at 219/219
+workspace tests. See `LINUX-L3-D73-SIGNAL-HANDLERS.md`.
+
+D74 (2026-12-30, host-tested source milestone; no QEMU run
+claimed) adds execve argv/envp stack packing, the ninth
+terminal/shell slice: argv/envp are copied out of the old
+address space into bounded staging before loading (bad
+pointers `EFAULT`, over 64/64 entries or 1536 string bytes
+`E2BIG`, old image intact either way; NULL/empty argv
+becomes one empty `argv[0]`, as on current Linux), and the
+new image's initial stack is the Linux x86-64 layout —
+argc, argv + NULL, envp + NULL, auxv with only genuinely
+known values (`AT_PHDR`/`AT_PHENT`/`AT_PHNUM` when mapped,
+`AT_PAGESZ`, `AT_ENTRY`, plus `AT_BASE` and the lifecycle
+tag on the dynamic path; no invented uid/`AT_RANDOM`
+entries), zero padding, strings at the top, entry `rsp`
+16-byte aligned above a 1024-byte reserve on the one stack
+page. The D45/D55 interpreter fixtures walk the vectors
+generically. Host-tested at 226/226 workspace tests. See
+`LINUX-L3-D74-EXECVE-ARGV-ENVP.md`.
+Next focus: a shell first slice.

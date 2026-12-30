@@ -14,6 +14,119 @@
 
 ### Added
 
+- D74 execve argv/envp stack packing: `execve` copies
+  argv/envp out of the old address space into bounded
+  kernel staging before loading, so an unreadable array
+  entry or string byte is `EFAULT` and an over-cap vector
+  (64 argv / 64 envp entries, 1536 total string bytes) is
+  `E2BIG`, both leaving the old image intact; the old
+  empty-vectors-only `ENOSYS` limit is superseded. NULL or
+  empty argv becomes `argc == 1` with `argv[0] == ""`, as
+  on current Linux, and NULL envp is an empty environment.
+  The new image's initial stack is the Linux x86-64 layout
+  (argc, argv + NULL, envp + NULL, auxv, zero padding,
+  strings at the top) with entry `rsp` 16-byte aligned
+  above a 1024-byte reserve on the one stack page; auxv
+  carries only genuinely known values (`AT_PHDR`/
+  `AT_PHENT`/`AT_PHNUM` when the phdr table is mapped,
+  `AT_PAGESZ`, `AT_ENTRY`, plus `AT_BASE` and the private
+  lifecycle tag on the dynamic path — no invented uid or
+  `AT_RANDOM` entries). The D45/D55 interpreter fixtures
+  walk argc/argv/envp generically instead of assuming
+  auxv at `rsp+24`, with regenerated `.bin` fixtures.
+  Host-tested (kernel workspace 226/226); no QEMU run
+  claimed. See `kernel/doc/LINUX-L3-D74-EXECVE-ARGV-ENVP.md`.
+- D73 signal handler delivery: `rt_sigaction` accepts
+  handler dispositions carrying `SA_RESTORER` with a
+  user-range restorer (Linux x86-64 requires it);
+  `SA_RESTART`/`SA_NODEFER`/`SA_RESETHAND`/`SA_SIGINFO`/
+  `SA_NOCLDWAIT` each have their Linux effect,
+  `SA_NOCLDSTOP` is stored with no observable effect yet,
+  and `SA_ONSTACK`/unknown flag bits are `EINVAL`, never
+  silently ignored. Delivery builds the real Linux-layout
+  560-byte `rt_sigframe` (restorer pretcode, `ucontext`/
+  `gregs`, `uc_sigmask`, `siginfo` with recorded `si_pid`)
+  below the red zone, at the syscall-return point for the
+  running process and at dispatch for a Ready/parked/
+  preempted one, lowest-numbered pending caught signal
+  first, signal blocked during the handler unless
+  `SA_NODEFER` (plus `sa_mask`). FPU/SIMD state is
+  preserved kernel-side on a bounded depth-4 stash, never
+  restored from a user image. `rt_sigreturn` (15) restores
+  only a validated frame (user-range mapped-executable
+  RIP, writable stack, RFLAGS sanitised to arithmetic
+  flags plus IF, mask sanitised, selectors never from the
+  frame); a forged frame or an unbuildable frame on the
+  syscall-return path terminates the process with
+  `SIGSEGV`. A blocking wait4/pipe/console call
+  interrupted by a caught signal returns `EINTR` after the
+  handler or retries under `SA_RESTART` with nothing
+  transferred twice; caught `SIGCHLD`/`SIGPIPE`/`SIGINT`/
+  `SIGCONT` deliver, a vfork parent is not woken early,
+  fork inherits handlers and execve resets them. Host-tested
+  (kernel workspace 219/219); no QEMU run claimed. See
+  `kernel/doc/LINUX-L3-D73-SIGNAL-HANDLERS.md`.
+- D72 signals (first slice): per-process pending/blocked
+  masks, dispositions, and stopped flag with Linux fork
+  inheritance (blocked/dispositions inherited, pending
+  empty) and execve reset (blocked/pending preserved,
+  `SIG_IGN` stays, other dispositions reset to `SIG_DFL`).
+  `rt_sigaction` (13) and `rt_sigprocmask` (14) accept only
+  `SIG_DFL`/`SIG_IGN` — a handler address is `EINVAL`,
+  never stored, because handler-frame delivery with
+  `rt_sigreturn` is not implemented yet — with
+  `sigsetsize == 8`, pointers validated before any change,
+  and `SIGKILL`/`SIGSTOP` uncatchable/unblockable. `kill`
+  (62) covers `pid > 0`, signal 0–31 (group/broadcast forms
+  `EINVAL`, no process groups; unknown PID `ESRCH`; no
+  `EPERM`, single-user). The Linux default-action table
+  for 1–31 applies, including core signals with no
+  `WCOREDUMP` bit (no core dumps) and a minimal stopped
+  state resumed by `SIGCONT` (always, even blocked/
+  ignored). `SIGCHLD` is generated at child exit honouring
+  the recorded exit signal (`SIG_IGN`/`SA_NOCLDWAIT`
+  parents auto-reap; 0-signal children still retained for
+  `wait4`), `SIGPIPE` on a readerless pipe write, and
+  console Ctrl-C `SIGINT` to the reader; signal deaths
+  report `WIFSIGNALED`/`WTERMSIG`. No handlers, so no
+  `EINTR` yet. Host-tested (kernel workspace 211/211); no
+  QEMU run claimed. See `kernel/doc/LINUX-L3-D72-SIGNALS.md`.
+- D71 clone (fork-equivalent first slice) and vfork: `clone`
+  (56) creates the exact D68 fork child (deep-copied address
+  space, shared descriptors/offsets/pipe ends, inherited
+  cwd/brk/mmap cursor/FPU) with an optional child stack,
+  `CLONE_SETTLS` FS base, `CLONE_PARENT_SETTID` /
+  `CLONE_CHILD_SETTID` PID writes (parent pointer validated
+  before creating anything; child write into the copied space
+  before publication), `CLONE_CHILD_CLEARTID` clearing at
+  teardown before the space is destroyed (no futex wake yet),
+  and a recorded exit signal (0 or `SIGCHLD`; no delivery
+  yet, 0-signal children still retained for `wait4`).
+  Sharing/thread/namespace flags, `CLONE_VFORK`, other exit
+  signals, and unknown bits are `EINVAL` with no child.
+  `vfork` (58) creates the same deep-copy child (not a shared
+  address space — stronger than Linux) and parks the parent
+  in `VforkWait` until the child execve's successfully or
+  exits/tears down, resuming after the syscall with the child
+  PID, never retrying; a failed execve keeps it parked, and a
+  pre-commit park failure returns the child PID unparked.
+  Host-tested (kernel workspace 200/200); no QEMU run claimed.
+  See `kernel/doc/LINUX-L3-D71-CLONE-VFORK.md`.
+- D70 syscall-frame parking / wait queues: a blocking Linux
+  syscall that cannot progress parks the process in the
+  scheduler (`LinuxWaitReason`: `ChildWait`, `PipeRead`,
+  `PipeWrite`, `ConsoleRead`) and retries the whole `syscall`
+  instruction when the counterpart event wakes it — child
+  zombification for `wait4` (specific-PID waits are not woken
+  by siblings), pipe data/space/last-end close for pipe
+  read/write (EOF/`EPIPE` on retry), queued keyboard input for
+  console stdin — retiring the D67/D69 `EAGAIN` blocking
+  deviation and the D66 dispatcher console wait.
+  `O_NONBLOCK`/`WNOHANG` unchanged; exactly one wait mechanism
+  may be armed (audit-enforced); fork/execve/teardown clear
+  wait state; unsatisfiable waiters deadlock in idle as on
+  Linux. Host-tested (kernel workspace 192/192); no QEMU run
+  claimed. See `kernel/doc/LINUX-L3-D70-SYSCALL-PARKING.md`.
 - D69 wait4 and zombie retention: `exit`/`exit_group` (231, as
   exit; no threads yet) record the masked exit status before any
   finalizer redirect, and a child with a live recorded parent is

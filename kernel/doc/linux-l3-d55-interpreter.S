@@ -10,7 +10,28 @@ _start:
     jne .fail
 
     # Validate Linux x86-64 auxiliary-vector values before AT_ENTRY transfer.
-    lea rbx, [rsp + 24]
+    # D74: walk argc/argv/envp generically instead of assuming the
+    # old argc=0 layout with auxv at a fixed rsp+24. argc is at
+    # least 1 (empty argv becomes one empty argv[0]); argv and envp
+    # are NULL-terminated pointer vectors before the auxv.
+    mov rax, qword ptr [rsp]
+    test rax, rax
+    jz .fail
+    lea rbx, [rsp + 8]
+.skip_argv:
+    cmp qword ptr [rbx], 0
+    je .argv_done
+    add rbx, 8
+    jmp .skip_argv
+.argv_done:
+    add rbx, 8
+.skip_envp:
+    cmp qword ptr [rbx], 0
+    je .envp_done
+    add rbx, 8
+    jmp .skip_envp
+.envp_done:
+    add rbx, 8
     xor r12, r12                # AT_ENTRY value
     xor r13, r13                # AT_* validation bitset
     xor r14, r14                # D53 lifecycle manifest pointer

@@ -601,6 +601,21 @@ pub(crate) fn interrupt_fpu_scratch_ptr() -> Result<*mut FpuState, &'static str>
     Ok(unsafe { base.add(depth - 1) })
 }
 
+/// Pop one interrupt-entry FPU scratch reservation without
+/// running the entry epilogue (D70 Linux syscall parking
+/// abandons the SYSCALL entry stub after copying the live image
+/// into the parked PCB). Saturates at zero; callers validate the
+/// slot exists before committing to the abandonment.
+pub(crate) fn pop_interrupt_fpu_scratch() {
+    let local = current();
+    let depth = local.fpu_scratch_depth.load(Ordering::Acquire);
+    if depth != 0 {
+        local
+            .fpu_scratch_depth
+            .store(depth - 1, Ordering::Release);
+    }
+}
+
 /// Return a slot address for the bounded CPU-local scratch layout self-test.
 pub(crate) fn interrupt_fpu_scratch_slot(index: usize) -> Option<*mut FpuState> {
     let local = current();

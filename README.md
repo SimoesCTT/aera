@@ -6,7 +6,7 @@
 bare-metal x86-64 operating system written in Rust (`no_std`) — kernel,
 firmware, and package format in one tree.**
 
-> **Buy AERA OS D68 — US$19.99:** [Payhip instant download](https://payhip.com/b/293WE?utm_source=github&utm_medium=readme&utm_campaign=aera) · support amexsimoes@gmail.com · no refunds.
+> **Buy AERA OS D74 — US$19.99:** [Payhip instant download](https://payhip.com/b/293WE?utm_source=github&utm_medium=readme&utm_campaign=aera) · support amexsimoes@gmail.com · no refunds.
 
 If you build operating systems, kernels, firmware, or low-level Rust, AERA
 is for you: process/address-space isolation, scheduling, IPC, capabilities,
@@ -20,13 +20,14 @@ If you need a finished desktop to install and use today, AERA is **not for
 you yet** — see the honest maturity note below. Come back when the
 terminal/shell/userspace work lands, or stay and help build it.
 
-> **Honest maturity (D69, 2026-12-25):** bootable research software, **not
+> **Honest maturity (D74, 2026-12-30):** bootable research software, **not
 > a finished desktop OS and not physical-PC certified**. The kernel boots
 > via **Limine** (UEFI) in QEMU; **FerriFirm**, the companion Rust firmware,
-> does not yet hand off to the kernel. D57–D69 (process file handles, FAT32
+> does not yet hand off to the kernel. D57–D74 (process file handles, FAT32
 > growth, create/truncate, unlink, rename, mkdir/rmdir, directory
 > rename, long-name creation, per-process cwd, console stdin, pipes, fork,
-> wait4/zombie retention) are
+> wait4/zombie retention, syscall-frame parking, clone/vfork, signals,
+> signal handler delivery, execve argv/envp stack packing) are
 > host-tested
 > with no QEMU run claimed for those increments. See
 > `kernel/doc/PROJECT-STATUS-AND-INTEGRATION.md` for the verified state and
@@ -38,11 +39,11 @@ Tests are the receipt. Current recorded state:
 
 | Check | Result | Scope |
 |---|---|---|
-| Kernel workspace host tests | **185/185** | D69 wait4/zombie increment, 2026-12-25 |
+| Kernel workspace host tests | **226/226** | D74 execve argv/envp increment, 2026-12-30 |
 | Galvin host tests | **3/3** | Package format / installer |
 | FerriFirm host subcrates | **51/51** | Firmware SEC/PEI/DXE components |
 | D56 consolidation verifier | **PASS** | Single-tree integrity |
-| QEMU guest runtime | D55 accepted (98/98 at that scope) | **No QEMU run claimed for D57–D69** |
+| QEMU guest runtime | D55 accepted (98/98 at that scope) | **No QEMU run claimed for D57–D74** |
 
 Reproduce the host side yourself — see [Build & verify](#build--verify)
 below. A passing host test is not QEMU acceptance, and QEMU acceptance is
@@ -127,12 +128,23 @@ blocking/`O_NONBLOCK` reads), D67 pipes (`pipe2` with a
 bounded in-kernel buffer, descriptor-integrated ends,
 EOF/`EPIPE`, and `PIPE_BUF` atomicity), D68 fork
 (deep-copied address space, shared descriptors/offsets/pipe
-ends, `getppid`), and D69 wait4/zombie retention (exit status
-retained until the parent reaps, `WNOHANG`/`ECHILD`, blocking
-wait `EAGAIN` until frames can park),
-all host-tested (185/185 kernel workspace tests) with no QEMU run
-claimed. The next implementation focus is syscall-frame parking
-for true blocking I/O. See
+ends, `getppid`), D69 wait4/zombie retention (exit status
+retained until the parent reaps, `WNOHANG`/`ECHILD`), D70
+syscall-frame parking (blocking wait4/pipe/console park in the
+scheduler and retry on the counterpart event), D71
+clone/vfork (fork-equivalent clone with child stack/FS base/
+tid pointers; vfork parent parked until the child execve's
+or exits), D72 signals (dispositions, blocked/pending
+masks, `kill`, stop/`SIGCONT`, `SIGCHLD`/`SIGPIPE`/Ctrl-C
+`SIGINT` generation), D73 signal handler delivery
+(handler dispositions with `SA_RESTORER`, Linux-layout
+`rt_sigframe` on the syscall-return and dispatch paths,
+validated `rt_sigreturn`, `EINTR`/`SA_RESTART`), and D74
+execve argv/envp stack packing (bounded copy-out with
+`EFAULT`/`E2BIG` leaving the old image intact, Linux
+initial-stack layout with known-values-only auxv),
+all host-tested (226/226 kernel workspace tests) with no QEMU run
+claimed. The next implementation focus is a shell. See
 [`kernel/doc/CONSOLIDATED-ROADMAP.md`](kernel/doc/CONSOLIDATED-ROADMAP.md).
 
 ## More from SimoesCTT

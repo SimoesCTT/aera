@@ -9,6 +9,9 @@ retained as a zombie carrying its exit status, and `wait4`
 process). `clone`/`vfork` stay `ENOSYS`. Syscall-frame parking —
 the other half of the original D69 plan — is explicitly deferred
 to D70, so the D67 `EAGAIN` blocking deviation stands (below).
+**Superseded by D70 (2026-12-26):** a blocking `wait4` now
+parks in the scheduler and retries when a matching child
+zombifies; see `LINUX-L3-D70-SYSCALL-PARKING.md`.
 
 ## Semantics
 
@@ -67,15 +70,15 @@ to D70, so the D67 `EAGAIN` blocking deviation stands (below).
   - No matching child — none at all, a PID that is not the
     caller's child, or one already reaped — is `ECHILD` (-10).
   - A matching live child with no zombie returns 0 under
-    `WNOHANG`. Without `WNOHANG` it returns `EAGAIN` (-11): the
-    documented D67 deviation. A Linux syscall frame cannot be
-    parked yet, and waiting in the dispatcher (the D66 console
-    pattern) would monopolise the BSP so the child could never
-    run to exit — a deadlock. Returning `EAGAIN` lets the parent
-    retry after preemption has run the child; true blocking
-    waits for syscall-frame parking in D70. There is no
-    `SIGCHLD` (no signals at all yet), so parents poll with
-    `WNOHANG` or retry.
+    `WNOHANG`. Without `WNOHANG` it returned `EAGAIN` (-11) at
+    D69, the documented D67 deviation, because a Linux syscall
+    frame could not be parked yet. **Superseded by D70:** the
+    blocking wait now parks and retries on zombification.
+    There is no `SIGCHLD` (no signals at all yet).
+    **Superseded by D72:** child exit generates `SIGCHLD`
+    honouring the recorded exit signal, and a
+    `SIG_IGN`/`SA_NOCLDWAIT` parent auto-reaps; see
+    `LINUX-L3-D72-SIGNALS.md`.
 - Termination paths excluded from zombie retention, by design:
   the kernel-internal `terminate`/`reap` pair (supervisor and
   lifecycle-test teardown, which has no Linux exit status) frees
@@ -94,19 +97,23 @@ to D70, so the D67 `EAGAIN` blocking deviation stands (below).
 | Unsupported option bits (incl. `WUNTRACED`/`WCONTINUED`) | `EINVAL` (-22) |
 | No matching child (none, not a child, already reaped) | `ECHILD` (-10) |
 | Live child, no zombie, `WNOHANG` | return 0 |
-| Live child, no zombie, blocking | `EAGAIN` (-11), D67 deviation until D70 parking |
+| Live child, no zombie, blocking | parks since D70 (`EAGAIN` at D69) |
 | Bad status/rusage pointer when reaping | `EFAULT` (-14), zombie retained |
 
 ## Limits (unchanged boundaries)
 
-- No syscall-frame parking yet (deferred to D70), so the D67
-  blocking deviation stands for pipes and now also covers
-  blocking `wait4`: both return `EAGAIN` and rely on retry.
-  Console reads still wait in the dispatcher.
-- No `clone`/`vfork` (still `ENOSYS`), no threads, no
-  `waitid`/`wait3` (x86-64 Linux has no legacy `wait` either),
-  no process groups, no `SIGCHLD` or any signals, and no
-  stopped/continued reporting. No reparenting to init: an orphan
+- Superseded by D70: syscall-frame parking landed, retiring
+  the D67 blocking deviation for pipes and blocking `wait4`;
+  console reads park in the scheduler too.
+- ~~No `clone`/`vfork` (still `ENOSYS`)~~ — superseded by
+  D71 (`LINUX-L3-D71-CLONE-VFORK.md`); clone/vfork children
+  are retained and reaped exactly as fork children. Still no
+  threads, no `waitid`/`wait3` (x86-64 Linux has no legacy `wait` either),
+  no process groups, ~~no `SIGCHLD` or any signals~~ —
+  superseded by D72 (`LINUX-L3-D72-SIGNALS.md`: dispositions,
+  `kill`, stop/continue, `SIGCHLD`/`SIGPIPE`/`SIGINT`
+  generation, signal-death statuses; still no handlers or
+  `EINTR`), and no stopped/continued reporting. No reparenting to init: an orphan
   keeps reporting its dead parent from `getppid`, zombie
   grandchildren of an exiting process are freed rather than
   adopted, and `rusage` is zero-filled rather than accounted.
@@ -180,4 +187,5 @@ verify, in one boot, with serial markers:
 - [ ] Parent exits with an unreaped zombie child: both slots are
       freed (no leak), and a later fork succeeds. Orphan child
       exit frees its slot immediately.
-- [ ] `clone` and `vfork` still return `ENOSYS`.
+- [ ] `clone` and `vfork` still return `ENOSYS`. (Implemented
+      by D71; see its checklist.)

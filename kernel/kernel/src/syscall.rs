@@ -114,6 +114,15 @@ extern "C" fn linux_syscall_dispatch(frame: *mut LinuxSyscallFrame) {
             return;
         }
     }
+    // D73: the syscall number and whether the call was
+    // interrupted before transferring anything (a blocking
+    // read/write/wait4 that would have parked with a caught
+    // signal deliverable). The syscall-return delivery after
+    // the match uses both to decide the handler's saved
+    // context: completed result verbatim, or EINTR versus
+    // SA_RESTART retry of this instruction.
+    let syscall_number = frame.rax;
+    let mut interrupted_syscall = false;
     let result = match frame.rax {
         number if number == aera_linux_abi::Syscall::Openat as u64 => {
             let mut path_bytes = [0u8; 512];
@@ -468,45 +477,46 @@ extern "C" fn linux_syscall_dispatch(frame: *mut LinuxSyscallFrame) {
             if requested != 0 && !validate_user_write(frame.rsi, requested) {
                 -14 // EFAULT; do not consume file data on an invalid destination
             } else {
-                // Blocking console stdin (D66): a WouldBlock (EAGAIN)
-                // from a readable stdio descriptor without O_NONBLOCK
-                // waits for the next interrupt — keyboard IRQ1 queues
-                // the event, the timer also wakes the wait — and
-                // retries. The wait runs outside the process-manager
-                // lock, and the Linux syscall frame cannot be parked by
-                // the scheduler yet, so the calling process stays
-                // Running on the BSP for the duration; other processes
-                // are not scheduled until the read completes or EOF.
-                let console_blocking = requested != 0
-                    && crate::process::with_process_manager(|manager| {
-                        manager.linux_fd_is_console_read_blocking_current(frame.rdi)
-                    })
-                    .unwrap_or(false);
+                // Blocking reads park (D70): a pipe read with no
+                // data and writers open, or a console read with no
+                // complete line, blocks the caller in the
+                // scheduler until the counterpart event (pipe
+                // write/close, keyboard input) wakes it to retry
+                // the whole syscall. O_NONBLOCK stays EAGAIN. This
+                // replaces the D66 dispatcher sti;hlt console wait
+                // and retires the D67 pipe EAGAIN deviation; other
+                // processes run while the reader is parked.
                 let mut buffer = [0u8; 4096];
-                loop {
-                    match crate::process::with_process_manager(|manager| {
-                        manager.linux_read_current(frame.rdi, &mut buffer[..requested])
-                    }) {
-                        Ok(Ok(count)) => {
-                            if count != 0 {
-                                unsafe {
-                                    core::ptr::copy_nonoverlapping(
-                                        buffer.as_ptr(),
-                                        frame.rsi as *mut u8,
-                                        count,
-                                    );
-                                }
+                match crate::process::with_process_manager(|manager| {
+                    manager.linux_read_current(frame.rdi, &mut buffer[..requested])
+                }) {
+                    Ok(Ok(crate::process::LinuxIoResult::Bytes(count))) => {
+                        if count != 0 {
+                            unsafe {
+                                core::ptr::copy_nonoverlapping(
+                                    buffer.as_ptr(),
+                                    frame.rsi as *mut u8,
+                                    count,
+                                );
                             }
-                            break count as i64;
                         }
-                        // A pipe read's EAGAIN (D67) is final here:
-                        // waiting would deadlock, since no interrupt
-                        // produces pipe data and the writer cannot be
-                        // scheduled while this frame waits (pipe.rs).
-                        Ok(Err(-11)) if console_blocking => wait_for_console_input(),
-                        Ok(Err(errno)) => break errno,
-                        Err(_) => break -11,
+                        count as i64
                     }
+                    Ok(Ok(crate::process::LinuxIoResult::Park(reason))) => {
+                        park_linux_syscall(frame, reason)
+                    }
+                    Ok(Ok(crate::process::LinuxIoResult::Interrupted)) => {
+                        interrupted_syscall = true;
+                        -4 // EINTR, unless SA_RESTART retries after the handler
+                    }
+                    // D72: console Ctrl-C generated SIGINT
+                    // with the default disposition; the reader
+                    // dies by signal instead of returning.
+                    Ok(Ok(crate::process::LinuxIoResult::SignalTerminate(
+                        signal,
+                    ))) => linux_signal_terminate_current(signal),
+                    Ok(Err(errno)) => errno,
+                    Err(_) => -11,
                 }
             }
         }
@@ -552,7 +562,7 @@ extern "C" fn linux_syscall_dispatch(frame: *mut LinuxSyscallFrame) {
             }
         }
         number if number == aera_linux_abi::Syscall::Write as u64 => {
-            linux_write_dispatch(frame.rdi, frame.rsi, frame.rdx)
+            linux_write_dispatch(frame, &mut interrupted_syscall)
         }
         number if number == aera_linux_abi::Syscall::Lseek as u64 => {
             match crate::process::with_process_manager(|m| {
@@ -666,31 +676,108 @@ extern "C" fn linux_syscall_dispatch(frame: *mut LinuxSyscallFrame) {
             }
         }
         number if number == aera_linux_abi::Syscall::Fork as u64 => {
-            // D68 fork first slice. RCX is the SYSRET return address
-            // and R11 the saved RFLAGS; the entry stub saved the
-            // parent user RSP in the per-CPU record. The child is
+            // D68 fork. RCX is the SYSRET return address and R11
+            // the saved RFLAGS; the entry stub saved the parent
+            // user RSP in the per-CPU record. The child is
             // published Ready and resumes there with RAX 0; this
-            // parent returns the child PID. clone/vfork remain
-            // ENOSYS in the default arm; wait4 is D69 below.
-            let registers = crate::process::LinuxForkRegisters {
-                r15: frame.r15,
-                r14: frame.r14,
-                r13: frame.r13,
-                r12: frame.r12,
-                r10: frame.r10,
-                r9: frame.r9,
-                r8: frame.r8,
-                rdi: frame.rdi,
-                rsi: frame.rsi,
-                rbp: frame.rbp,
-                rdx: frame.rdx,
-                rbx: frame.rbx,
-            };
+            // parent returns the child PID. clone/vfork are D71
+            // below; wait4 is D69.
+            let registers = linux_fork_registers(frame);
             let user_rsp = crate::cpu::linux_user_rsp();
             match crate::process::with_process_manager(|manager| {
                 manager.linux_fork_current(&registers, frame.rcx, frame.r11, user_rsp)
             }) {
                 Ok(Ok(child_pid)) => child_pid as i64,
+                Ok(Err(errno)) => errno,
+                Err(_) => -11, // EAGAIN
+            }
+        }
+        number if number == aera_linux_abi::Syscall::Clone as u64 => {
+            // D71 clone, fork-equivalent first slice. x86-64
+            // argument order: flags (rdi), stack (rsi),
+            // parent_tidptr (rdx), child_tidptr (r10), tls (r8).
+            // Sharing/thread/namespace flags and exit signals
+            // other than 0/SIGCHLD are EINVAL from the flag
+            // parser, with no child created. The child is a
+            // deep copy exactly as fork, with the optional stack,
+            // FS base, and tid-pointer effects; see
+            // linux_clone_current and the D71 doc.
+            let flags = match aera_linux_abi::parse_clone_flags(frame.rdi) {
+                Ok(flags) => flags,
+                Err(errno) => {
+                    frame.rax = (-(errno as i64)) as u64;
+                    return;
+                }
+            };
+            // CLONE_PARENT_SETTID is validated before creating
+            // anything, so a bad pointer is EFAULT with no child;
+            // the write itself happens only after a successful
+            // create, into the still-current parent.
+            if flags.parent_settid
+                && !validate_user_write(frame.rdx, core::mem::size_of::<i32>())
+            {
+                frame.rax = (-14i64) as u64; // EFAULT
+                return;
+            }
+            let options = crate::process::LinuxCloneOptions {
+                child_stack: frame.rsi,
+                settls: flags.settls,
+                tls: frame.r8,
+                child_settid: if flags.child_settid {
+                    Some(frame.r10)
+                } else {
+                    None
+                },
+                child_cleartid: if flags.child_cleartid {
+                    frame.r10
+                } else {
+                    0
+                },
+                exit_signal: flags.exit_signal,
+            };
+            let registers = linux_fork_registers(frame);
+            let user_rsp = crate::cpu::linux_user_rsp();
+            match crate::process::with_process_manager(|manager| {
+                manager.linux_clone_current(
+                    &registers, frame.rcx, frame.r11, user_rsp, &options,
+                )
+            }) {
+                Ok(Ok(child_pid)) => {
+                    if flags.parent_settid {
+                        unsafe {
+                            core::ptr::write_unaligned(
+                                frame.rdx as *mut i32,
+                                child_pid as i32,
+                            );
+                        }
+                    }
+                    child_pid as i64
+                }
+                Ok(Err(errno)) => errno,
+                Err(_) => -11, // EAGAIN
+            }
+        }
+        number if number == aera_linux_abi::Syscall::Vfork as u64 => {
+            // D71 vfork: a deep-copy child exactly as fork (not a
+            // shared address space; the parked parent cannot
+            // observe the difference, and child writes cannot
+            // reach it), then the parent parks in VforkWait until
+            // the child execve's successfully or exits/tears
+            // down. The parked context resumes after the syscall
+            // with RAX = child PID — never a retry, which would
+            // fork a second child. If parking fails pre-commit
+            // the child already exists, so the safe degradation
+            // is returning the child PID unparked, logged.
+            let registers = linux_fork_registers(frame);
+            let user_rsp = crate::cpu::linux_user_rsp();
+            match crate::process::with_process_manager(|manager| {
+                manager.linux_vfork_current(&registers, frame.rcx, frame.r11, user_rsp)
+            }) {
+                Ok(Ok(child_pid)) => park_linux_syscall_resume(
+                    frame,
+                    crate::process::LinuxWaitReason::VforkWait { child_pid },
+                    child_pid as i64,
+                ),
                 Ok(Err(errno)) => errno,
                 Err(_) => -11, // EAGAIN
             }
@@ -703,8 +790,9 @@ extern "C" fn linux_syscall_dispatch(frame: *mut LinuxSyscallFrame) {
             // bad pointer is EFAULT with the zombie retained while
             // ECHILD/WNOHANG-0/EAGAIN ignore it, as on Linux.
             // rusage is written zeroed (no per-child accounting
-            // yet). Blocking waits return EAGAIN until syscall
-            // frames can park (D70); see linux_wait4_current.
+            // yet). A blocking wait with only live children parks
+            // (D70) and retries when a matching child zombifies;
+            // see linux_wait4_current.
             let status_writable = frame.rsi == 0
                 || validate_user_write(frame.rsi, core::mem::size_of::<i32>());
             let rusage_writable = frame.r10 == 0
@@ -720,7 +808,10 @@ extern "C" fn linux_syscall_dispatch(frame: *mut LinuxSyscallFrame) {
                     rusage_writable,
                 )
             }) {
-                Ok(Ok(Some((child_pid, status)))) => {
+                Ok(Ok(crate::process::LinuxWait4Outcome::Reaped {
+                    pid: child_pid,
+                    status,
+                })) => {
                     if frame.rsi != 0 {
                         unsafe {
                             core::ptr::write_unaligned(frame.rsi as *mut i32, status);
@@ -736,7 +827,174 @@ extern "C" fn linux_syscall_dispatch(frame: *mut LinuxSyscallFrame) {
                     }
                     child_pid as i64
                 }
-                Ok(Ok(None)) => 0, // WNOHANG, child still running
+                Ok(Ok(crate::process::LinuxWait4Outcome::StillRunning)) => {
+                    0 // WNOHANG, child still running
+                }
+                Ok(Ok(crate::process::LinuxWait4Outcome::Interrupted)) => {
+                    interrupted_syscall = true;
+                    -4 // EINTR, unless SA_RESTART retries after the handler
+                }
+                Ok(Ok(crate::process::LinuxWait4Outcome::Park)) => park_linux_syscall(
+                    frame,
+                    crate::process::LinuxWaitReason::ChildWait {
+                        requested: frame.rdi as i64,
+                    },
+                ),
+                Ok(Err(errno)) => errno,
+                Err(_) => -11, // EAGAIN
+            }
+        }
+        number if number == aera_linux_abi::Syscall::RtSigaction as u64 => {
+            // D72 rt_sigaction(signum, act, oldact, sigsetsize),
+            // handler dispositions since D73. sigsetsize must
+            // be the kernel's 8; both pointers are validated
+            // before anything changes, so EFAULT installs
+            // nothing. The manager validates the record
+            // (SA_RESTORER required for a handler, unknown
+            // flags EINVAL) and stores nothing on rejection.
+            if frame.r10 != aera_linux_abi::LINUX_KERNEL_SIGSET_SIZE {
+                -22 // EINVAL
+            } else if (frame.rsi != 0
+                && !validate_user_read(
+                    frame.rsi,
+                    core::mem::size_of::<aera_linux_abi::LinuxSigaction>(),
+                ))
+                || (frame.rdx != 0
+                    && !validate_user_write(
+                        frame.rdx,
+                        core::mem::size_of::<aera_linux_abi::LinuxSigaction>(),
+                    ))
+            {
+                -14 // EFAULT
+            } else {
+                let act = if frame.rsi == 0 {
+                    None
+                } else {
+                    Some(unsafe {
+                        core::ptr::read_unaligned(
+                            frame.rsi as *const aera_linux_abi::LinuxSigaction,
+                        )
+                    })
+                };
+                match crate::process::with_process_manager(|manager| {
+                    manager.linux_sigaction_current(frame.rdi as i64, act)
+                }) {
+                    Ok(Ok((old, action))) => {
+                        if frame.rdx != 0 {
+                            unsafe {
+                                core::ptr::write_unaligned(
+                                    frame.rdx
+                                        as *mut aera_linux_abi::LinuxSigaction,
+                                    old,
+                                );
+                            }
+                        }
+                        linux_signal_self_action(frame, action)
+                    }
+                    Ok(Err(errno)) => errno,
+                    Err(_) => -11, // EAGAIN
+                }
+            }
+        }
+        number if number == aera_linux_abi::Syscall::RtSigprocmask as u64 => {
+            // D72 rt_sigprocmask(how, set, oldset, sigsetsize):
+            // same sigsetsize/pointer discipline as
+            // rt_sigaction. Unblocking a pending terminating
+            // or stop signal acts on the caller before the
+            // syscall returns (linux_signal_self_action).
+            if frame.r10 != aera_linux_abi::LINUX_KERNEL_SIGSET_SIZE {
+                -22 // EINVAL
+            } else if (frame.rsi != 0
+                && !validate_user_read(frame.rsi, core::mem::size_of::<u64>()))
+                || (frame.rdx != 0
+                    && !validate_user_write(frame.rdx, core::mem::size_of::<u64>()))
+            {
+                -14 // EFAULT
+            } else {
+                let set = if frame.rsi == 0 {
+                    None
+                } else {
+                    Some(unsafe {
+                        core::ptr::read_unaligned(frame.rsi as *const u64)
+                    })
+                };
+                match crate::process::with_process_manager(|manager| {
+                    manager.linux_sigprocmask_current(frame.rdi as i64, set)
+                }) {
+                    Ok(Ok((old, action))) => {
+                        if frame.rdx != 0 {
+                            unsafe {
+                                core::ptr::write_unaligned(
+                                    frame.rdx as *mut u64,
+                                    old,
+                                );
+                            }
+                        }
+                        linux_signal_self_action(frame, action)
+                    }
+                    Ok(Err(errno)) => errno,
+                    Err(_) => -11, // EAGAIN
+                }
+            }
+        }
+        number if number == aera_linux_abi::Syscall::RtSigreturn as u64 => {
+            // D73 rt_sigreturn: no arguments; the frame is at
+            // user RSP - 8 (the restorer was entered just past
+            // the pretcode slot). The manager validates the
+            // frame, restores the blocked mask, and pops the
+            // kernel-side FPU stash; here the validated
+            // registers/RIP/RSP are installed. An invalid or
+            // unreadable frame terminates the process with
+            // SIGSEGV semantics instead of resuming a forged
+            // context, as Linux force-kills a bad sigreturn.
+            // The generic delivery after the match then runs
+            // any next pending caught signal before the
+            // restored context executes.
+            let user_rsp = crate::cpu::linux_user_rsp();
+            match crate::process::with_process_manager(|manager| {
+                manager.linux_sigreturn_current(user_rsp)
+            }) {
+                Ok(Ok(context)) => {
+                    frame.r15 = context.r15;
+                    frame.r14 = context.r14;
+                    frame.r13 = context.r13;
+                    frame.r12 = context.r12;
+                    frame.r11 = context.rflags;
+                    frame.r10 = context.r10;
+                    frame.r9 = context.r9;
+                    frame.r8 = context.r8;
+                    frame.rdi = context.rdi;
+                    frame.rsi = context.rsi;
+                    frame.rbp = context.rbp;
+                    frame.rdx = context.rdx;
+                    frame.rcx = context.rip;
+                    frame.rbx = context.rbx;
+                    unsafe {
+                        core::arch::asm!(
+                            "mov qword ptr gs:[{offset}], {value}",
+                            offset = const crate::cpu::CPU_LOCAL_LINUX_USER_RSP_OFFSET,
+                            value = in(reg) context.rsp,
+                            options(nostack, preserves_flags)
+                        );
+                    }
+                    context.rax as i64
+                }
+                _ => linux_signal_terminate_current(
+                    aera_linux_abi::LINUX_SIGSEGV,
+                ),
+            }
+        }
+        number if number == aera_linux_abi::Syscall::Kill as u64 => {
+            // D72 kill(pid, signal): pid > 0 only (no process
+            // groups/broadcast), signal 0..=31, ESRCH for an
+            // unknown PID, no EPERM (single-user). Another
+            // process's termination/stop/continue is completed
+            // inside the manager; self-termination and
+            // self-stop come back as actions to perform here.
+            match crate::process::with_process_manager(|manager| {
+                manager.linux_kill_current(frame.rdi as i64, frame.rsi as i64)
+            }) {
+                Ok(Ok(action)) => linux_signal_self_action(frame, action),
                 Ok(Err(errno)) => errno,
                 Err(_) => -11, // EAGAIN
             }
@@ -817,12 +1075,28 @@ extern "C" fn linux_syscall_dispatch(frame: *mut LinuxSyscallFrame) {
                     return;
                 }
             };
-            // This L2-B slice accepts empty argv/envp vectors only. Non-empty
-            // argument construction is a separately gated follow-up.
-            if let Err(errno) = validate_linux_empty_vector(frame.rsi)
-                .and_then(|_| validate_linux_empty_vector(frame.rdx))
+            // D74: copy argv/envp out of the old address space before
+            // loading anything, so EFAULT/E2BIG leave the old image
+            // intact, as Linux requires. NULL or empty argv becomes
+            // one empty argv[0] in the packer, matching current
+            // Linux; NULL envp is an empty environment.
+            let mut exec_args = aera_linux_abi::ExecArgs::new();
+            if let Err(errno) =
+                copy_linux_exec_args(frame.rsi, frame.rdx, &mut exec_args)
             {
                 frame.rax = errno as u64;
+                return;
+            }
+            // Pre-check with the largest auxv the loader publishes
+            // (dynamic path) so an over-cap block is E2BIG here,
+            // before the new image is built, never a load failure.
+            if !aera_linux_abi::exec_stack_fits(
+                &exec_args,
+                aera_linux_abi::EXEC_AUXV_MAX_PAIRS,
+                4096,
+                aera_linux_abi::EXEC_STACK_RESERVE,
+            ) {
+                frame.rax = (-7i64) as u64; // E2BIG
                 return;
             }
             let path = match core::str::from_utf8(&path_bytes[..path_len]) {
@@ -863,7 +1137,7 @@ extern "C" fn linux_syscall_dispatch(frame: *mut LinuxSyscallFrame) {
                     }
                 }
             };
-            let loaded = match crate::elf::load_linux_exec_image(path) {
+            let loaded = match crate::elf::load_linux_exec_image(path, &exec_args) {
                 Ok(value) => value,
                 Err(error) => {
                     crate::kprintln!(
@@ -1004,20 +1278,264 @@ extern "C" fn linux_syscall_dispatch(frame: *mut LinuxSyscallFrame) {
         _ => -38, // ENOSYS
     };
     frame.rax = result as u64;
-}
-
-/// Wait for the next interrupt during a blocking console read (D66).
-/// Syscall entry clears IF (FMASK), so re-enable it around `hlt` and
-/// clear it again before returning to the dispatcher. `sti` inhibits
-/// interrupt recognition until the following instruction, so the `hlt`
-/// cannot be skipped by an interrupt that arrives in between.
-fn wait_for_console_input() {
-    unsafe {
-        core::arch::asm!("sti; hlt; cli", options(nomem, nostack));
+    // D73 syscall-return signal delivery: a caught signal
+    // generated to the caller during this syscall (self-kill,
+    // unblock, handler install for a pending signal,
+    // SIGPIPE/SIGINT/SIGCHLD generation) or left pending by
+    // rt_sigreturn is delivered before Ring 3 resumes, on
+    // this frame. Early-return arms above (path errors,
+    // execve, exit) deliver at the next syscall return or
+    // dispatch instead, documented in the D73 doc.
+    let mut regs = crate::process::LinuxSyscallRegs {
+        r15: frame.r15,
+        r14: frame.r14,
+        r13: frame.r13,
+        r12: frame.r12,
+        r11: frame.r11,
+        r10: frame.r10,
+        r9: frame.r9,
+        r8: frame.r8,
+        rdi: frame.rdi,
+        rsi: frame.rsi,
+        rbp: frame.rbp,
+        rdx: frame.rdx,
+        rcx: frame.rcx,
+        rbx: frame.rbx,
+        rax: frame.rax,
+    };
+    let mut user_rsp = crate::cpu::linux_user_rsp();
+    let outcome = crate::process::with_process_manager(|manager| {
+        manager.linux_deliver_signal_on_syscall_return(
+            &mut regs,
+            &mut user_rsp,
+            result as u64,
+            if interrupted_syscall {
+                Some(syscall_number)
+            } else {
+                None
+            },
+        )
+    })
+    .unwrap_or(crate::process::LinuxSignalReturnOutcome::None);
+    match outcome {
+        crate::process::LinuxSignalReturnOutcome::Delivered => {
+            frame.r15 = regs.r15;
+            frame.r14 = regs.r14;
+            frame.r13 = regs.r13;
+            frame.r12 = regs.r12;
+            frame.r11 = regs.r11;
+            frame.r10 = regs.r10;
+            frame.r9 = regs.r9;
+            frame.r8 = regs.r8;
+            frame.rdi = regs.rdi;
+            frame.rsi = regs.rsi;
+            frame.rbp = regs.rbp;
+            frame.rdx = regs.rdx;
+            frame.rcx = regs.rcx;
+            frame.rbx = regs.rbx;
+            frame.rax = regs.rax;
+            unsafe {
+                core::arch::asm!(
+                    "mov qword ptr gs:[{offset}], {value}",
+                    offset = const crate::cpu::CPU_LOCAL_LINUX_USER_RSP_OFFSET,
+                    value = in(reg) user_rsp,
+                    options(nostack, preserves_flags)
+                );
+            }
+        }
+        crate::process::LinuxSignalReturnOutcome::FatalSegv => {
+            linux_signal_terminate_current(aera_linux_abi::LINUX_SIGSEGV)
+        }
+        crate::process::LinuxSignalReturnOutcome::None => {}
     }
 }
 
-fn linux_write_dispatch(fd: u64, address: u64, length: u64) -> i64 {
+/// Registers a fork/clone/vfork child inherits from the syscall
+/// frame (D68/D71): every general-purpose register except RAX
+/// (child return 0), RCX (return address), and R11 (saved
+/// RFLAGS), which the child-context builder handles separately.
+fn linux_fork_registers(
+    frame: &LinuxSyscallFrame,
+) -> crate::process::LinuxForkRegisters {
+    crate::process::LinuxForkRegisters {
+        r15: frame.r15,
+        r14: frame.r14,
+        r13: frame.r13,
+        r12: frame.r12,
+        r10: frame.r10,
+        r9: frame.r9,
+        r8: frame.r8,
+        rdi: frame.rdi,
+        rsi: frame.rsi,
+        rbp: frame.rbp,
+        rdx: frame.rdx,
+        rbx: frame.rbx,
+    }
+}
+
+/// Park the calling Linux process in its blocking syscall
+/// (D70). On success this never returns: the process is Blocked
+/// in the scheduler and retries the `syscall` instruction when
+/// the counterpart event wakes it. The EAGAIN return is only the
+/// pre-commit validation fallback, so a corrupt frame degrades
+/// to the old retryable error instead of parking unsafely.
+fn park_linux_syscall(
+    frame: &LinuxSyscallFrame,
+    reason: crate::process::LinuxWaitReason,
+) -> i64 {
+    let regs = crate::process::LinuxSyscallRegs {
+        r15: frame.r15,
+        r14: frame.r14,
+        r13: frame.r13,
+        r12: frame.r12,
+        r11: frame.r11,
+        r10: frame.r10,
+        r9: frame.r9,
+        r8: frame.r8,
+        rdi: frame.rdi,
+        rsi: frame.rsi,
+        rbp: frame.rbp,
+        rdx: frame.rdx,
+        rcx: frame.rcx,
+        rbx: frame.rbx,
+        rax: frame.rax,
+    };
+    let error = crate::process::park_linux_syscall(&regs, reason);
+    crate::kprintln!(
+        "[LINUX-ABI] WARN: could not park blocking syscall ({:?}): {}; returning EAGAIN.",
+        reason, error
+    );
+    -11 // EAGAIN
+}
+
+/// Park the `vfork` parent until its child execve's or exits
+/// (D71). On success this never returns: the parent is Blocked
+/// in `VforkWait` and resumes after the syscall with
+/// `child_pid` in RAX when woken. The fallback return is the
+/// child PID itself, not an error: the child was already
+/// created and published, so reporting failure would orphan a
+/// live child the parent does not know about; returning
+/// unparked is the documented degradation.
+fn park_linux_syscall_resume(
+    frame: &LinuxSyscallFrame,
+    reason: crate::process::LinuxWaitReason,
+    child_pid: i64,
+) -> i64 {
+    let regs = crate::process::LinuxSyscallRegs {
+        r15: frame.r15,
+        r14: frame.r14,
+        r13: frame.r13,
+        r12: frame.r12,
+        r11: frame.r11,
+        r10: frame.r10,
+        r9: frame.r9,
+        r8: frame.r8,
+        rdi: frame.rdi,
+        rsi: frame.rsi,
+        rbp: frame.rbp,
+        rdx: frame.rdx,
+        rcx: frame.rcx,
+        rbx: frame.rbx,
+        rax: frame.rax,
+    };
+    let error =
+        crate::process::park_linux_syscall_resume(&regs, reason, child_pid as u64);
+    crate::kprintln!(
+        "[LINUX-ABI] WARN: could not park resuming syscall ({:?}): {}; returning {} unparked.",
+        reason, error, child_pid
+    );
+    child_pid
+}
+
+/// Terminate the calling process by signal (D72): record the
+/// signal wait status and enter the shared exit cleanup on
+/// its dedicated stack, exactly as the `exit` dispatch does,
+/// but without claiming the D53 lifecycle finalizers —
+/// signal death runs no finalizers, as Linux runs no
+/// `atexit` handlers. Never returns.
+fn linux_signal_terminate_current(signal: u64) -> ! {
+    if crate::process::record_linux_signal_exit(signal).is_err() {
+        crate::kprintln!(
+            "[LINUX-ABI] FATAL: signal {} termination without a current process.",
+            signal
+        );
+        loop {
+            unsafe {
+                core::arch::asm!("cli; hlt", options(nomem, nostack));
+            }
+        }
+    }
+    let (stack, trampoline) = match crate::process::exit_target() {
+        Ok(target) => target,
+        Err(_) => {
+            crate::kprintln!(
+                "[LINUX-ABI] FATAL: signal {} termination has no exit target.",
+                signal
+            );
+            loop {
+                unsafe {
+                    core::arch::asm!("cli; hlt", options(nomem, nostack));
+                }
+            }
+        }
+    };
+    crate::kprintln!(
+        "[LINUX-ABI] PID {} terminated by signal {}; transferring to managed process cleanup.",
+        crate::process::current_pid().unwrap_or(0),
+        signal
+    );
+    unsafe {
+        // Same trampoline contract as the exit dispatch: the
+        // dedicated cleanup stack pointer travels in RDI.
+        core::arch::asm!(
+            "mov rdi, {stack}",
+            "mov rsp, {stack}",
+            "jmp {trampoline}",
+            stack = in(reg) stack,
+            trampoline = in(reg) trampoline,
+            options(noreturn)
+        );
+    }
+}
+
+/// Perform a signal action that targets the caller itself
+/// (D72): `Terminate` enters exit cleanup and never returns,
+/// `Stop` parks the caller in `SignalStop` resuming after
+/// the syscall with RAX 0 once `SIGCONT` wakes it (retrying
+/// would re-stop it, as with `vfork`), and every other
+/// action is a plain successful return. If the stop park
+/// fails pre-commit validation the caller returns 0
+/// unparked, logged, with the stopped flag set: it keeps
+/// running until preemption, after which selection skips it
+/// until `SIGCONT` — the documented degradation.
+fn linux_signal_self_action(
+    frame: &LinuxSyscallFrame,
+    action: crate::process::LinuxSignalAction,
+) -> i64 {
+    use crate::process::LinuxSignalAction;
+    match action {
+        LinuxSignalAction::Terminate(signal) => {
+            linux_signal_terminate_current(signal)
+        }
+        LinuxSignalAction::Stop => park_linux_syscall_resume(
+            frame,
+            crate::process::LinuxWaitReason::SignalStop,
+            0,
+        ),
+        // Caught: the generic syscall-return delivery after
+        // the match builds the handler frame on this return.
+        LinuxSignalAction::Continue
+        | LinuxSignalAction::Caught(_)
+        | LinuxSignalAction::Pending
+        | LinuxSignalAction::Discard => 0,
+    }
+}
+
+fn linux_write_dispatch(
+    frame: &LinuxSyscallFrame,
+    interrupted_syscall: &mut bool,
+) -> i64 {
+    let (fd, address, length) = (frame.rdi, frame.rsi, frame.rdx);
     // Console writes go to the serial port only while the descriptor is
     // still a writable stdio descriptor; after close/dup2 replacement the
     // descriptor table decides (file write, EISDIR, or EBADF).
@@ -1047,7 +1565,24 @@ fn linux_write_dispatch(fd: u64, address: u64, length: u64) -> i64 {
     match crate::process::with_process_manager(|manager| {
         manager.linux_write_current(fd, &staging[..requested])
     }) {
-        Ok(Ok(count)) => count as i64,
+        Ok(Ok(crate::process::LinuxIoResult::Bytes(count))) => count as i64,
+        // Blocking pipe write (D70): park until space frees or
+        // the last read end closes; the retry re-stages the user
+        // buffer and re-decides, so no partial count is reported
+        // for bytes not yet buffered.
+        Ok(Ok(crate::process::LinuxIoResult::Park(reason))) => {
+            park_linux_syscall(frame, reason)
+        }
+        Ok(Ok(crate::process::LinuxIoResult::Interrupted)) => {
+            *interrupted_syscall = true;
+            -4 // EINTR, unless SA_RESTART retries after the handler
+        }
+        // D72: pipe write with no readers generated SIGPIPE
+        // with the default disposition; the writer dies by
+        // signal instead of seeing EPIPE.
+        Ok(Ok(crate::process::LinuxIoResult::SignalTerminate(signal))) => {
+            linux_signal_terminate_current(signal)
+        }
         Ok(Err(errno)) => errno,
         Err(_) => -11,
     }
@@ -1094,19 +1629,82 @@ fn copy_linux_exec_path(address: u64, output: &mut [u8]) -> Result<usize, i64> {
     Err(-36) // ENAMETOOLONG
 }
 
-fn validate_linux_empty_vector(address: u64) -> Result<(), i64> {
+/// Copy one execve string vector (argv or envp) from user memory
+/// into bounded kernel staging (D74). A NULL vector pointer is an
+/// empty vector. Every array entry and string byte is validated
+/// against the current address space before it is read, so a bad
+/// pointer anywhere is EFAULT; exceeding the count or total-byte
+/// caps is E2BIG. Nothing in the old image is modified either way.
+fn copy_linux_exec_vector(
+    address: u64,
+    environment: bool,
+    args: &mut aera_linux_abi::ExecArgs,
+) -> Result<(), i64> {
     if address == 0 {
         return Ok(());
     }
-    if !validate_user_read(address, core::mem::size_of::<u64>()) {
-        return Err(-14);
+    let mut index = 0u64;
+    loop {
+        let entry = address
+            .checked_add(index.checked_mul(8).ok_or(-14i64)?)
+            .ok_or(-14i64)?;
+        if !validate_user_read(entry, core::mem::size_of::<u64>()) {
+            return Err(-14); // EFAULT
+        }
+        let pointer = unsafe { core::ptr::read_unaligned(entry as *const u64) };
+        if pointer == 0 {
+            return Ok(());
+        }
+        // Count cap is decided before dereferencing the string, so
+        // an over-long vector is E2BIG even if its tail is unreadable.
+        let count = if environment { args.envc() } else { args.argc() };
+        let limit = if environment {
+            aera_linux_abi::EXEC_MAX_ENVP
+        } else {
+            aera_linux_abi::EXEC_MAX_ARGV
+        };
+        if count >= limit {
+            return Err(-7); // E2BIG
+        }
+        // Copy the string byte by byte within the remaining staging
+        // budget (which includes its NUL terminator). Running out
+        // of budget before the terminator is E2BIG; an unreadable
+        // byte inside the budget is EFAULT.
+        let budget = args.string_budget();
+        let mut staging = [0u8; aera_linux_abi::EXEC_MAX_STRING_BYTES];
+        let mut length = 0usize;
+        loop {
+            if length >= budget {
+                return Err(-7); // E2BIG: no room for terminator
+            }
+            let current = pointer.checked_add(length as u64).ok_or(-14i64)?;
+            if !validate_user_read(current, 1) {
+                return Err(-14); // EFAULT
+            }
+            let byte = unsafe { core::ptr::read_volatile(current as *const u8) };
+            if byte == 0 {
+                break;
+            }
+            staging[length] = byte;
+            length += 1;
+        }
+        let staged = if environment {
+            args.push_env(&staging[..length])
+        } else {
+            args.push_arg(&staging[..length])
+        };
+        staged.map_err(|errno| -(errno as i64))?;
+        index += 1;
     }
-    let first = unsafe { core::ptr::read_unaligned(address as *const u64) };
-    if first == 0 {
-        Ok(())
-    } else {
-        Err(-38)
-    } // ENOSYS until argv/envp stack packing lands
+}
+
+fn copy_linux_exec_args(
+    argv: u64,
+    envp: u64,
+    args: &mut aera_linux_abi::ExecArgs,
+) -> Result<(), i64> {
+    copy_linux_exec_vector(argv, false, args)?;
+    copy_linux_exec_vector(envp, true, args)
 }
 
 #[inline]
