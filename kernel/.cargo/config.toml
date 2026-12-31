@@ -1,6 +1,9 @@
 [target.x86_64-unknown-none]
+# Linker scripts are per-binary and passed from each package's
+# build.rs (kernel/linker.ld for the kernel, shell/linker.ld
+# for aera-sh): a single -T here would force one image layout
+# onto every bare-metal binary in the workspace.
 rustflags = [
     "-C", "relocation-model=static",
     "-C", "link-arg=-no-pie",
-    "-C", "link-arg=-Tkernel/linker.ld",
 ]

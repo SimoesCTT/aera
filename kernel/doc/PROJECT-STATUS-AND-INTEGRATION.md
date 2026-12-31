@@ -355,4 +355,25 @@ entries), zero padding, strings at the top, entry `rsp`
 page. The D45/D55 interpreter fixtures walk the vectors
 generically. Host-tested at 226/226 workspace tests. See
 `LINUX-L3-D74-EXECVE-ARGV-ENVP.md`.
-Next focus: a shell first slice.
+D75 (2026-12-31, host-tested source milestone; no QEMU run
+claimed) adds the shell first slice, the tenth terminal/shell
+slice: `aera-sh`, a new workspace crate with a pure
+allocation-free `no_std` core (line parsing with quotes,
+escapes, and `#` comments; built-in classification; fixed
+`PATH=/bin` resolution; `wait4` status decoding) and a
+freestanding binary on raw Linux x86-64 syscalls — prompt on
+fd 1, buffered console lines from fd 0, built-ins `cd` (bare
+`cd` to `/`; no home model yet), `pwd`, `exit [0-255]`, and
+`help`, and external commands through `fork`/`execve`/`wait4`
+with argv as typed and the fixed environment `PATH=/bin`,
+`TERM=aera`. Caps are a 512-byte line, 32 tokens, and a
+256-byte resolved path, all in fixed BSS buffers. No pipes,
+redirection, job control, globbing, variables, history, or
+termios yet, and no signal handlers are installed, so Ctrl-C
+kills the shell. The shell builds as a static `ET_EXEC` image
+in the shape the loader accepts, and the kernel gained the
+execve alias `/bin/aera-sh` → `/AERASH.ELF`, but the binary
+is not installed on any disk image and no boot path launches
+it yet. Host-tested at 242/242 workspace tests. See
+`LINUX-L3-D75-SHELL.md`.
+Next focus: install and launch the shell in QEMU.

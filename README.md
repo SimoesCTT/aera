@@ -6,7 +6,7 @@
 bare-metal x86-64 operating system written in Rust (`no_std`) — kernel,
 firmware, and package format in one tree.**
 
-> **Buy AERA OS D74 — US$19.99:** [Payhip instant download](https://payhip.com/b/293WE?utm_source=github&utm_medium=readme&utm_campaign=aera) · support amexsimoes@gmail.com · no refunds.
+> **Buy AERA OS D75 — US$19.99:** [Payhip instant download](https://payhip.com/b/293WE?utm_source=github&utm_medium=readme&utm_campaign=aera) · support amexsimoes@gmail.com · no refunds.
 
 If you build operating systems, kernels, firmware, or low-level Rust, AERA
 is for you: process/address-space isolation, scheduling, IPC, capabilities,
@@ -20,16 +20,17 @@ If you need a finished desktop to install and use today, AERA is **not for
 you yet** — see the honest maturity note below. Come back when the
 terminal/shell/userspace work lands, or stay and help build it.
 
-> **Honest maturity (D74, 2026-12-30):** bootable research software, **not
+> **Honest maturity (D75, 2026-12-31):** bootable research software, **not
 > a finished desktop OS and not physical-PC certified**. The kernel boots
 > via **Limine** (UEFI) in QEMU; **FerriFirm**, the companion Rust firmware,
-> does not yet hand off to the kernel. D57–D74 (process file handles, FAT32
+> does not yet hand off to the kernel. D57–D75 (process file handles, FAT32
 > growth, create/truncate, unlink, rename, mkdir/rmdir, directory
 > rename, long-name creation, per-process cwd, console stdin, pipes, fork,
 > wait4/zombie retention, syscall-frame parking, clone/vfork, signals,
-> signal handler delivery, execve argv/envp stack packing) are
-> host-tested
-> with no QEMU run claimed for those increments. See
+> signal handler delivery, execve argv/envp stack packing, shell first
+> slice) are host-tested with no QEMU run claimed for those increments.
+> The `aera-sh` shell binary is built but not yet installed on a disk
+> image or launched by any boot path. See
 > `kernel/doc/PROJECT-STATUS-AND-INTEGRATION.md` for the verified state and
 > known omissions.
 
@@ -39,11 +40,11 @@ Tests are the receipt. Current recorded state:
 
 | Check | Result | Scope |
 |---|---|---|
-| Kernel workspace host tests | **226/226** | D74 execve argv/envp increment, 2026-12-30 |
+| Kernel workspace host tests | **242/242** | D75 shell first-slice increment, 2026-12-31 |
 | Galvin host tests | **3/3** | Package format / installer |
 | FerriFirm host subcrates | **51/51** | Firmware SEC/PEI/DXE components |
 | D56 consolidation verifier | **PASS** | Single-tree integrity |
-| QEMU guest runtime | D55 accepted (98/98 at that scope) | **No QEMU run claimed for D57–D74** |
+| QEMU guest runtime | D55 accepted (98/98 at that scope) | **No QEMU run claimed for D57–D75** |
 
 Reproduce the host side yourself — see [Build & verify](#build--verify)
 below. A passing host test is not QEMU acceptance, and QEMU acceptance is
@@ -66,7 +67,7 @@ not physical-PC certification; this project records those separately.
 
 | Directory | What it is |
 |---|---|
-| `kernel/` | The authoritative D56 unified tree: one Cargo workspace (`kernel`, `abi`, `quantum`, `linux-abi`), D53–D55 acceptance runners, docs, evidence, and the R7 Limine boot-media seed the D55 runner uses. Start with `kernel/README.md`. |
+| `kernel/` | The authoritative D56 unified tree: one Cargo workspace (`kernel`, `abi`, `quantum`, `linux-abi`, `shell`), D53–D55 acceptance runners, docs, evidence, and the R7 Limine boot-media seed the D55 runner uses. Start with `kernel/README.md`. |
 | `firmware/ferrifirm/` | FerriFirm: experimental bare-metal x86-64 firmware in Rust (SEC/PEI/DXE phases, E820/HOB handoff data, DXE page allocator, ROM generation, QEMU verification). Also published separately as `SimoesCTT/ferrifirm`. |
 | `galvin/` | Galvin (`.gvn`): package manager / kernel-loader foundation (`galvin-format`, `galvin-packager`, `galvin-installer`). |
 | `assets/` | Logos, splash and architecture artwork. |
@@ -142,9 +143,14 @@ masks, `kill`, stop/`SIGCONT`, `SIGCHLD`/`SIGPIPE`/Ctrl-C
 validated `rt_sigreturn`, `EINTR`/`SA_RESTART`), and D74
 execve argv/envp stack packing (bounded copy-out with
 `EFAULT`/`E2BIG` leaving the old image intact, Linux
-initial-stack layout with known-values-only auxv),
-all host-tested (226/226 kernel workspace tests) with no QEMU run
-claimed. The next implementation focus is a shell. See
+initial-stack layout with known-values-only auxv), and D75
+the shell first slice (`aera-sh`: console prompt, built-in
+`cd`/`pwd`/`exit`/`help`, external commands through
+fork/execve/wait4 with fixed `PATH=/bin` lookup; built, not
+yet installed on a disk image),
+all host-tested (242/242 kernel workspace tests) with no QEMU run
+claimed. The next implementation focus is installing and
+launching the shell in QEMU. See
 [`kernel/doc/CONSOLIDATED-ROADMAP.md`](kernel/doc/CONSOLIDATED-ROADMAP.md).
 
 ## More from SimoesCTT

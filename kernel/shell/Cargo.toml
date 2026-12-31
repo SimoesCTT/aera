@@ -1,0 +1,13 @@
+[package]
+name = "aera-sh"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+description = "AERA OS shell (aera-sh): first-slice command interpreter for the Linux ABI personality"
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "aera-sh"
+path = "src/main.rs"

@@ -2131,6 +2131,7 @@ pub(crate) fn load_linux_exec_image(
     args: &aera_linux_abi::ExecArgs,
 ) -> Result<LoadedProgram, &'static str> {
     let filesystem_path = match path {
+        "/bin/aera-sh" => "/AERASH.ELF",
         "/bin/aera-l2b-child" => "/L2BCHLD.ELF",
         "/bin/aera-d45-dynamic-test" => "/D45MAIN.ELF",
         "/bin/aera-d46-dynamic-test" => "/D46MAIN.ELF",

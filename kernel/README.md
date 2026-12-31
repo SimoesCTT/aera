@@ -6,17 +6,18 @@ firmware, and low-level systems — and want the evidence in-tree, not just
 the claims. It is bootable research software, **not a finished desktop OS
 and not physical-PC certified**: it boots via Limine (UEFI) in QEMU, the
 companion FerriFirm firmware does not yet hand off to it, and the latest
-increments (D57–D74) are host-tested with no QEMU run claimed. The proof
-so far: **226/226 kernel workspace host tests** at D74, Galvin 3/3,
+increments (D57–D75) are host-tested with no QEMU run claimed. The proof
+so far: **242/242 kernel workspace host tests** at D75, Galvin 3/3,
 FerriFirm host subcrates 51/51, D56 consolidation verifier PASS, and the
 D55 QEMU guest runtime accepted at its recorded scope (98/98 then). A
 passing host test is not QEMU acceptance, and QEMU acceptance is not
 physical-PC certification.
 
 **Current consolidation milestone: D56 — Unified Project Consolidation.**
-**Latest source increment: D74 — execve argv/envp stack packing**
-(host-tested 2026-12-30, 226/226 workspace tests; no QEMU run claimed —
-see `doc/LINUX-L3-D74-EXECVE-ARGV-ENVP.md`). D73 added signal
+**Latest source increment: D75 — shell first slice (`aera-sh`)**
+(host-tested 2026-12-31, 242/242 workspace tests; no QEMU run claimed —
+see `doc/LINUX-L3-D75-SHELL.md`). D74 added execve argv/envp
+stack packing, D73 added signal
 handler delivery, D72 added signals
 (first slice), D71 added clone/vfork,
 D70 added syscall-frame

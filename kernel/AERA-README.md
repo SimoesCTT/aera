@@ -805,7 +805,17 @@ NULL/empty argv becomes one empty `argv[0]`), Linux
 initial-stack layout with known-values-only auxv, entry
 `rsp` 16-byte aligned — host-tested at 226/226 workspace
 tests with no QEMU run claimed; see
-`doc/LINUX-L3-D74-EXECVE-ARGV-ENVP.md`. A shell next.
+`doc/LINUX-L3-D74-EXECVE-ARGV-ENVP.md`. D75 (2026-12-31)
+adds the shell first slice, `aera-sh` — a new `shell/`
+workspace crate with a pure `no_std` parsing/built-in core
+and a freestanding raw-syscall binary (console prompt,
+built-in `cd`/`pwd`/`exit`/`help`, external commands
+through fork/execve/wait4 with fixed `PATH=/bin` lookup;
+no pipes/redirection/job control yet, binary built but
+not installed on a disk image) — host-tested at 242/242
+workspace tests with no QEMU run claimed; see
+`doc/LINUX-L3-D75-SHELL.md`. Installing and launching the
+shell in QEMU next.
 
 
 ## Unified project package

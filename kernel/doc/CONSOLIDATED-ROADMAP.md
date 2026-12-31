@@ -795,7 +795,55 @@ and D51 drain/idle/IRQ regressions.
   `LINUX-L3-D74-EXECVE-ARGV-ENVP.md`); bare-metal release
   build passed (nightly-2026-11-21, x86_64-unknown-none),
   ISO/QEMU not run in the D74 environment.
-- [ ] Next: a shell first slice (console line, fork/
-  execve/wait4 with split argv, built-in `cd`/`exit`);
-  synchronous fault signals, `sigaltstack`, and a
+- [x] Next: a shell first slice — done as D75 below.
+  Synchronous fault signals, `sigaltstack`, and a
   growable stack (lifting the D74 caps) after that.
+
+### D75 — shell first slice, `aera-sh` (2026-12-31)
+
+- [x] New workspace crate `shell/` (package `aera-sh`): a
+  pure allocation-free `no_std` core (line parsing with
+  single/double quotes, escapes, `#` comments at token
+  start; built-in classification/validation; fixed
+  `PATH=/bin` resolution; `wait4` status decoding) and a
+  freestanding binary speaking raw Linux x86-64 syscalls.
+  Prompt `aera$ ` on fd 1, buffered line input from fd 0
+  (short reads accumulated, piped lines carried over, EOF
+  forms handled), built-ins `cd` (bare `cd` to `/`; no
+  home model yet), `pwd`, `exit [0-255]` (bare `exit` uses
+  the last status), and `help`; external commands via
+  `fork`/`execve`/`wait4` with argv as typed and the fixed
+  environment `PATH=/bin`, `TERM=aera` (no invented
+  `HOME`/`USER`). Caps: 512-byte line, 32 tokens, 256-byte
+  resolved path; all buffers fixed BSS. No pipes,
+  redirection, job control, globbing, variables, history,
+  or termios; no signal handlers installed, so Ctrl-C
+  kills the shell. The one kernel change is the execve
+  alias `/bin/aera-sh` → `/AERASH.ELF`; the binary is
+  built, not installed on any disk image, and no boot
+  path launches it yet.
+- [x] The shell builds as a static `ET_EXEC` image at
+  `0x400000` with three readable, page-disjoint `PT_LOAD`
+  segments (R+X/R/R+W), the shape the loader accepts. The
+  kernel linker script moved from the workspace
+  `.cargo/config.toml` into `kernel/build.rs` so each
+  bare-metal binary passes its own script; kernel entry
+  unchanged. The D56 verifier now expects five crates.
+- [x] Host verification: 242/242 kernel workspace tests
+  including 16 new `aera-sh` tests (parsing, quotes,
+  escapes, comments, caps, built-ins, exit bounds, path
+  resolution, wait decoding, fixed environment). The
+  built bare-metal ELF was also run directly on the Linux
+  host as a syscall-logic check; that is not guest
+  evidence.
+- [ ] QEMU guest acceptance for D75 (checklist in
+  `LINUX-L3-D75-SHELL.md`); bare-metal release builds of
+  kernel and shell passed (nightly-2026-11-21,
+  x86_64-unknown-none), ISO/QEMU not run in the D75
+  environment.
+- [ ] Next: install/launch the shell (`/AERASH.ELF` on
+  the FAT image, started as the console session) and
+  prove it in QEMU; then shell pipes/redirection, job
+  control after process groups; synchronous fault
+  signals, `sigaltstack`, and a growable stack remain
+  the kernel-side follow-ons.

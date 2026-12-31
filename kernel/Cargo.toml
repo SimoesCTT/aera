@@ -5,6 +5,7 @@ members = [
     "abi",
     "quantum",
     "linux-abi",
+    "shell",
 ]
 
 [workspace.package]

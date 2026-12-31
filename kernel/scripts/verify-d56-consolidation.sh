@@ -10,6 +10,8 @@ need Cargo.lock
 need kernel/src/main.rs
 need abi/src/lib.rs
 need linux-abi/src/lib.rs
+need shell/src/lib.rs
+need shell/src/main.rs
 need quantum/src/lib.rs
 need AERA-README.md
 need doc/CONSOLIDATED-ROADMAP.md
@@ -25,14 +27,14 @@ need evidence/D55/workspace-tests\(20261129-072408\).log
 
 workspace_count="$(grep -rl '^\[workspace\]' --include='Cargo.toml' --exclude-dir=target . | wc -l)"
 [[ "$workspace_count" -eq 1 ]] || fail "expected exactly one Cargo workspace, found $workspace_count"
-for crate in kernel abi quantum linux-abi; do
+for crate in kernel abi quantum linux-abi shell; do
   need "$crate/Cargo.toml"
 done
-for crate in kernel abi quantum linux-abi; do
+for crate in kernel abi quantum linux-abi shell; do
   grep -Fq "\"$crate\"" Cargo.toml || fail "workspace member missing: $crate"
 done
-member_count="$(grep -Ec '^    "(kernel|abi|quantum|linux-abi)"[,]?$' Cargo.toml)"
-[[ "$member_count" -eq 4 ]] || fail "expected exactly four declared workspace members, found $member_count"
+member_count="$(grep -Ec '^    "(kernel|abi|quantum|linux-abi|shell)"[,]?$' Cargo.toml)"
+[[ "$member_count" -eq 5 ]] || fail "expected exactly five declared workspace members, found $member_count"
 for runner in build-linux-l3-d53.sh build-linux-l3-d54.sh build-linux-l3-d55.sh; do
   [[ -x "$runner" ]] || fail "runner is not executable: $runner"
 done
@@ -44,5 +46,5 @@ fi
 if find . -type d -name __pycache__ -o -type f -name '*.pyc' | grep -q .; then
   fail "Python cache artifacts found"
 fi
-[[ "$(find kernel -path '*/src/main.rs' -type f | wc -l)" -eq 1 ]] || fail "expected one kernel main source tree"
-echo "[D56] PASS: one AERA root, one Cargo workspace, four workspace crates, required evidence, executable runners, no nested checkout or generated caches."
+[[ "$(find kernel shell -path '*/src/main.rs' -type f | wc -l)" -eq 2 ]] || fail "expected kernel and shell main source trees"
+echo "[D56] PASS: one AERA root, one Cargo workspace, five workspace crates, required evidence, executable runners, no nested checkout or generated caches."

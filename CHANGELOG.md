@@ -14,6 +14,32 @@
 
 ### Added
 
+- D75 shell first slice (`aera-sh`): a new workspace crate
+  (`kernel/shell/`) with a pure allocation-free `no_std`
+  core — line parsing (single/double quotes, backslash
+  escapes, `#` comments at token start), built-in
+  classification/validation, fixed `PATH=/bin` command
+  resolution, `wait4` status decoding — and a freestanding
+  binary on raw Linux x86-64 syscalls: `aera$ ` prompt,
+  buffered console line input, built-ins `cd` (bare `cd`
+  to `/`; no home-directory model yet), `pwd`,
+  `exit [0-255]` (bare `exit` uses the last status), and
+  `help`, and external commands through
+  `fork`/`execve`/`wait4` with argv as typed and the fixed
+  environment `PATH=/bin`, `TERM=aera`. Caps: 512-byte
+  line, 32 tokens, 256-byte resolved path, fixed BSS
+  buffers. No pipes, redirection, job control, globbing,
+  variables, history, or termios, and no signal handlers
+  are installed yet. The kernel gained the execve alias
+  `/bin/aera-sh` → `/AERASH.ELF`; the shell builds as a
+  static `ET_EXEC` image in the shape the loader accepts
+  but is not installed on any disk image and no boot path
+  launches it yet. The kernel linker script moved from
+  the workspace `.cargo/config.toml` into
+  `kernel/kernel/build.rs` so each bare-metal binary
+  passes its own script. Host-tested (kernel workspace
+  242/242); no QEMU run claimed. See
+  `kernel/doc/LINUX-L3-D75-SHELL.md`.
 - D74 execve argv/envp stack packing: `execve` copies
   argv/envp out of the old address space into bounded
   kernel staging before loading, so an unreadable array
